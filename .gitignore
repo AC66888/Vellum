@@ -1,0 +1,20 @@
+﻿# 构建产物
+/build/
+/build_verify/
+/.vs/
+/out/
+/dist/*.zip
+/dist/*.exe
+
+# 运行时用户数据（可能含剪贴板/邮箱等隐私）
+clipboard.json
+screentime.json
+hydration.json
+notes.json
+lyrics_cache/
+tap_status.txt
+
+# 编辑器
+*.user
+*.suo
+.vscode/

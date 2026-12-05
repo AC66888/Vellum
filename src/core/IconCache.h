@@ -1,0 +1,53 @@
+#pragma once
+
+#include <windows.h>
+#include <d2d1_1.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+#include <string>
+#include <unordered_map>
+
+namespace lg {
+
+struct ResolvedAppInfo {
+    std::wstring displayName;
+    std::wstring targetPath;
+    std::wstring args;
+    std::wstring iconPath;
+    int iconIndex = 0;
+};
+
+class IconCache {
+public:
+    IconCache() = default;
+    ~IconCache() = default;
+
+    IconCache(const IconCache&) = delete;
+    IconCache& operator=(const IconCache&) = delete;
+
+    static bool ResolveDroppedFile(const std::wstring& filePath, ResolvedAppInfo& outInfo);
+
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> GetIconBitmap(
+        ID2D1DeviceContext* d2dContext,
+        IWICImagingFactory* wicFactory,
+        const std::wstring& appPath,
+        const std::wstring& iconPath,
+        int iconIndex,
+        UINT targetSize = 64);
+
+    void Evict(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex);
+    void Clear();
+
+private:
+    static std::wstring MakeCacheKey(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex);
+    static HICON ExtractHighResIcon(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex);
+    static Microsoft::WRL::ComPtr<ID2D1Bitmap1> CreateBitmapFromHIcon(
+        ID2D1DeviceContext* d2dContext,
+        IWICImagingFactory* wicFactory,
+        HICON hIcon,
+        UINT targetSize);
+
+    std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> m_cache;
+};
+
+} // namespace lg

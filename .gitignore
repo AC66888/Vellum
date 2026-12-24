@@ -5,6 +5,7 @@
 /out/
 /dist/*.zip
 /dist/*.exe
+/dist/*-portable/
 
 # 运行时用户数据（可能含剪贴板/邮箱等隐私）
 clipboard.json

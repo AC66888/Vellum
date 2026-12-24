@@ -71,6 +71,18 @@ void IslandModule::SetPetEnabled(bool enabled) {
     }
 }
 
+void IslandModule::ApplyScaleFromConfig() {
+    if (m_window) {
+        m_window->ApplyUiScale();
+    }
+}
+
+void IslandModule::ApplyEdgeFromConfig() {
+    if (m_window) {
+        m_window->ApplyEdgeFromConfig();
+    }
+}
+
 void IslandModule::OnFullscreenChanged(bool isFullscreen) {
     if (m_window) {
         m_window->SetFullscreenHidden(isFullscreen);

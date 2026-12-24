@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -238,12 +239,18 @@ void QuotaService::ReloadConfig() {
         m_statuses.clear();
         if (m_config) {
             for (const auto& acc : m_config->Config().aiAccounts) {
-                QuotaStatus st;
-                st.accountId = acc.id;
-                st.name = acc.name;
-                st.unit = acc.unit;
-                st.errorText = L"等待刷新...";
-                m_statuses.push_back(std::move(st));
+                if (acc.mode == 3) {
+                    m_statuses.push_back(EvaluateSubscriptionAccount(acc));
+                } else {
+                    QuotaStatus st;
+                    st.accountId = acc.id;
+                    st.name = acc.name;
+                    st.unit = acc.unit;
+                    st.mode = acc.mode;
+                    st.maskedKey = m_secrets ? MaskSecret(m_secrets->GetSecret(acc.id)) : L"";
+                    st.errorText = L"等待刷新...";
+                    m_statuses.push_back(std::move(st));
+                }
             }
         }
     }
@@ -264,7 +271,7 @@ void QuotaService::StartWorkersIfNeeded() {
     for (const auto& acc : m_config->Config().aiAccounts) {
         if (acc.mode == 2) {
             hasLocal = true;
-        } else {
+        } else if (acc.mode != 3) {
             hasHttp = true;
         }
     }
@@ -285,9 +292,87 @@ void QuotaService::RefreshNow() {
     if (!m_config || m_config->Config().aiAccounts.empty()) {
         return;
     }
+    m_lastRefreshMs = GetTickCount64();
+    // 立即刷新订阅制倒计时与本地桥接账号
+    {
+        std::lock_guard<std::mutex> lock(m_dataMtx);
+        for (const auto& acc : m_config->Config().aiAccounts) {
+            if (acc.mode == 3) {
+                QuotaStatus sub = EvaluateSubscriptionAccount(acc);
+                for (auto& s : m_statuses) {
+                    if (s.accountId == acc.id) {
+                        s = std::move(sub);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     ReadAllLocalBridgeAccounts();
     m_manualTrigger.store(true, std::memory_order_release);
     m_cv.notify_one();
+}
+
+void QuotaService::RefreshIfStale(int cooldownSec) {
+    const ULONGLONG now = GetTickCount64();
+    if (m_lastRefreshMs != 0 && (now - m_lastRefreshMs) < static_cast<ULONGLONG>(cooldownSec) * 1000ULL) {
+        return;
+    }
+    RefreshNow();
+}
+
+std::wstring QuotaService::MaskSecret(const std::wstring& secret) {
+    if (secret.empty()) return {};
+    if (secret.size() <= 8) return L"****";
+    return secret.substr(0, 3) + L"****" + secret.substr(secret.size() - 4);
+}
+
+QuotaStatus QuotaService::EvaluateSubscriptionAccount(const AiAccountConfig& acc) {
+    QuotaStatus st;
+    st.accountId = acc.id;
+    st.name = acc.name;
+    st.mode = 3;
+    st.subCycleHours = std::max(1, acc.subCycleHours);
+    st.unit = acc.unit.empty() ? L"次" : acc.unit;
+    st.updatedTimeText = CurrentHHMM();
+
+    const int64_t nowSec = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t cycleSec = static_cast<int64_t>(st.subCycleHours) * 3600;
+    const int64_t anchor = (acc.subAnchorEpoch > 0) ? acc.subAnchorEpoch : nowSec;
+    int64_t elapsed = nowSec - anchor;
+    if (elapsed < 0) elapsed = 0;
+    const int64_t remSec = cycleSec - (elapsed % cycleSec);
+    const int64_t remDays = remSec / 86400;
+    const int64_t remHours = (remSec % 86400) / 3600;
+    const int64_t remMins = (remSec % 3600) / 60;
+
+    wchar_t rbuf[64]{};
+    if (remDays > 0) {
+        swprintf_s(rbuf, L"%lld天%lld时后重置", remDays, remHours);
+    } else if (remHours > 0) {
+        swprintf_s(rbuf, L"%lld时%lld分后重置", remHours, remMins);
+    } else {
+        swprintf_s(rbuf, L"%lld分后重置", std::max<int64_t>(1, remMins));
+    }
+    st.resetText = rbuf;
+    st.limit = static_cast<double>(std::max(1, acc.subLimitCount));
+    st.used = static_cast<double>(std::clamp(acc.subUsedCount, 0, std::max(1, acc.subLimitCount)));
+    st.remaining = std::max(0.0, st.limit - st.used);
+    st.remainRatio = std::clamp(static_cast<float>(st.remaining / st.limit), 0.0f, 1.0f);
+    st.detailText = acc.preset.empty() ? L"订阅周期" : acc.preset;
+    st.ok = true;
+    return st;
+}
+
+QuotaStatus QuotaService::TestAccount(const AiAccountConfig& acc, const std::wstring& secret) {
+    if (acc.mode == 3) {
+        return EvaluateSubscriptionAccount(acc);
+    }
+    if (acc.mode == 2) {
+        return ReadLocalJsonAccount(acc);
+    }
+    return QuerySingleHttpAccount(acc, secret);
 }
 
 void QuotaService::AddListener(void* token, std::function<void()> cb) {
@@ -328,17 +413,108 @@ QuotaStatus QuotaService::QuerySingleHttpAccount(const AiAccountConfig& acc, con
     st.accountId = acc.id;
     st.name = acc.name;
     st.unit = acc.unit;
+    st.mode = acc.mode;
+    st.maskedKey = MaskSecret(secret);
     st.updatedTimeText = CurrentHHMM();
 
     std::string body;
     std::wstring err;
 
     if (acc.mode == 0) {
-        // 模式 1：标准 OpenAI 兼容 Billing / Credit Grants 接口
         std::wstring base = acc.endpointUrl;
         while (!base.empty() && base.back() == L'/') {
             base.pop_back();
         }
+        std::wstring lowBase = base;
+        std::transform(lowBase.begin(), lowBase.end(), lowBase.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+
+        // 1. DeepSeek 官方余额接口：GET https://api.deepseek.com/user/balance
+        if (acc.preset == L"deepseek" || lowBase.find(L"deepseek.com") != std::wstring::npos) {
+            std::wstring url = (lowBase.find(L"/user/balance") != std::wstring::npos) ? base : (base + L"/user/balance");
+            if (HttpGetJson(url, L"Authorization", secret, body, err)) {
+                try {
+                    auto j = json::parse(body);
+                    if (j.contains("balance_infos") && j["balance_infos"].is_array() && !j["balance_infos"].empty()) {
+                        const auto& bi = j["balance_infos"][0];
+                        double total = 0.0, granted = 0.0, topped = 0.0;
+                        auto parseNum = [](const json& obj, const char* k) -> double {
+                            if (!obj.contains(k)) return 0.0;
+                            if (obj[k].is_number()) return obj[k].get<double>();
+                            if (obj[k].is_string()) { try { return std::stod(obj[k].get<std::string>()); } catch (...) {} }
+                            return 0.0;
+                        };
+                        total = parseNum(bi, "total_balance");
+                        granted = parseNum(bi, "granted_balance");
+                        topped = parseNum(bi, "topped_up_balance");
+                        std::string cur = bi.value("currency", "CNY");
+                        st.unit = (cur == "USD") ? L"$" : L"¥";
+                        st.remaining = total;
+                        st.limit = std::max(total, granted + topped);
+                        st.remainRatio = (total > 0.0) ? std::clamp(static_cast<float>(total / std::max(10.0, st.limit)), 0.08f, 1.0f) : 0.0f;
+                        wchar_t db[64]{};
+                        swprintf_s(db, L"充值 %.2f · 赠送 %.2f", topped, granted);
+                        st.detailText = db;
+                        st.ok = true;
+                        return st;
+                    }
+                } catch (...) {
+                    err = L"DeepSeek JSON 解析失败";
+                }
+            }
+            st.errorText = err.empty() ? L"DeepSeek 查询失败" : err;
+            return st;
+        }
+
+        // 2. OpenRouter 官方 Key 额度接口：GET https://openrouter.ai/api/v1/auth/key
+        if (acc.preset == L"openrouter" || lowBase.find(L"openrouter.ai") != std::wstring::npos) {
+            std::wstring url = (lowBase.find(L"/auth/key") != std::wstring::npos) ? base : (base + L"/api/v1/auth/key");
+            if (HttpGetJson(url, L"Authorization", secret, body, err)) {
+                try {
+                    auto j = json::parse(body);
+                    const auto& d = j.contains("data") ? j["data"] : j;
+                    st.unit = L"$";
+                    st.used = d.value("usage", 0.0);
+                    if (d.contains("limit") && d["limit"].is_number()) {
+                        st.limit = d["limit"].get<double>();
+                        st.remaining = d.contains("limit_remaining") && d["limit_remaining"].is_number()
+                            ? d["limit_remaining"].get<double>() : std::max(0.0, st.limit - st.used);
+                        st.remainRatio = (st.limit > 0.0) ? std::clamp(static_cast<float>(st.remaining / st.limit), 0.0f, 1.0f) : 1.0f;
+                    } else {
+                        st.remaining = st.used;
+                        st.limit = 0.0;
+                        st.remainRatio = 1.0f;
+                        st.detailText = L"无限额 · 已用";
+                    }
+                    st.ok = true;
+                    return st;
+                } catch (...) {
+                    err = L"OpenRouter JSON 解析失败";
+                }
+            }
+            st.errorText = err.empty() ? L"OpenRouter 查询失败" : err;
+            return st;
+        }
+
+        // 3. 硅基流动 SiliconFlow：GET https://api.siliconflow.cn/v1/user/info
+        if (acc.preset == L"siliconflow" || lowBase.find(L"siliconflow") != std::wstring::npos) {
+            std::wstring url = (lowBase.find(L"/user/info") != std::wstring::npos) ? base : (base + L"/v1/user/info");
+            if (HttpGetJson(url, L"Authorization", secret, body, err)) {
+                try {
+                    auto j = json::parse(body);
+                    double total = 0.0;
+                    if (ExtractNumber(j, L"data.totalBalance", total) || ExtractNumber(j, L"data.balance", total)) {
+                        st.unit = L"¥";
+                        st.remaining = total;
+                        st.limit = std::max(10.0, total);
+                        st.remainRatio = (total > 0.0) ? std::clamp(static_cast<float>(total / st.limit), 0.1f, 1.0f) : 0.0f;
+                        st.ok = true;
+                        return st;
+                    }
+                } catch (...) {}
+            }
+        }
+
+        // 4. 标准 OneAPI / NewAPI / OpenAI 兼容 Billing / Credit Grants 接口
         std::wstring subUrl = base + L"/v1/dashboard/billing/subscription";
         std::wstring grantUrl = base + L"/dashboard/billing/credit_grants";
 
@@ -468,13 +644,19 @@ void QuotaService::FetchAllHttpAccounts() {
         if (acc.mode == 2) {
             continue;
         }
-        std::wstring secret = m_secrets->GetSecret(acc.id);
-        QuotaStatus res = QuerySingleHttpAccount(acc, secret);
+        QuotaStatus res = (acc.mode == 3)
+            ? EvaluateSubscriptionAccount(acc)
+            : QuerySingleHttpAccount(acc, m_secrets->GetSecret(acc.id));
         {
             std::lock_guard<std::mutex> lock(m_dataMtx);
             for (auto& s : m_statuses) {
                 if (s.accountId == acc.id) {
-                    s = std::move(res);
+                    // 网络失败时保留上次成功余额缓存并温和挂上错误角标
+                    if (!res.ok && s.ok) {
+                        s.errorText = res.errorText;
+                    } else {
+                        s = std::move(res);
+                    }
                     updatedAny = true;
                     break;
                 }
@@ -525,7 +707,7 @@ void QuotaService::HttpWorkerLoop() {
             break;
         }
 
-        int mins = m_config ? std::clamp(m_config->Config().aiRefreshMinutes, 1, 120) : 5;
+        int mins = m_config ? std::clamp(m_config->Config().aiRefreshMinutes, 5, 120) : 15;
         std::unique_lock<std::mutex> lock(m_cvMtx);
         m_cv.wait_for(lock, std::chrono::minutes(mins), [this]() {
             return m_stop.load(std::memory_order_acquire) ||

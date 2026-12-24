@@ -6,6 +6,8 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
+#include <string>
 
 namespace lg {
 
@@ -14,6 +16,34 @@ namespace lg {
 // 2. 不调用 DwmExtendFrameIntoClientArea(-1)，确保 SetWindowRgn 的精确大圆角裁剪 100% 生效
 // 3. 按当前显示器物理像素 (radiusDip * dpiScale) 裁剪并向内微缩 1px，使顶层 D2D 1.15px 高光描边严丝合缝包裹毛玻璃
 namespace GlassBackdrop {
+
+// 玻璃绘制诊断：确认壁纸采样是否真的落在正确位置（只写前若干条，不影响性能）
+inline void LogGlassDiag(const wchar_t* fmt, ...) {
+    wchar_t tempPath[MAX_PATH]{};
+    if (GetTempPathW(MAX_PATH, tempPath) == 0) {
+        return;
+    }
+    const std::wstring logPath = std::wstring(tempPath) + L"lg_glass.log";
+    wchar_t body[768]{};
+    va_list args;
+    va_start(args, fmt);
+    _vsnwprintf_s(body, _TRUNCATE, fmt, args);
+    va_end(args);
+    wchar_t line[896]{};
+    swprintf_s(line, L"%s\n", body);
+    HANDLE hf = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    char utf8[1792]{};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
+    if (n > 1) {
+        DWORD written = 0;
+        WriteFile(hf, utf8, static_cast<DWORD>(n - 1), &written, nullptr);
+    }
+    CloseHandle(hf);
+}
 
 enum WINDOWCOMPOSITIONATTRIB {
     WCA_ACCENT_POLICY = 19
@@ -161,6 +191,14 @@ inline void DrawLiquidGlassSurface(
             float u1 = (screenLeftPx + rectWpx - static_cast<float>(monRect.left)) / monW;
             float v1 = (screenTopPx + rectHpx - static_cast<float>(monRect.top)) / monH;
 
+            // screenLeftPx/screenTopPx 语义 = 承载 localRect 的那个窗口在屏幕上的原点（物理像素）。
+            // 这里补上 localRect 在窗口内的偏移，得到 rect 的绝对屏幕位置。
+            // 调用方只传窗口原点，杜绝"窗口位置"和"采样位置"各算一套导致错位几百像素。
+            u0 += (localRect.left * dpiScale) / monW;
+            u1 += (localRect.left * dpiScale) / monW;
+            v0 += (localRect.top * dpiScale) / monH;
+            v1 += (localRect.top * dpiScale) / monH;
+
             // 模拟真实玻璃微凸透镜折射感（向中心微缩 1.25% UV）
             float du = (u1 - u0) * 0.0125f;
             float dv = (v1 - v0) * 0.0125f;
@@ -171,19 +209,51 @@ inline void DrawLiquidGlassSurface(
 
             if (u1 > u0 && v1 > v0) {
                 D2D1_RECT_F srcR = D2D1::RectF(u0 * bmpSz.width, v0 * bmpSz.height, u1 * bmpSz.width, v1 * bmpSz.height);
-                // 对标极致清透晶体玻璃：保留柔和微折射质感（0.40 混合），让壁纸细节清晰透出绝不发灰发雾
-                dc->DrawBitmap(blurredWallpaper, localRect, alpha * 0.40f, D2D1_INTERPOLATION_MODE_LINEAR, srcR);
+                // 对标 iOS 液态玻璃：0.82 强透让壁纸原色透出来，仅保留柔和微折射，绝不发灰发雾
+                dc->DrawBitmap(blurredWallpaper, localRect, alpha * 0.88f, D2D1_INTERPOLATION_MODE_LINEAR, srcR);
+                static int s_glassOk = 0;
+                if (s_glassOk < 12) {
+                    ++s_glassOk;
+                    LogGlassDiag(L"DRAW rect=%.0fx%.0f screen=%.0f,%.0f uv=%.3f,%.3f-%.3f,%.3f bmp=%.0fx%.0f alpha=%.2f",
+                                 static_cast<double>(localRect.right - localRect.left),
+                                 static_cast<double>(localRect.bottom - localRect.top),
+                                 static_cast<double>(screenLeftPx), static_cast<double>(screenTopPx),
+                                 static_cast<double>(u0), static_cast<double>(v0),
+                                 static_cast<double>(u1), static_cast<double>(v1),
+                                 static_cast<double>(bmpSz.width), static_cast<double>(bmpSz.height),
+                                 static_cast<double>(alpha));
+                }
+            } else {
+                static int s_glassSkip = 0;
+                if (s_glassSkip < 12) {
+                    ++s_glassSkip;
+                    LogGlassDiag(L"SKIP rect=%.0fx%.0f screen=%.0f,%.0f uv=%.3f,%.3f-%.3f,%.3f",
+                                 static_cast<double>(localRect.right - localRect.left),
+                                 static_cast<double>(localRect.bottom - localRect.top),
+                                 static_cast<double>(screenLeftPx), static_cast<double>(screenTopPx),
+                                 static_cast<double>(u0), static_cast<double>(v0),
+                                 static_cast<double>(u1), static_cast<double>(v1));
+                }
+            }
+        } else {
+            static int s_glassNull = 0;
+            if (s_glassNull < 12) {
+                ++s_glassNull;
+                LogGlassDiag(L"NULL-WALLPAPER rect=%.0fx%.0f screen=%.0f,%.0f",
+                             static_cast<double>(localRect.right - localRect.left),
+                             static_cast<double>(localRect.bottom - localRect.top),
+                             static_cast<double>(screenLeftPx), static_cast<double>(screenTopPx));
             }
         }
 
         // 2. 极轻晶体水膜（几乎全透明，仅在暗壁纸上微提清透轮廓）
         D2D1_GRADIENT_STOP baseStops[2]{};
         if (isLightTheme) {
-            baseStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f * alpha) };
-            baseStops[1] = { 1.0f, D2D1::ColorF(0.92f, 0.96f, 1.0f, 0.02f * alpha) };
+            baseStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.030f * alpha) };
+            baseStops[1] = { 1.0f, D2D1::ColorF(0.92f, 0.96f, 1.0f, 0.008f * alpha) };
         } else {
-            baseStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.06f * alpha) };
-            baseStops[1] = { 1.0f, D2D1::ColorF(0.88f, 0.94f, 1.0f, 0.02f * alpha) };
+            baseStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.018f * alpha) };
+            baseStops[1] = { 1.0f, D2D1::ColorF(0.88f, 0.94f, 1.0f, 0.006f * alpha) };
         }
         ComPtr<ID2D1GradientStopCollection> baseCol;
         if (SUCCEEDED(dc->CreateGradientStopCollection(baseStops, 2, &baseCol))) {
@@ -196,11 +266,11 @@ inline void DrawLiquidGlassSurface(
             }
         }
 
-        // 3. 顶部微折射水光带（极轻不发白）
+        // 3. 顶部微折射水光带（iOS 的高光是一条细锐亮线，不是一大片白雾）
         D2D1_RECT_F topSheen = localRect;
-        topSheen.bottom = localRect.top + std::min((localRect.bottom - localRect.top) * 0.20f, 22.0f);
+        topSheen.bottom = localRect.top + std::min((localRect.bottom - localRect.top) * 0.09f, 9.0f);
         D2D1_GRADIENT_STOP sheenStops[2]{
-            { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f * alpha) },
+            { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f * alpha) },
             { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f) }
         };
         ComPtr<ID2D1GradientStopCollection> sheenCol;
@@ -214,12 +284,32 @@ inline void DrawLiquidGlassSurface(
             }
         }
 
+        // 5. 柔和内侧玻璃反光（摒弃刺眼纯白框，仅保留顶部微弱高光与底部暗槽质感）
+        {
+            D2D1_GRADIENT_STOP dispStops[3]{
+                { 0.0f, D2D1::ColorF(0.85f, 0.96f, 1.0f, 0.12f * alpha) },
+                { 0.45f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.01f * alpha) },
+                { 1.0f, D2D1::ColorF(0.76f, 0.84f, 1.0f, 0.06f * alpha) }
+            };
+            ComPtr<ID2D1GradientStopCollection> dispCol;
+            if (SUCCEEDED(dc->CreateGradientStopCollection(dispStops, 3, &dispCol))) {
+                ComPtr<ID2D1LinearGradientBrush> dispBr;
+                if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(
+                            D2D1::Point2F(localRect.left, localRect.top),
+                            D2D1::Point2F(localRect.left, localRect.bottom)),
+                        dispCol.Get(), &dispBr))) {
+                    dc->DrawRoundedRectangle(rr, dispBr.Get(), 1.0f);
+                }
+            }
+        }
+
         // 4. 底部极轻光学回光
         D2D1_RECT_F botGlow = localRect;
         botGlow.top = localRect.bottom - std::min((localRect.bottom - localRect.top) * 0.12f, 14.0f);
         D2D1_GRADIENT_STOP botStops[2]{
             { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f) },
-            { 1.0f, D2D1::ColorF(0.92f, 0.97f, 1.0f, 0.09f * alpha) }
+            { 1.0f, D2D1::ColorF(0.92f, 0.97f, 1.0f, 0.06f * alpha) }
         };
         ComPtr<ID2D1GradientStopCollection> botCol;
         if (SUCCEEDED(dc->CreateGradientStopCollection(botStops, 2, &botCol))) {
@@ -235,40 +325,40 @@ inline void DrawLiquidGlassSurface(
         dc->PopLayer();
     }
 
-    // 5. 对角光学折射亮边（左上纯白强高光 -> 中段通透 -> 右下冰白回光，复刻参考图水晶玻璃边缘）
+    // 5. 外圈深色压边 + 内圈极细顶部玻璃高光（彻底消除刺眼白边）
     ComPtr<ID2D1SolidColorBrush> outerRim;
-    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f * alpha), &outerRim))) {
+    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.36f * alpha), &outerRim))) {
         dc->DrawRoundedRectangle(
             D2D1::RoundedRect(D2D1::RectF(localRect.left + 0.4f, localRect.top + 0.4f,
                                           localRect.right - 0.4f, localRect.bottom - 0.4f),
                               std::max(cornerRadius - 0.4f, 1.0f), std::max(cornerRadius - 0.4f, 1.0f)),
-            outerRim.Get(), 0.75f);
+            outerRim.Get(), 0.85f);
     }
 
     D2D1_GRADIENT_STOP rimStops[4]{};
     if (isHighlighted) {
-        rimStops[0] = { 0.0f, D2D1::ColorF(0.75f, 0.94f, 1.0f, 0.98f * alpha) };
-        rimStops[1] = { 0.38f, D2D1::ColorF(0.55f, 0.84f, 1.0f, 0.42f * alpha) };
-        rimStops[2] = { 0.65f, D2D1::ColorF(0.60f, 0.88f, 1.0f, 0.35f * alpha) };
-        rimStops[3] = { 1.0f, D2D1::ColorF(0.85f, 0.96f, 1.0f, 0.90f * alpha) };
+        rimStops[0] = { 0.0f, D2D1::ColorF(0.75f, 0.94f, 1.0f, 0.48f * alpha) };
+        rimStops[1] = { 0.35f, D2D1::ColorF(0.55f, 0.84f, 1.0f, 0.14f * alpha) };
+        rimStops[2] = { 0.70f, D2D1::ColorF(0.60f, 0.88f, 1.0f, 0.08f * alpha) };
+        rimStops[3] = { 1.0f, D2D1::ColorF(0.85f, 0.96f, 1.0f, 0.24f * alpha) };
     } else {
-        rimStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f * alpha) };
-        rimStops[1] = { 0.36f, D2D1::ColorF(0.92f, 0.97f, 1.0f, 0.24f * alpha) };
-        rimStops[2] = { 0.68f, D2D1::ColorF(0.88f, 0.95f, 1.0f, 0.22f * alpha) };
-        rimStops[3] = { 1.0f, D2D1::ColorF(0.95f, 0.98f, 1.0f, 0.80f * alpha) };
+        rimStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.28f * alpha) };
+        rimStops[1] = { 0.28f, D2D1::ColorF(0.92f, 0.97f, 1.0f, 0.06f * alpha) };
+        rimStops[2] = { 0.75f, D2D1::ColorF(0.88f, 0.95f, 1.0f, 0.03f * alpha) };
+        rimStops[3] = { 1.0f, D2D1::ColorF(0.95f, 0.98f, 1.0f, 0.14f * alpha) };
     }
     ComPtr<ID2D1GradientStopCollection> rimCol;
     if (SUCCEEDED(dc->CreateGradientStopCollection(rimStops, 4, &rimCol))) {
         ComPtr<ID2D1LinearGradientBrush> rimBr;
         if (SUCCEEDED(dc->CreateLinearGradientBrush(
                 D2D1::LinearGradientBrushProperties(D2D1::Point2F(localRect.left, localRect.top),
-                                                    D2D1::Point2F(localRect.right, localRect.bottom)),
+                                                    D2D1::Point2F(localRect.left, localRect.bottom)),
                 rimCol.Get(), &rimBr))) {
             dc->DrawRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(localRect.left + 0.9f, localRect.top + 0.9f,
                                               localRect.right - 0.9f, localRect.bottom - 0.9f),
                                   std::max(cornerRadius - 0.9f, 1.0f), std::max(cornerRadius - 0.9f, 1.0f)),
-                rimBr.Get(), isHighlighted ? 1.85f : 1.25f);
+                rimBr.Get(), isHighlighted ? 1.2f : 0.85f);
         }
     }
 }

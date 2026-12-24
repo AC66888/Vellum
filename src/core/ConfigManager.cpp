@@ -55,6 +55,35 @@ bool ConfigManager::Load() {
         m_config.statusBarEnabled = j.value("statusBarEnabled", true);
         m_config.islandEnabled = j.value("islandEnabled", true);
         m_config.islandPinned = j.value("islandPinned", false);
+    m_config.islandScale = std::clamp(j.value("islandScale", 1.0f), 0.8f, 1.4f);
+    m_config.islandOLEDShift = j.value("islandOLEDShift", 0);
+    m_config.islandOcclusionAvoid = j.value("islandOcclusionAvoid", 1);
+        m_config.islandEdge = std::clamp(j.value("islandEdge", 0), 0, 3);
+        m_config.islandShowClock = j.value("islandShowClock", 1);
+        m_config.islandShowBattery = j.value("islandShowBattery", 1);
+        m_config.islandShowLyric = j.value("islandShowLyric", 1);
+        m_config.islandSlotOrder = j.value("islandSlotOrder", std::string("mail,focus,music,clock"));
+        m_config.launcherOrder.clear();
+        if (j.contains("launcherOrder") && j["launcherOrder"].is_array()) {
+            for (const auto& v : j["launcherOrder"]) {
+                if (v.is_string()) {
+                    m_config.launcherOrder.push_back(v.get<std::string>());
+                }
+            }
+        }
+        m_config.taskbarOrder.clear();
+        m_config.taskbarOrder.clear();
+        m_config.winbarPinnedApps.clear();
+        const char* wbKey = j.contains("winbar_pinned_apps") ? "winbar_pinned_apps" : "taskbarOrder";
+        if (j.contains(wbKey) && j[wbKey].is_array()) {
+            for (const auto& v : j[wbKey]) {
+                if (v.is_string()) {
+                    const std::string s = v.get<std::string>();
+                    m_config.taskbarOrder.push_back(s);
+                    m_config.winbarPinnedApps.push_back(s);
+                }
+            }
+        }
         m_config.islandPetEnabled = j.value("islandPetEnabled", true);
         m_config.onlineLyricsEnabled = j.value("onlineLyricsEnabled", true);
         m_config.aiRefreshMinutes = j.value("aiRefreshMinutes", 5);
@@ -64,16 +93,32 @@ bool ConfigManager::Load() {
         m_config.iconSize = j.value("iconSize", 48.0f);
         m_config.maxScale = j.value("maxScale", 1.45f);
         m_config.bottomMargin = j.value("bottomMargin", 12);
+        m_config.dockEdge = j.value("dockEdge", 0);
+        m_config.dockPositionMode = j.value("dockPositionMode", 0);
+        m_config.dockPositionOffset = j.value("dockPositionOffset", 0.0f);
+        m_config.dockIconSpacing = j.value("dockIconSpacing", 10.0f);
+        m_config.dockReach = j.value("dockReach", 2.8f);
+    m_config.dockAutoHide = j.value("dockAutoHide", 0);
+        m_config.dockReflection = j.value("dockReflection", false);
+        m_config.dockReflectionRatio = j.value("dockReflectionRatio", 50.0f);
         m_config.autoStart = j.value("autoStart", false);
         m_config.hideSystemTaskbar = j.value("hideSystemTaskbar", false);
+        m_config.themePreset = j.value("themePreset", std::string("frost"));
+        m_config.unifiedBarMode = j.value("unifiedBarMode", true);
+        m_config.bulgeEffect = j.value("bulgeEffect", true);
+        m_config.excludeFromCapture = j.value("excludeFromCapture", false);
+        m_config.winKeyLucentFirst = j.value("winKeyLucentFirst", false);
         m_config.dockShowLaunchpad = j.value("dockShowLaunchpad", true);
         m_config.dockShowSettings = j.value("dockShowSettings", true);
         m_config.dockShowControlCenter = j.value("dockShowControlCenter", true);
         m_config.dockShowRecycleBin = j.value("dockShowRecycleBin", true);
+        m_config.dockInitialized = j.value("dock_initialized", false);
 
         m_config.pinnedApps.clear();
-        if (j.contains("pinnedApps") && j["pinnedApps"].is_array()) {
-            for (const auto& item : j["pinnedApps"]) {
+        const char* dockKey = j.contains("dock_pinned_apps") ? "dock_pinned_apps" : "pinnedApps";
+        if (j.contains(dockKey) && j[dockKey].is_array()) {
+            m_config.dockInitialized = true;
+            for (const auto& item : j[dockKey]) {
                 DockAppItem app;
                 app.name = Utf8ToWide(item.value("name", ""));
                 app.path = Utf8ToWide(item.value("path", ""));
@@ -84,6 +129,9 @@ bool ConfigManager::Load() {
                     m_config.pinnedApps.push_back(std::move(app));
                 }
             }
+        } else if (!m_config.dockInitialized) {
+            SeedDefaultApps();
+            m_config.dockInitialized = true;
         }
         m_config.pinnedFolders.clear();
         if (j.contains("pinnedFolders") && j["pinnedFolders"].is_array()) {
@@ -120,7 +168,14 @@ bool ConfigManager::Load() {
             if (w.contains("music") && w["music"].is_object()) {
                 loadWidget(w["music"], m_config.musicWidget);
             }
+            if (w.contains("lyric") && w["lyric"].is_object()) {
+                loadWidget(w["lyric"], m_config.lyricWidget);
+            }
         }
+        m_config.weatherCity = Utf8ToWide(j.value("weatherCity", ""));
+        m_config.weatherLat = j.value("weatherLat", 0.0);
+        m_config.weatherLon = j.value("weatherLon", 0.0);
+        m_config.weatherHasCoords = j.value("weatherHasCoords", false);
         if (j.contains("wallpaper") && j["wallpaper"].is_object()) {
             const auto& wp = j["wallpaper"];
             m_config.wallpaper.enabled = wp.value("enabled", false);
@@ -143,6 +198,10 @@ bool ConfigManager::Load() {
                 acc.remainPath = Utf8ToWide(item.value("remainPath", ""));
                 acc.resetPath = Utf8ToWide(item.value("resetPath", ""));
                 acc.unit = Utf8ToWide(item.value("unit", "$"));
+                acc.subCycleHours = item.value("subCycleHours", 5);
+                acc.subAnchorEpoch = item.value("subAnchorEpoch", static_cast<int64_t>(0));
+                acc.subUsedCount = item.value("subUsedCount", 0);
+                acc.subLimitCount = item.value("subLimitCount", 50);
                 if (!acc.id.empty() && !acc.name.empty()) {
                     m_config.aiAccounts.push_back(std::move(acc));
                 }
@@ -180,6 +239,16 @@ bool ConfigManager::Save() const {
     j["statusBarEnabled"] = m_config.statusBarEnabled;
     j["islandEnabled"] = m_config.islandEnabled;
     j["islandPinned"] = m_config.islandPinned;
+    j["islandScale"] = m_config.islandScale;
+    j["islandOLEDShift"] = m_config.islandOLEDShift;
+    j["islandOcclusionAvoid"] = m_config.islandOcclusionAvoid;
+        j["islandEdge"] = m_config.islandEdge;
+        j["islandShowClock"] = m_config.islandShowClock;
+        j["islandShowBattery"] = m_config.islandShowBattery;
+        j["islandShowLyric"] = m_config.islandShowLyric;
+        j["islandSlotOrder"] = m_config.islandSlotOrder;
+        j["launcherOrder"] = m_config.launcherOrder;
+        j["taskbarOrder"] = m_config.taskbarOrder;
     j["islandPetEnabled"] = m_config.islandPetEnabled;
     j["onlineLyricsEnabled"] = m_config.onlineLyricsEnabled;
     j["aiRefreshMinutes"] = m_config.aiRefreshMinutes;
@@ -189,12 +258,27 @@ bool ConfigManager::Save() const {
     j["iconSize"] = m_config.iconSize;
     j["maxScale"] = m_config.maxScale;
     j["bottomMargin"] = m_config.bottomMargin;
+    j["dockEdge"] = m_config.dockEdge;
+    j["dockPositionMode"] = m_config.dockPositionMode;
+    j["dockPositionOffset"] = m_config.dockPositionOffset;
+    j["dockIconSpacing"] = m_config.dockIconSpacing;
+    j["dockReach"] = m_config.dockReach;
+    j["dockAutoHide"] = m_config.dockAutoHide;
+    j["dockReflection"] = m_config.dockReflection;
+    j["dockReflectionRatio"] = m_config.dockReflectionRatio;
     j["autoStart"] = m_config.autoStart;
     j["hideSystemTaskbar"] = m_config.hideSystemTaskbar;
+    j["themePreset"] = m_config.themePreset;
+    j["unifiedBarMode"] = m_config.unifiedBarMode;
+    j["bulgeEffect"] = m_config.bulgeEffect;
+    j["excludeFromCapture"] = m_config.excludeFromCapture;
+    j["winKeyLucentFirst"] = m_config.winKeyLucentFirst;
     j["dockShowLaunchpad"] = m_config.dockShowLaunchpad;
     j["dockShowSettings"] = m_config.dockShowSettings;
     j["dockShowControlCenter"] = m_config.dockShowControlCenter;
     j["dockShowRecycleBin"] = m_config.dockShowRecycleBin;
+    j["dock_initialized"] = true;
+    j["winbar_pinned_apps"] = m_config.taskbarOrder;
 
     json arr = json::array();
     for (const auto& app : m_config.pinnedApps) {
@@ -206,7 +290,7 @@ bool ConfigManager::Save() const {
             { "iconIndex", app.iconIndex }
         });
     }
-    j["pinnedApps"] = std::move(arr);
+    j["dock_pinned_apps"] = std::move(arr);
 
     json folderArr = json::array();
     for (const auto& f : m_config.pinnedFolders) {
@@ -229,8 +313,13 @@ bool ConfigManager::Save() const {
     };
     j["widgets"] = {
         { "clock", serializeWidget(m_config.clockWidget) },
-        { "music", serializeWidget(m_config.musicWidget) }
+        { "music", serializeWidget(m_config.musicWidget) },
+        { "lyric", serializeWidget(m_config.lyricWidget) }
     };
+    j["weatherCity"] = WideToUtf8(m_config.weatherCity);
+    j["weatherLat"] = m_config.weatherLat;
+    j["weatherLon"] = m_config.weatherLon;
+    j["weatherHasCoords"] = m_config.weatherHasCoords;
     j["wallpaper"] = {
         { "enabled", m_config.wallpaper.enabled },
         { "path", WideToUtf8(m_config.wallpaper.path) },
@@ -251,7 +340,11 @@ bool ConfigManager::Save() const {
             { "limitPath", WideToUtf8(acc.limitPath) },
             { "remainPath", WideToUtf8(acc.remainPath) },
             { "resetPath", WideToUtf8(acc.resetPath) },
-            { "unit", WideToUtf8(acc.unit) }
+            { "unit", WideToUtf8(acc.unit) },
+            { "subCycleHours", acc.subCycleHours },
+            { "subAnchorEpoch", acc.subAnchorEpoch },
+            { "subUsedCount", acc.subUsedCount },
+            { "subLimitCount", acc.subLimitCount }
         });
     }
     j["aiAccounts"] = std::move(aiArr);
@@ -304,6 +397,7 @@ bool ConfigManager::ImportFromFile(const std::wstring& srcPath) {
 }
 
 void ConfigManager::SeedDefaultApps() {
+    m_config.dockInitialized = true;
     m_config.pinnedApps.clear();
 
     auto tryAdd = [this](const wchar_t* name, const wchar_t* envPath) {

@@ -16,7 +16,12 @@ public:
 
     static bool IsSystemTaskbarHidden();
     static void SetSystemTaskbarHidden(bool hide);
+    static void HideSystemTaskbarAsync(HWND notifyHwnd, UINT notifyMsg);
+    static void EnsureTaskbarHookInstalled();
     static void RestoreSystemTaskbar();
+    static void SyncWorkAreaForHiddenTaskbar();
+    static void BeginTempTrayAccess();
+    static void EndTempTrayAccess();
     static void InstallTaskbarSafetyHooks();
 
 private:

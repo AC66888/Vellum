@@ -41,6 +41,12 @@ public:
 
     HWND OverlayHwnd() const { return m_overlayHwnd; }
     bool IsCreated() const { return m_overlayHwnd != nullptr; }
+    void SetPositionPx(int x, int y);
+    int PosX() const { return m_posX; }
+    int PosY() const { return m_posY; }
+    int WidthPx() const { return m_widthPx; }
+    int HeightPx() const { return m_heightPx; }
+    float DpiScale() const { return m_dpiScale; }
 
 protected:
     virtual bool OnCreateContent() { return true; }
@@ -53,12 +59,15 @@ protected:
     virtual void OnWidgetTimer(UINT_PTR /*timerId*/) {}
     virtual bool OnCustomMessage(UINT /*msg*/, WPARAM /*wParam*/, LPARAM /*lParam*/, LRESULT& /*outResult*/) { return false; }
     virtual void OnFullscreenStateChanged(bool /*isFullscreen*/) {}
+    virtual bool ShouldDrawGlassBackground() const { return true; }
+    virtual void OnAppendContextMenu(HMENU /*hMenu*/) {}
+    virtual bool OnContextMenuCommand(UINT /*cmd*/) { return false; }
 
     AppContext* Context() const { return m_ctx; }
     ID2D1DeviceContext* D2DContext() const { return m_d2dContext.Get(); }
-    float DpiScale() const { return m_dpiScale; }
     float WidthDip() const { return m_widthDip; }
     float HeightDip() const { return m_heightDip; }
+    bool UseDarkInk() const { return m_useDarkInk; }
 
 private:
     static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -71,6 +80,7 @@ private:
     void ApplyBackdropAcrylic(bool isLightTheme);
     void UpdateBackdropRoundRegion();
     void SyncBounds(bool elevateAboveDesktop);
+    void SampleBackdropLuminance();
     void DrawGlassCapsule(ID2D1DeviceContext* dc);
     POINT ApplyMagneticSnap(int rawX, int rawY) const;
     void ShowContextMenu(POINT screenPt);
@@ -100,6 +110,8 @@ private:
     int m_lastRegionH = 0;
 
     bool m_isLightTheme = false;
+    bool m_useDarkInk = false;
+    float m_backdropLuma = 0.5f;
     bool m_locked = false;
     bool m_fullscreenHidden = false;
     bool m_allowElevate = false;

@@ -109,6 +109,7 @@ bool WidgetBase::Create(AppContext& ctx, const WidgetConfig& cfg, POINT defaultP
     }
 
     SyncBounds(false);
+    SampleBackdropLuminance();
 
     if (!CreateRenderResources()) {
         Destroy();
@@ -261,24 +262,255 @@ void WidgetBase::SyncBounds(bool elevateAboveDesktop) {
     m_allowElevate = false;
 }
 
-void WidgetBase::DrawGlassCapsule(ID2D1DeviceContext* dc) {
+void WidgetBase::SetPositionPx(int x, int y) {
+    if (x == m_posX && y == m_posY) {
+        return;
+    }
+    m_posX = x;
+    m_posY = y;
+    SyncBounds(false);
+    SampleBackdropLuminance();
+    RenderNow();
+}
+
+void WidgetBase::SampleBackdropLuminance() {
     if (!m_ctx) {
         return;
     }
-    const D2D1_RECT_F rect = D2D1::RectF(0.0f, 0.0f, m_widthDip, m_heightDip);
-    GlassBackdrop::DrawLiquidGlassSurface(
-        dc,
-        m_ctx->Graphics().D2DFactory(),
-        m_ctx->Graphics().BlurredWallpaper(),
-        m_ctx->Graphics().WallpaperMonitorRect(),
-        rect,
-        m_cornerRadiusDip,
-        static_cast<float>(m_posX),
-        static_cast<float>(m_posY),
-        m_dpiScale,
-        1.0f,
-        m_isLightTheme,
-        false);
+    auto& gfx = m_ctx->Graphics();
+    ID3D11Texture2D* rawTex = gfx.RawWallpaperTexture();
+    ID3D11Device* d3dDev = gfx.D3DDevice();
+    ID3D11DeviceContext* d3dCtx = gfx.D3DContext();
+    if (!rawTex || !d3dDev || !d3dCtx) {
+        m_useDarkInk = m_isLightTheme;
+        return;
+    }
+
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    rawTex->GetDesc(&srcDesc);
+    if (srcDesc.Width == 0 || srcDesc.Height == 0) {
+        m_useDarkInk = m_isLightTheme;
+        return;
+    }
+
+    D3D11_TEXTURE2D_DESC stDesc{};
+    stDesc.Width = 1;
+    stDesc.Height = 1;
+    stDesc.MipLevels = 1;
+    stDesc.ArraySize = 1;
+    stDesc.Format = srcDesc.Format;
+    stDesc.SampleDesc.Count = 1;
+    stDesc.Usage = D3D11_USAGE_STAGING;
+    stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(d3dDev->CreateTexture2D(&stDesc, nullptr, &staging))) {
+        m_useDarkInk = m_isLightTheme;
+        return;
+    }
+
+    const RECT& monRect = gfx.WallpaperMonitorRect();
+    const float monW = static_cast<float>(std::max(1L, monRect.right - monRect.left));
+    const float monH = static_cast<float>(std::max(1L, monRect.bottom - monRect.top));
+
+    double lumaSum = 0.0;
+    int count = 0;
+    constexpr float kOffsets[3] = { 0.22f, 0.50f, 0.78f };
+    for (float fy : kOffsets) {
+        for (float fx : kOffsets) {
+            float sx = static_cast<float>(m_posX) + static_cast<float>(m_widthPx) * fx;
+            float sy = static_cast<float>(m_posY) + static_cast<float>(m_heightPx) * fy;
+            float u = std::clamp((sx - static_cast<float>(monRect.left)) / monW, 0.0f, 0.999f);
+            float v = std::clamp((sy - static_cast<float>(monRect.top)) / monH, 0.0f, 0.999f);
+
+            UINT px = std::min(srcDesc.Width - 1u, static_cast<UINT>(u * static_cast<float>(srcDesc.Width)));
+            UINT py = std::min(srcDesc.Height - 1u, static_cast<UINT>(v * static_cast<float>(srcDesc.Height)));
+            D3D11_BOX box{ px, py, 0, px + 1, py + 1, 1 };
+            d3dCtx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, rawTex, 0, &box);
+
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(d3dCtx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                const auto* p = static_cast<const uint8_t*>(mapped.pData);
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                if (srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+                    r = p[0] / 255.0f;
+                    g = p[1] / 255.0f;
+                    b = p[2] / 255.0f;
+                } else {
+                    // 默认 BGRA
+                    b = p[0] / 255.0f;
+                    g = p[1] / 255.0f;
+                    r = p[2] / 255.0f;
+                }
+                d3dCtx->Unmap(staging.Get(), 0);
+                lumaSum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                ++count;
+            }
+        }
+    }
+
+    if (count > 0) {
+        m_backdropLuma = static_cast<float>(lumaSum / static_cast<double>(count));
+        m_useDarkInk = (m_backdropLuma > 0.56f);
+    } else {
+        m_useDarkInk = m_isLightTheme;
+    }
+}
+
+void WidgetBase::DrawGlassCapsule(ID2D1DeviceContext* dc) {
+    if (!m_ctx || !dc) {
+        return;
+    }
+    using Microsoft::WRL::ComPtr;
+    ID2D1Factory1* factory = m_ctx->Graphics().D2DFactory();
+    if (!factory) {
+        return;
+    }
+
+    const D2D1_RECT_F localRect = D2D1::RectF(0.0f, 0.0f, m_widthDip, m_heightDip);
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(localRect, m_cornerRadiusDip, m_cornerRadiusDip);
+
+    ComPtr<ID2D1RoundedRectangleGeometry> clipGeom;
+    ComPtr<ID2D1Layer> clipLayer;
+    if (SUCCEEDED(factory->CreateRoundedRectangleGeometry(rr, &clipGeom)) &&
+        SUCCEEDED(dc->CreateLayer(&clipLayer))) {
+        dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeom.Get()), clipLayer.Get());
+
+        // 1. 高通透液态玻璃微凸透镜折射采样（清晰透出真实桌面壁纸，绝不发灰发闷）
+        if (ID2D1Bitmap1* blurredWallpaper = m_ctx->Graphics().BlurredWallpaper()) {
+            const RECT& monRect = m_ctx->Graphics().WallpaperMonitorRect();
+            const float monW = static_cast<float>(std::max(1L, monRect.right - monRect.left));
+            const float monH = static_cast<float>(std::max(1L, monRect.bottom - monRect.top));
+            const D2D1_SIZE_F bmpSz = blurredWallpaper->GetSize();
+            const float rectWpx = m_widthDip * m_dpiScale;
+            const float rectHpx = m_heightDip * m_dpiScale;
+
+            float u0 = (static_cast<float>(m_posX) - static_cast<float>(monRect.left)) / monW;
+            float v0 = (static_cast<float>(m_posY) - static_cast<float>(monRect.top)) / monH;
+            float u1 = (static_cast<float>(m_posX) + rectWpx - static_cast<float>(monRect.left)) / monW;
+            float v1 = (static_cast<float>(m_posY) + rectHpx - static_cast<float>(monRect.top)) / monH;
+
+            // 1.8% 边缘微凸透镜折射感
+            const float du = (u1 - u0) * 0.018f;
+            const float dv = (v1 - v0) * 0.018f;
+            u0 = std::clamp(u0 + du, 0.0f, 1.0f);
+            v0 = std::clamp(v0 + dv, 0.0f, 1.0f);
+            u1 = std::clamp(u1 - du, 0.0f, 1.0f);
+            v1 = std::clamp(v1 - dv, 0.0f, 1.0f);
+
+            if (u1 > u0 && v1 > v0) {
+                const D2D1_RECT_F srcR = D2D1::RectF(
+                    u0 * bmpSz.width, v0 * bmpSz.height,
+                    u1 * bmpSz.width, v1 * bmpSz.height);
+                dc->DrawBitmap(blurredWallpaper, localRect, 0.96f, D2D1_INTERPOLATION_MODE_LINEAR, srcR);
+            }
+        }
+
+        // 2. 自适应清透晶体水膜（零灰块！亮壁纸用晶莹清透白水膜，暗壁纸用极轻通透暗水膜）
+        D2D1_GRADIENT_STOP tintStops[3]{};
+        if (m_useDarkInk) {
+            tintStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.28f) };
+            tintStops[1] = { 0.50f, D2D1::ColorF(0.98f, 0.99f, 1.0f, 0.12f) };
+            tintStops[2] = { 1.0f, D2D1::ColorF(0.92f, 0.96f, 1.0f, 0.20f) };
+        } else {
+            tintStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f) };
+            tintStops[1] = { 0.55f, D2D1::ColorF(0.90f, 0.95f, 1.0f, 0.03f) };
+            tintStops[2] = { 1.0f, D2D1::ColorF(0.84f, 0.92f, 1.0f, 0.07f) };
+        }
+        ComPtr<ID2D1GradientStopCollection> tintCol;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(tintStops, 3, &tintCol))) {
+            ComPtr<ID2D1LinearGradientBrush> tintBr;
+            if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(
+                        D2D1::Point2F(0.0f, 0.0f),
+                        D2D1::Point2F(0.0f, m_heightDip)),
+                    tintCol.Get(), &tintBr))) {
+                dc->FillRectangle(localRect, tintBr.Get());
+            }
+        }
+
+        // 3. 顶部液态曲面折光高光带
+        D2D1_RECT_F topSheen = D2D1::RectF(0.0f, 0.0f, m_widthDip, std::min(m_heightDip * 0.28f, 34.0f));
+        D2D1_GRADIENT_STOP sheenStops[2]{
+            { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, m_useDarkInk ? 0.34f : 0.16f) },
+            { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> sheenCol;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(sheenStops, 2, &sheenCol))) {
+            ComPtr<ID2D1LinearGradientBrush> sheenBr;
+            if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(
+                        D2D1::Point2F(0.0f, 0.0f),
+                        D2D1::Point2F(0.0f, topSheen.bottom)),
+                    sheenCol.Get(), &sheenBr))) {
+                dc->FillRectangle(topSheen, sheenBr.Get());
+            }
+        }
+
+        // 4. 底部柔和光学回光
+        D2D1_RECT_F botGlow = D2D1::RectF(0.0f, m_heightDip - 16.0f, m_widthDip, m_heightDip);
+        D2D1_GRADIENT_STOP botStops[2]{
+            { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f) },
+            { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, m_useDarkInk ? 0.20f : 0.08f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> botCol;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(botStops, 2, &botCol))) {
+            ComPtr<ID2D1LinearGradientBrush> botBr;
+            if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(
+                        D2D1::Point2F(0.0f, botGlow.top),
+                        D2D1::Point2F(0.0f, botGlow.bottom)),
+                    botCol.Get(), &botBr))) {
+                dc->FillRectangle(botGlow, botBr.Get());
+            }
+        }
+
+        dc->PopLayer();
+    }
+
+    // 5. 外圈极柔光学压边（自然浮出桌面，不生硬不发黑）
+    ComPtr<ID2D1SolidColorBrush> outerRim;
+    const D2D1_COLOR_F outerColor = m_useDarkInk
+        ? D2D1::ColorF(0.10f, 0.18f, 0.30f, 0.14f)
+        : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.24f);
+    if (SUCCEEDED(dc->CreateSolidColorBrush(outerColor, &outerRim))) {
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(0.5f, 0.5f, m_widthDip - 0.5f, m_heightDip - 0.5f),
+                std::max(m_cornerRadiusDip - 0.5f, 1.0f),
+                std::max(m_cornerRadiusDip - 0.5f, 1.0f)),
+            outerRim.Get(), 0.75f);
+    }
+
+    // 6. 晶莹液态玻璃折射内高光描边（左上受光最亮，中段通透收隐，底边回光）
+    D2D1_GRADIENT_STOP rimStops[4]{};
+    if (m_useDarkInk) {
+        rimStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.88f) };
+        rimStops[1] = { 0.32f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.34f) };
+        rimStops[2] = { 0.72f, D2D1::ColorF(0.95f, 0.98f, 1.0f, 0.22f) };
+        rimStops[3] = { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.62f) };
+    } else {
+        rimStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.50f) };
+        rimStops[1] = { 0.30f, D2D1::ColorF(0.94f, 0.97f, 1.0f, 0.16f) };
+        rimStops[2] = { 0.72f, D2D1::ColorF(0.88f, 0.94f, 1.0f, 0.08f) };
+        rimStops[3] = { 1.0f, D2D1::ColorF(0.96f, 0.98f, 1.0f, 0.28f) };
+    }
+    ComPtr<ID2D1GradientStopCollection> rimCol;
+    if (SUCCEEDED(dc->CreateGradientStopCollection(rimStops, 4, &rimCol))) {
+        ComPtr<ID2D1LinearGradientBrush> rimBr;
+        if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(0.0f, 0.0f),
+                    D2D1::Point2F(m_widthDip * 0.28f, m_heightDip)),
+                rimCol.Get(), &rimBr))) {
+            dc->DrawRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(1.1f, 1.1f, m_widthDip - 1.1f, m_heightDip - 1.1f),
+                    std::max(m_cornerRadiusDip - 1.1f, 1.0f),
+                    std::max(m_cornerRadiusDip - 1.1f, 1.0f)),
+                rimBr.Get(), 1.15f);
+        }
+    }
 }
 
 void WidgetBase::RenderNow() {
@@ -290,8 +522,10 @@ void WidgetBase::RenderNow() {
     m_d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
     m_d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-    DrawGlassCapsule(m_d2dContext.Get());
-    OnDrawContent(m_d2dContext.Get(), m_widthDip, m_heightDip, m_isLightTheme);
+    if (ShouldDrawGlassBackground()) {
+        DrawGlassCapsule(m_d2dContext.Get());
+    }
+    OnDrawContent(m_d2dContext.Get(), m_widthDip, m_heightDip, m_useDarkInk);
 
     HRESULT hr = m_d2dContext->EndDraw();
     if (SUCCEEDED(hr)) {
@@ -333,6 +567,7 @@ void WidgetBase::OnDesktopShown() {
 void WidgetBase::RefreshTheme(bool isLightTheme) {
     m_isLightTheme = isLightTheme;
     ApplyBackdropAcrylic(m_isLightTheme);
+    SampleBackdropLuminance();
     RenderNow();
 }
 
@@ -409,6 +644,7 @@ void WidgetBase::ShowContextMenu(POINT screenPt) {
     }
 
     AppendMenuW(hMenu, MF_STRING | (m_locked ? MF_CHECKED : MF_UNCHECKED), kMenuIdLockPos, L"锁定位置");
+    OnAppendContextMenu(hMenu);
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, kMenuIdHideWidget, L"隐藏该组件");
 
@@ -434,6 +670,8 @@ void WidgetBase::ShowContextMenu(POINT screenPt) {
             auto cb = m_callbacks.onRequestHide;
             cb();
         }
+    } else if (cmd != 0) {
+        OnContextMenuCommand(cmd);
     }
 }
 
@@ -533,6 +771,8 @@ LRESULT WidgetBase::HandleOverlayMessage(UINT msg, WPARAM wParam, LPARAM lParam)
         if (m_dragging) {
             m_dragging = false;
             ReleaseCapture();
+            SampleBackdropLuminance();
+            RenderNow();
             if (m_callbacks.onPositionChanged) {
                 m_callbacks.onPositionChanged(m_posX, m_posY);
             }

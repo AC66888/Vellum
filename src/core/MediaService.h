@@ -28,8 +28,10 @@ struct MediaState {
     bool isPlaying = false;
     bool hasSession = false;
     ID2D1Bitmap1* coverBitmap = nullptr;
+    D2D1_COLOR_F coverAccent = D2D1::ColorF(0.45f, 0.72f, 1.0f, 1.0f);
+    bool hasCoverAccent = false;
 
-    // SMTC 时间线（零轮询，本地高精度 QPC 推算）
+    // SMTC 时间线（零轮询，本地高精度 QPC + LastUpdatedTime 推算）
     bool hasTimeline = false;
     double durationSec = 0.0;
     double anchorPosSec = 0.0;
@@ -62,36 +64,85 @@ public:
 
     const MediaState& State() const { return m_state; }
     double CurrentPositionSec() const;
+    bool IsLyricsEligibleSession() const;
     bool HasLyrics() const { return !m_lyrics.empty(); }
     bool GetCurrentLyric(double posSec, std::wstring& outText, double& outSecondsToNext) const;
+    bool GetLyricWindow(
+        double posSec,
+        std::wstring& outPrev,
+        std::wstring& outCurr,
+        std::wstring& outNext,
+        int& outCurrIndex,
+        double& outSecondsToNext) const;
+    bool GetLyricTiming(
+        double posSec,
+        std::wstring& outCurr,
+        std::wstring& outNext,
+        int& outCurrIndex,
+        double& outLineProgress) const;
+    // 返回 5 行级联歌词：[curr-2, curr-1, curr, curr+1, curr+2] 及本句扫光进度
+    bool GetLyricStage5(
+        double posSec,
+        std::wstring outLines[5],
+        int& outCurrIndex,
+        double& outLineProgress) const;
 
     void TrySkipPrevious();
     void TryTogglePlayPause();
     void TrySkipNext();
     void SeekToSeconds(double sec);
+    void PollSessionState();
+    int SessionCount() const;
+    void CycleNextSession();
+    std::wstring CurrentSourceLabel() const;
 
 private:
     struct Bridge;
 
     void InitSmtcAsync();
+    void StartNcmCdpSyncThread();
     void AttachCurrentSession();
+    void AttachSession(winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession const& targetSession);
+    void OnForegroundWindowChanged(HWND hwnd);
+    static void CALLBACK ForegroundWinEventProc(
+        HWINEVENTHOOK hWinEventHook, DWORD event, HWND hwnd,
+        LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
     void QuerySessionMediaAsync();
     void RefreshTimelineFromSession();
-    void DecodeCoverBitmap(const std::vector<uint8_t>& bytes);
+    void UploadDecodedCover(const std::vector<uint8_t>& bgraPixels, UINT width, UINT height, D2D1_COLOR_F accent, bool hasAccent);
+    static bool DecodeCoverOnWorker(
+        const std::vector<uint8_t>& encodedBytes,
+        std::vector<uint8_t>& outBgra,
+        UINT& outW,
+        UINT& outH,
+        D2D1_COLOR_F& outAccent,
+        bool& outHasAccent);
     void FetchLyricsAsync(const std::wstring& title, const std::wstring& artist);
     static std::vector<LyricLine> ParseLrc(const std::string& lrcUtf8);
     void NotifyListeners();
 
     GraphicsDevice* m_graphics = nullptr;
     HWND m_hostHwnd = nullptr;
+    HWINEVENTHOOK m_fgHook = nullptr;
     LARGE_INTEGER m_qpcFreq{};
     bool m_onlineLyricsEnabled = true;
 
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_decodeContext;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_coverBitmap;
-    std::vector<uint8_t> m_lastCoverBytes;
+    std::vector<uint8_t> m_lastCoverBgra;
+    UINT m_lastCoverW = 0;
+    UINT m_lastCoverH = 0;
+    D2D1_COLOR_F m_lastCoverAccent = D2D1::ColorF(0.45f, 0.72f, 1.0f, 1.0f);
+    bool m_lastCoverHasAccent = false;
 
     MediaState m_state;
+    bool m_syntheticTimeline = false;
+    bool m_lastSmtcPlaying = false;
+    bool m_hasLastSmtcPlaying = false;
+    int64_t m_lastSmtcPosTicks = -1;
+    double m_lastCdpPosSec = -1.0;
+    uint64_t m_lastUserToggleMs = 0;
+    std::wstring m_pinnedAppId;
     std::wstring m_lastLyricTrackKey;
     std::vector<LyricLine> m_lyrics;
     std::shared_ptr<Bridge> m_bridge;
@@ -99,6 +150,7 @@ private:
     winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager m_sessionManager{ nullptr };
     winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession m_currentSession{ nullptr };
     winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::CurrentSessionChanged_revoker m_sessionChangedRevoker;
+    winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::SessionsChanged_revoker m_sessionsChangedRevoker;
     winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession::MediaPropertiesChanged_revoker m_mediaPropsRevoker;
     winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession::PlaybackInfoChanged_revoker m_playbackInfoRevoker;
     winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession::TimelinePropertiesChanged_revoker m_timelineRevoker;

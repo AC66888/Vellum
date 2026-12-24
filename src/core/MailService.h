@@ -25,6 +25,8 @@ struct MailHeaderItem {
     std::wstring from;
     std::wstring subject;
     std::wstring dateText;
+    std::wstring snippet;
+    bool isUnread = true;
 };
 
 class MailService {
@@ -42,6 +44,12 @@ public:
     void Shutdown();
 
     void RefreshNow();
+    void MarkAsReadAsync(const std::wstring& accountId, const std::wstring& uid);
+    static bool TestConnection(
+        const MailAccountConfig& acc,
+        const std::wstring& password,
+        int& outUnreadCount,
+        std::wstring& outErr);
     void OnHostMessage();
 
     void AddListener(void* token, std::function<void(const MailHeaderItem* newMail)> cb);

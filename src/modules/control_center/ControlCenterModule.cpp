@@ -41,11 +41,15 @@ bool PtInRectF(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
-constexpr D2D1_RECT_F kWifiTile = { 16.0f, 16.0f, 164.0f, 76.0f };
-constexpr D2D1_RECT_F kBtTile = { 176.0f, 16.0f, 324.0f, 76.0f };
-constexpr D2D1_RECT_F kMuteBtn = { 16.0f, 114.0f, 44.0f, 142.0f };
-constexpr D2D1_RECT_F kVolSlider = { 52.0f, 114.0f, 282.0f, 142.0f };
-constexpr D2D1_RECT_F kBrightSlider = { 52.0f, 184.0f, 282.0f, 212.0f };
+constexpr D2D1_RECT_F kWifiTile = { 16.0f, 16.0f, 172.0f, 82.0f };
+constexpr D2D1_RECT_F kBtTile = { 184.0f, 16.0f, 340.0f, 82.0f };
+constexpr D2D1_RECT_F kVolCard = { 16.0f, 94.0f, 340.0f, 168.0f };
+constexpr D2D1_RECT_F kMuteBtn = { 28.0f, 128.0f, 56.0f, 156.0f };
+constexpr D2D1_RECT_F kVolSlider = { 28.0f, 128.0f, 286.0f, 156.0f };
+constexpr D2D1_RECT_F kBrightCard = { 16.0f, 180.0f, 340.0f, 254.0f };
+constexpr D2D1_RECT_F kBrightIcon = { 28.0f, 214.0f, 56.0f, 242.0f };
+constexpr D2D1_RECT_F kBrightSlider = { 28.0f, 214.0f, 286.0f, 242.0f };
+constexpr D2D1_RECT_F kDeviceCard = { 16.0f, 266.0f, 340.0f, 430.0f };
 
 } // namespace
 
@@ -56,6 +60,11 @@ ControlCenterModule::~ControlCenterModule() {
 bool ControlCenterModule::Init(AppContext& ctx) {
     m_ctx = &ctx;
     m_isLightTheme = ctx.IsLightTheme();
+    ctx.RegisterTransientPopupCloser(this, [this]() {
+        if (m_isOpen) {
+            DestroyPanelNow();
+        }
+    });
     return true;
 }
 
@@ -96,6 +105,7 @@ bool ControlCenterModule::OpenPanel() {
         return false;
     }
     if (m_isOpen && m_overlayHwnd) {
+        m_ctx->NotifyTransientPopupOpened(this);
         m_closing = false;
         m_openProgress.target = 1.0f;
         SetForegroundWindow(m_overlayHwnd);
@@ -103,6 +113,7 @@ bool ControlCenterModule::OpenPanel() {
         return true;
     }
 
+    m_ctx->NotifyTransientPopupOpened(this);
     m_isLightTheme = m_ctx->IsLightTheme();
     HINSTANCE hInst = m_ctx->Instance();
 
@@ -135,6 +146,11 @@ bool ControlCenterModule::OpenPanel() {
         DestroyPanelNow();
         return false;
     }
+
+    const COLORREF noBorder = DWMWA_COLOR_NONE;
+    DwmSetWindowAttribute(m_overlayHwnd, DWMWA_BORDER_COLOR, &noBorder, sizeof(noBorder));
+    const DWM_WINDOW_CORNER_PREFERENCE noRound = DWMWCP_DONOTROUND;
+    DwmSetWindowAttribute(m_overlayHwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &noRound, sizeof(noRound));
 
     HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
@@ -179,6 +195,7 @@ void ControlCenterModule::DestroyPanelNow() {
     m_audio.Shutdown();
     m_brightness.Shutdown();
 
+    m_fluentFmt.Reset();
     m_subFmt.Reset();
     m_labelFmt.Reset();
     m_titleFmt.Reset();
@@ -274,9 +291,12 @@ bool ControlCenterModule::CreateTextFormats() {
         return false;
     }
     auto makeFmt = [&](float size, DWRITE_FONT_WEIGHT w, Microsoft::WRL::ComPtr<IDWriteTextFormat>& out) -> bool {
-        if (FAILED(dw->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+        if (FAILED(dw->CreateTextFormat(L"Segoe UI Variable", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
                                         DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &out))) {
-            return false;
+            if (FAILED(dw->CreateTextFormat(L"Microsoft YaHei UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                                            DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &out))) {
+                return false;
+            }
         }
         out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -287,9 +307,23 @@ bool ControlCenterModule::CreateTextFormats() {
         }
         return true;
     };
-    return makeFmt(14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, m_titleFmt) &&
-           makeFmt(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, m_labelFmt) &&
-           makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, m_subFmt);
+    bool ok = makeFmt(13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, m_titleFmt) &&
+              makeFmt(12.5f, DWRITE_FONT_WEIGHT_MEDIUM, m_labelFmt) &&
+              makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, m_subFmt);
+    if (ok) {
+        if (FAILED(dw->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                        15.5f, L"", &m_fluentFmt))) {
+            dw->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                 15.5f, L"", &m_fluentFmt);
+        }
+        if (m_fluentFmt) {
+            m_fluentFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_fluentFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+    return ok;
 }
 
 void ControlCenterModule::ApplyBackdropAcrylic(bool /*isLightTheme*/) {
@@ -370,10 +404,11 @@ bool ControlCenterModule::OnRenderFrame(float dt) {
 
 void ControlCenterModule::DrawPanel(ID2D1DeviceContext* dc, float alpha) {
     using Microsoft::WRL::ComPtr;
+    dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, kPanelW, kPanelH);
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(full, kCornerRadius, kCornerRadius);
 
-    // 1. GPU 硬件液态玻璃基底 + 1px 渐变高光描边（无 Win11 Acrylic 黑白块/卡顿）
+    // 1. 三层暗色毛玻璃景深：L0 主底板 rgba(22,24,30,0.80) + 外圈深色压边 rgba(0,0,0,0.45) + 内圈顶部微高光 rgba(255,255,255,0.14)
     GlassBackdrop::DrawLiquidGlassSurface(
         dc,
         m_ctx->Graphics().D2DFactory(),
@@ -385,146 +420,192 @@ void ControlCenterModule::DrawPanel(ID2D1DeviceContext* dc, float alpha) {
         static_cast<float>(m_baseY),
         m_dpiScale,
         alpha,
-        m_isLightTheme,
+        false,
         false);
 
-    D2D1_GRADIENT_STOP borderStops[3]{
-        { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, (m_isLightTheme ? 0.72f : 0.55f) * alpha) },
-        { 0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, (m_isLightTheme ? 0.25f : 0.15f) * alpha) },
-        { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, (m_isLightTheme ? 0.45f : 0.30f) * alpha) }
+    ComPtr<ID2D1SolidColorBrush> veilBrush;
+    dc->CreateSolidColorBrush(D2D1::ColorF(22.0f / 255.0f, 24.0f / 255.0f, 30.0f / 255.0f, 0.80f * alpha), &veilBrush);
+    if (veilBrush) {
+        dc->FillRoundedRectangle(rr, veilBrush.Get());
+    }
+
+    ComPtr<ID2D1SolidColorBrush> outerRimBrush;
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.45f * alpha), &outerRimBrush);
+    if (outerRimBrush) {
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, kPanelW - 0.5f, kPanelH - 0.5f), kCornerRadius - 0.5f, kCornerRadius - 0.5f),
+            outerRimBrush.Get(), 1.0f);
+    }
+
+    D2D1_GRADIENT_STOP innerRimStops[3]{
+        { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f * alpha) },
+        { 0.35f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f * alpha) },
+        { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.02f * alpha) }
     };
-    ComPtr<ID2D1GradientStopCollection> borderCol;
-    if (SUCCEEDED(dc->CreateGradientStopCollection(borderStops, 3, &borderCol))) {
-        ComPtr<ID2D1LinearGradientBrush> borderBrush;
+    ComPtr<ID2D1GradientStopCollection> innerRimCol;
+    if (SUCCEEDED(dc->CreateGradientStopCollection(innerRimStops, 3, &innerRimCol))) {
+        ComPtr<ID2D1LinearGradientBrush> innerRimBr;
         if (SUCCEEDED(dc->CreateLinearGradientBrush(
                 D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, kPanelH)),
-                borderCol.Get(),
-                &borderBrush))) {
+                innerRimCol.Get(), &innerRimBr))) {
             dc->DrawRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, kPanelW - 0.5f, kPanelH - 0.5f), kCornerRadius - 0.5f, kCornerRadius - 0.5f),
-                borderBrush.Get(),
-                1.0f);
+                D2D1::RoundedRect(D2D1::RectF(1.5f, 1.5f, kPanelW - 1.5f, kPanelH - 1.5f), kCornerRadius - 1.5f, kCornerRadius - 1.5f),
+                innerRimBr.Get(), 1.0f);
         }
     }
 
-    D2D1_COLOR_F fgCol = m_isLightTheme ? D2D1::ColorF(0.08f, 0.10f, 0.14f, 0.95f * alpha)
-                                        : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f * alpha);
-    D2D1_COLOR_F subCol = m_isLightTheme ? D2D1::ColorF(0.20f, 0.26f, 0.36f, 0.72f * alpha)
-                                         : D2D1::ColorF(0.80f, 0.87f, 0.96f, 0.68f * alpha);
-    D2D1_COLOR_F accentCol = D2D1::ColorF(0.32f, 0.68f, 1.0f, 0.92f * alpha);
+    ComPtr<ID2D1SolidColorBrush> fgBrush, subBrush, mutedBrush, cardBrush, cardBorderBrush, hoverBrush;
+    ComPtr<ID2D1SolidColorBrush> accentBrush, accentSoftBrush, pillTrackBrush, pillRimBrush, whiteBrush, darkIconBrush, offDiscBrush;
+    dc->CreateSolidColorBrush(D2D1::ColorF(0xF5F7FA, 0.98f * alpha), &fgBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.68f * alpha), &subBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.45f * alpha), &mutedBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.055f * alpha), &cardBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.075f * alpha), &cardBorderBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f * alpha), &hoverBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0x0A84FF, 0.98f * alpha), &accentBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0x0A84FF, 0.20f * alpha), &accentSoftBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.30f * alpha), &pillTrackBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f * alpha), &pillRimBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f * alpha), &whiteBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0x1C1F26, 0.92f * alpha), &darkIconBrush);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f * alpha), &offDiscBrush);
 
-    ComPtr<ID2D1SolidColorBrush> fgBrush, subBrush, cardBrush, hoverBrush, accentBrush, trackBrush, dimBrush;
-    dc->CreateSolidColorBrush(fgCol, &fgBrush);
-    dc->CreateSolidColorBrush(subCol, &subBrush);
-    dc->CreateSolidColorBrush(
-        m_isLightTheme ? D2D1::ColorF(0.10f, 0.16f, 0.28f, 0.08f * alpha) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f * alpha),
-        &cardBrush);
-    dc->CreateSolidColorBrush(
-        m_isLightTheme ? D2D1::ColorF(0.10f, 0.16f, 0.28f, 0.15f * alpha) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.17f * alpha),
-        &hoverBrush);
-    dc->CreateSolidColorBrush(accentCol, &accentBrush);
-    dc->CreateSolidColorBrush(
-        m_isLightTheme ? D2D1::ColorF(0.10f, 0.16f, 0.28f, 0.16f * alpha) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f * alpha),
-        &trackBrush);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.55f, 0.58f, 0.64f, 0.45f * alpha), &dimBrush);
+    auto drawBentoCard = [&](const D2D1_RECT_F& r, bool hovered = false) {
+        D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(r, 14.0f, 14.0f);
+        dc->FillRoundedRectangle(crr, hovered ? hoverBrush.Get() : cardBrush.Get());
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 13.5f, 13.5f),
+            cardBorderBrush.Get(), 0.8f);
+    };
 
-    // 2. 顶部 Wi-Fi 与蓝牙快捷磁贴
-    auto drawTile = [&](const D2D1_RECT_F& r, const wchar_t* title, const std::wstring& sub, bool active) {
-        bool hov = PtInRectF(r, m_mouseDipX, m_mouseDipY);
-        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), hov ? hoverBrush.Get() : cardBrush.Get());
-        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.left + 22.0f, (r.top + r.bottom) * 0.5f), 11.0f, 11.0f),
-                        active ? accentBrush.Get() : trackBrush.Get());
+    // 2. 顶部 Wi-Fi / 蓝牙双列 Bento 卡片（左侧 32px 圆形底盘 + 右侧粗体标题与实时副标题）
+    auto drawTile = [&](const D2D1_RECT_F& r, const wchar_t* glyph, const wchar_t* title, const std::wstring& sub, bool active) {
+        const bool hov = PtInRectF(r, m_mouseDipX, m_mouseDipY);
+        drawBentoCard(r, hov);
+        const float cx = r.left + 28.0f;
+        const float cy = (r.top + r.bottom) * 0.5f;
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 16.0f, 16.0f),
+                        active ? accentBrush.Get() : offDiscBrush.Get());
+        if (m_fluentFmt && whiteBrush) {
+            dc->DrawTextW(glyph, 1, m_fluentFmt.Get(),
+                          D2D1::RectF(cx - 14.0f, cy - 14.0f, cx + 14.0f, cy + 14.0f),
+                          active ? whiteBrush.Get() : fgBrush.Get());
+        }
         if (m_titleFmt && fgBrush) {
             dc->DrawTextW(title, static_cast<UINT32>(wcslen(title)), m_titleFmt.Get(),
-                          D2D1::RectF(r.left + 40.0f, r.top + 10.0f, r.right - 8.0f, r.top + 32.0f), fgBrush.Get());
+                          D2D1::RectF(r.left + 52.0f, r.top + 13.0f, r.right - 10.0f, r.top + 35.0f), fgBrush.Get());
         }
         if (m_subFmt && subBrush) {
             dc->DrawTextW(sub.c_str(), static_cast<UINT32>(sub.size()), m_subFmt.Get(),
-                          D2D1::RectF(r.left + 40.0f, r.top + 32.0f, r.right - 8.0f, r.bottom - 8.0f), subBrush.Get());
+                          D2D1::RectF(r.left + 52.0f, r.top + 35.0f, r.right - 10.0f, r.bottom - 10.0f), subBrush.Get());
         }
     };
 
-    std::wstring wifiSub = m_wifi.connected ? m_wifi.ssid : (m_wifi.hasAdapter ? L"未连接" : L"网络设置");
-    drawTile(kWifiTile, L"Wi-Fi", wifiSub, m_wifi.connected);
-    drawTile(kBtTile, L"蓝牙", L"打开设置", false);
+    const std::wstring wifiSub = m_wifi.connected ? m_wifi.ssid : (m_wifi.hasAdapter ? L"未连接" : L"网络设置");
+    drawTile(kWifiTile, L"\uE701", L"Wi-Fi", wifiSub, m_wifi.connected);
+    drawTile(kBtTile, L"\uE702", L"蓝牙", L"打开设置", false);
 
-    // 3. 主音量滑块
-    if (m_labelFmt && fgBrush) {
-        dc->DrawTextW(L"声音", 2, m_labelFmt.Get(), D2D1::RectF(18.0f, 88.0f, 120.0f, 110.0f), fgBrush.Get());
-    }
-    dc->FillRoundedRectangle(D2D1::RoundedRect(kMuteBtn, 10.0f, 10.0f),
-                             PtInRectF(kMuteBtn, m_mouseDipX, m_mouseDipY) ? hoverBrush.Get() : cardBrush.Get());
-    if (m_subFmt && fgBrush) {
-        const wchar_t* muteTxt = m_audio.IsMuted() ? L"静" : L"音";
-        dc->DrawTextW(muteTxt, 1, m_subFmt.Get(),
-                      D2D1::RectF(kMuteBtn.left + 8.0f, kMuteBtn.top, kMuteBtn.right, kMuteBtn.bottom),
-                      m_audio.IsMuted() ? dimBrush.Get() : fgBrush.Get());
-    }
+    // macOS 同款 28px 高全圆角粗胶囊一体化滑块（深透轨道 + 纯白实心填充 + 矢量图标嵌于最左侧内部）
+    auto drawPillSlider = [&](const D2D1_RECT_F& r, float ratio, bool enabled, const wchar_t* glyph, const wchar_t* pctText) {
+        const float rad = (r.bottom - r.top) * 0.5f;
+        const D2D1_ROUNDED_RECT trackRR = D2D1::RoundedRect(r, rad, rad);
+        dc->FillRoundedRectangle(trackRR, pillTrackBrush.Get());
 
-    auto drawSlider = [&](const D2D1_RECT_F& r, float ratio, bool enabled, const wchar_t* pctText) {
-        float cy = (r.top + r.bottom) * 0.5f;
-        D2D1_RECT_F track = D2D1::RectF(r.left, cy - 4.0f, r.right, cy + 4.0f);
-        dc->FillRoundedRectangle(D2D1::RoundedRect(track, 4.0f, 4.0f), trackBrush.Get());
-        float fillRight = r.left + std::clamp(ratio, 0.0f, 1.0f) * (r.right - r.left);
-        D2D1_RECT_F fill = D2D1::RectF(r.left, cy - 4.0f, std::max(fillRight, r.left + 8.0f), cy + 4.0f);
-        dc->FillRoundedRectangle(D2D1::RoundedRect(fill, 4.0f, 4.0f), enabled ? accentBrush.Get() : dimBrush.Get());
-        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fillRight, cy), 7.5f, 7.5f),
-                        enabled ? fgBrush.Get() : dimBrush.Get());
+        const float clamped = std::clamp(ratio, 0.0f, 1.0f);
+        const float trackW = r.right - r.left;
+        const float fillW = enabled ? std::max(r.bottom - r.top, clamped * trackW) : 0.0f;
+
+        if (fillW > 1.0f) {
+            ComPtr<ID2D1RoundedRectangleGeometry> pillClip;
+            if (ID2D1Factory1* fac = m_ctx->Graphics().D2DFactory();
+                fac && SUCCEEDED(fac->CreateRoundedRectangleGeometry(trackRR, &pillClip))) {
+                dc->PushLayer(D2D1::LayerParameters1(r, pillClip.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE), nullptr);
+                D2D1_RECT_F fillR = D2D1::RectF(r.left, r.top, r.left + fillW, r.bottom);
+                dc->FillRoundedRectangle(D2D1::RoundedRect(fillR, rad, rad), whiteBrush.Get());
+                dc->PopLayer();
+            }
+        }
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad - 0.5f, rad - 0.5f),
+            pillRimBrush.Get(), 0.75f);
+
+        // 图标直接嵌在胶囊轨道最左侧内部
+        const D2D1_RECT_F iconR = D2D1::RectF(r.left, r.top, r.left + (r.bottom - r.top), r.bottom);
+        if (m_fluentFmt) {
+            dc->DrawTextW(glyph, 1, m_fluentFmt.Get(), iconR,
+                          (enabled && fillW >= (r.bottom - r.top)) ? darkIconBrush.Get() : mutedBrush.Get());
+        }
+        // 右侧等宽百分比
         if (m_subFmt) {
+            m_subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
             dc->DrawTextW(pctText, static_cast<UINT32>(wcslen(pctText)), m_subFmt.Get(),
-                          D2D1::RectF(r.right + 10.0f, r.top, kPanelW - 14.0f, r.bottom),
-                          enabled ? fgBrush.Get() : subBrush.Get());
+                          D2D1::RectF(r.right + 6.0f, r.top, kPanelW - 24.0f, r.bottom),
+                          enabled ? fgBrush.Get() : mutedBrush.Get());
+            m_subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
     };
 
+    // 3. 声音粗胶囊 Bento 卡片
+    drawBentoCard(kVolCard);
+    if (m_labelFmt && fgBrush) {
+        dc->DrawTextW(L"声音", 2, m_labelFmt.Get(),
+                      D2D1::RectF(kVolCard.left + 14.0f, kVolCard.top + 9.0f, kVolCard.left + 180.0f, kVolCard.top + 27.0f),
+                      fgBrush.Get());
+    }
     wchar_t volPct[16]{};
     swprintf_s(volPct, L"%d%%", static_cast<int>(std::lround(m_audio.Volume() * 100.0f)));
-    drawSlider(kVolSlider, m_audio.IsMuted() ? 0.0f : m_audio.Volume(), !m_audio.IsMuted(), volPct);
+    drawPillSlider(kVolSlider, m_audio.IsMuted() ? 0.0f : m_audio.Volume(), !m_audio.IsMuted(),
+                   m_audio.IsMuted() ? L"\uE74F" : L"\uE995", volPct);
 
-    // 4. 屏幕亮度滑块（异步 DDC/CI，不支持时优雅置灰）
-    bool brightOk = m_brightness.IsSupported();
+    // 4. 亮度粗胶囊 Bento 卡片
+    drawBentoCard(kBrightCard);
+    const bool brightOk = m_brightness.IsSupported();
     if (m_labelFmt) {
-        const wchar_t* bTitle = brightOk ? L"亮度" : L"亮度（当前显示器不支持调光）";
+        const wchar_t* bTitle = brightOk ? L"显示器亮度" : L"显示器亮度 · 不支持调光";
         dc->DrawTextW(bTitle, static_cast<UINT32>(wcslen(bTitle)), m_labelFmt.Get(),
-                      D2D1::RectF(18.0f, 158.0f, kPanelW - 16.0f, 180.0f),
-                      brightOk ? fgBrush.Get() : subBrush.Get());
-    }
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(16.0f, 184.0f, 44.0f, 212.0f), 10.0f, 10.0f), cardBrush.Get());
-    if (m_subFmt) {
-        dc->DrawTextW(L"亮", 1, m_subFmt.Get(), D2D1::RectF(24.0f, 184.0f, 44.0f, 212.0f),
-                      brightOk ? fgBrush.Get() : dimBrush.Get());
+                      D2D1::RectF(kBrightCard.left + 14.0f, kBrightCard.top + 9.0f, kBrightCard.right - 14.0f, kBrightCard.top + 27.0f),
+                      brightOk ? fgBrush.Get() : mutedBrush.Get());
     }
     wchar_t brPct[16]{};
     swprintf_s(brPct, L"%d%%", m_brightness.BrightnessPercent());
-    drawSlider(kBrightSlider, static_cast<float>(m_brightness.BrightnessPercent()) / 100.0f, brightOk, brightOk ? brPct : L"--");
+    drawPillSlider(kBrightSlider, static_cast<float>(m_brightness.BrightnessPercent()) / 100.0f, brightOk,
+                   L"\uE706", brightOk ? brPct : L"--");
 
-    // 5. 音频输出设备一键切换列表
+    // 5. 底部音频输出设备列表（精致单行高亮态 + 选中对勾 \uE73E）
+    drawBentoCard(kDeviceCard);
     if (m_labelFmt && fgBrush) {
-        dc->DrawTextW(L"音频输出设备", 6, m_labelFmt.Get(), D2D1::RectF(18.0f, 226.0f, 200.0f, 248.0f), fgBrush.Get());
+        dc->DrawTextW(L"音频输出", 4, m_labelFmt.Get(),
+                      D2D1::RectF(kDeviceCard.left + 14.0f, kDeviceCard.top + 9.0f, kDeviceCard.right - 14.0f, kDeviceCard.top + 27.0f),
+                      fgBrush.Get());
     }
 
     const auto& devices = m_audio.Devices();
     constexpr int kMaxVisible = 4;
-    constexpr float kRowH = 32.0f;
-    int maxScroll = std::max(0, static_cast<int>(devices.size()) - kMaxVisible);
+    constexpr float kRowH = 29.0f;
+    const int maxScroll = std::max(0, static_cast<int>(devices.size()) - kMaxVisible);
     m_deviceScroll = std::clamp(m_deviceScroll, 0, maxScroll);
 
     for (int row = 0; row < kMaxVisible; ++row) {
-        size_t idx = static_cast<size_t>(m_deviceScroll + row);
+        const size_t idx = static_cast<size_t>(m_deviceScroll + row);
         if (idx >= devices.size()) {
             break;
         }
-        float y = 252.0f + row * (kRowH + 4.0f);
-        D2D1_RECT_F r = D2D1::RectF(16.0f, y, kPanelW - 16.0f, y + kRowH);
-        bool hov = PtInRectF(r, m_mouseDipX, m_mouseDipY);
-        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 10.0f, 10.0f),
-                                 (devices[idx].isDefault || hov) ? hoverBrush.Get() : cardBrush.Get());
-        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.left + 14.0f, (r.top + r.bottom) * 0.5f), 4.0f, 4.0f),
-                        devices[idx].isDefault ? accentBrush.Get() : trackBrush.Get());
+        const float y = kDeviceCard.top + 32.0f + row * (kRowH + 3.0f);
+        const D2D1_RECT_F r = D2D1::RectF(kDeviceCard.left + 10.0f, y, kDeviceCard.right - 10.0f, y + kRowH);
+        const bool hov = PtInRectF(r, m_mouseDipX, m_mouseDipY);
+        const bool isDef = devices[idx].isDefault;
+        if (isDef || hov) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(r, 9.0f, 9.0f),
+                                     isDef ? accentSoftBrush.Get() : hoverBrush.Get());
+        }
         if (m_subFmt) {
             dc->DrawTextW(devices[idx].name.c_str(), static_cast<UINT32>(devices[idx].name.size()),
-                          m_subFmt.Get(), D2D1::RectF(r.left + 26.0f, r.top, r.right - 10.0f, r.bottom),
-                          devices[idx].isDefault ? fgBrush.Get() : subBrush.Get());
+                          m_subFmt.Get(), D2D1::RectF(r.left + 12.0f, r.top, r.right - 30.0f, r.bottom),
+                          isDef ? fgBrush.Get() : subBrush.Get());
+        }
+        if (isDef && m_fluentFmt && accentBrush) {
+            dc->DrawTextW(L"\uE73E", 1, m_fluentFmt.Get(),
+                          D2D1::RectF(r.right - 26.0f, r.top, r.right - 6.0f, r.bottom), accentBrush.Get());
         }
     }
 }
@@ -566,14 +647,14 @@ void ControlCenterModule::HandleClick(float dipX, float dipY) {
 
     const auto& devices = m_audio.Devices();
     constexpr int kMaxVisible = 4;
-    constexpr float kRowH = 32.0f;
+    constexpr float kRowH = 29.0f;
     for (int row = 0; row < kMaxVisible; ++row) {
         size_t idx = static_cast<size_t>(m_deviceScroll + row);
         if (idx >= devices.size()) {
             break;
         }
-        float y = 252.0f + row * (kRowH + 4.0f);
-        D2D1_RECT_F r = D2D1::RectF(16.0f, y, kPanelW - 16.0f, y + kRowH);
+        float y = kDeviceCard.top + 32.0f + row * (kRowH + 4.0f);
+        D2D1_RECT_F r = D2D1::RectF(kDeviceCard.left + 10.0f, y, kDeviceCard.right - 10.0f, y + kRowH);
         if (PtInRectF(r, dipX, dipY)) {
             m_audio.SetDefaultOutputDevice(devices[idx].id);
             if (m_ctx) {
@@ -624,6 +705,11 @@ LRESULT ControlCenterModule::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
         float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
         float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
+        if (PtInRectF(kMuteBtn, dipX, dipY)) {
+            m_audio.ToggleMute();
+            if (m_ctx) m_ctx->RequestFrame();
+            return 0;
+        }
         if (PtInRectF(kVolSlider, dipX, dipY)) {
             m_draggingSlider = 1;
             SetCapture(m_overlayHwnd);
@@ -682,6 +768,11 @@ LRESULT ControlCenterModule::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPara
         if (LOWORD(wParam) == WA_INACTIVE) {
             CloseAnimated();
         }
+        return 0;
+
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        m_draggingSlider = 0;
         return 0;
 
     case WM_KILLFOCUS:

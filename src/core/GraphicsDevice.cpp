@@ -137,6 +137,9 @@ bool GraphicsDevice::CreateDeviceResources() {
 }
 
 void GraphicsDevice::ReleaseDeviceResources() {
+    m_rawWallpaperSRV.Reset();
+    m_rawWallpaperTex.Reset();
+    m_sharpWallpaper.Reset();
     m_blurredWallpaper.Reset();
     m_dcompDevice.Reset();
     m_d2dDevice.Reset();
@@ -239,6 +242,9 @@ bool GraphicsDevice::CreateD2DDeviceContext(ComPtr<ID2D1DeviceContext>& outConte
 }
 
 void GraphicsDevice::RefreshBlurredWallpaper() {
+    m_rawWallpaperSRV.Reset();
+    m_rawWallpaperTex.Reset();
+    m_sharpWallpaper.Reset();
     m_blurredWallpaper.Reset();
     if (!m_d2dDevice || !m_wicFactory) {
         return;
@@ -347,21 +353,136 @@ void GraphicsDevice::RefreshBlurredWallpaper() {
     }
 
     blurEffect->SetInput(0, rawBmp.Get());
-    blurEffect->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 4.2f);
+    blurEffect->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 3.6f);
     blurEffect->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
     blurEffect->SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED);
 
     satEffect->SetInputEffect(0, blurEffect.Get());
-    satEffect->SetValue(D2D1_SATURATION_PROP_SATURATION, 1.25f);
+    satEffect->SetValue(D2D1_SATURATION_PROP_SATURATION, 1.45f);
 
     dc->SetTarget(blurred.Get());
     dc->BeginDraw();
     dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
     dc->DrawImage(satEffect.Get());
-    if (SUCCEEDED(dc->EndDraw())) {
-        m_blurredWallpaper = blurred;
-    }
+    const bool blurDrew = SUCCEEDED(dc->EndDraw());
     dc->SetTarget(nullptr);
+
+    // 关键：带 D2D1_BITMAP_OPTIONS_TARGET 的位图只能当渲染目标，不能作为 DrawBitmap 的源，
+    // 直接拿它去画会因为非法调用而静默失败——玻璃只剩白色叠加层，也就是那一块白。
+    // 所以复制成一张普通位图，之后所有玻璃采样都用这张。
+    if (blurDrew) {
+        D2D1_BITMAP_PROPERTIES1 sampleProps = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        ComPtr<ID2D1Bitmap1> sampled;
+        if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(dstW, dstH), nullptr, 0, &sampleProps, &sampled)) &&
+            SUCCEEDED(sampled->CopyFromBitmap(nullptr, blurred.Get(), nullptr))) {
+            m_blurredWallpaper = sampled;
+        } else {
+            m_blurredWallpaper = rawBmp;
+        }
+    }
+
+    // 轻模糊高分辨率版：任务栏胶囊只有几十像素高，用上面那张 1280 宽的
+    // 深度模糊图去采样，纹理会被彻底抹平（看起来就是一整块纯色玻璃）。
+    // 这里按 1:1 屏幕分辨率再生成一份，模糊只用来压掉噪点。
+    {
+        const UINT sharpW = static_cast<UINT>(std::max(1.0f, monW));
+        const UINT sharpH = static_cast<UINT>(std::max(1.0f, monH));
+        ComPtr<IWICBitmapScaler> sharpScaler;
+        ComPtr<ID2D1Bitmap1> sharpRaw;
+        if (SUCCEEDED(m_wicFactory->CreateBitmapScaler(&sharpScaler)) &&
+            SUCCEEDED(sharpScaler->Initialize(clipper.Get(), sharpW, sharpH,
+                                              WICBitmapInterpolationModeFant)) &&
+            SUCCEEDED(dc->CreateBitmapFromWicBitmap(sharpScaler.Get(), &srcProps, &sharpRaw))) {
+            // 同步生成 1:1 未模糊 D3D11 GPU 壁纸纹理，供 LiquidGlassLensEffect 零回读折射采样
+            m_rawWallpaperSRV.Reset();
+            m_rawWallpaperTex.Reset();
+            if (m_d3dDevice) {
+                D3D11_TEXTURE2D_DESC rtd{};
+                rtd.Width = sharpW;
+                rtd.Height = sharpH;
+                rtd.MipLevels = 1;
+                rtd.ArraySize = 1;
+                rtd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                rtd.SampleDesc.Count = 1;
+                rtd.Usage = D3D11_USAGE_DEFAULT;
+                rtd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+                ComPtr<ID3D11Texture2D> rawTex;
+                ComPtr<IDXGISurface> rawSurf;
+                ComPtr<ID2D1Bitmap1> rawTarget;
+                if (SUCCEEDED(m_d3dDevice->CreateTexture2D(&rtd, nullptr, &rawTex)) &&
+                    SUCCEEDED(rawTex.As(&rawSurf)) &&
+                    SUCCEEDED(dc->CreateBitmapFromDxgiSurface(rawSurf.Get(), &targetProps, &rawTarget))) {
+                    dc->SetTarget(rawTarget.Get());
+                    dc->BeginDraw();
+                    dc->DrawBitmap(sharpRaw.Get());
+                    if (SUCCEEDED(dc->EndDraw())) {
+                        ComPtr<ID3D11ShaderResourceView> rawSrv;
+                        if (SUCCEEDED(m_d3dDevice->CreateShaderResourceView(rawTex.Get(), nullptr, &rawSrv))) {
+                            m_rawWallpaperTex = std::move(rawTex);
+                            m_rawWallpaperSRV = std::move(rawSrv);
+                        }
+                    }
+                    dc->SetTarget(nullptr);
+                }
+            }
+            ComPtr<ID2D1Bitmap1> sharpTargetBmp;
+            if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(sharpW, sharpH), nullptr, 0,
+                                           &targetProps, &sharpTargetBmp))) {
+                ComPtr<ID2D1Effect> lightBlur;
+                if (SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &lightBlur))) {
+                    lightBlur->SetInput(0, sharpRaw.Get());
+                    lightBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 0.8f);
+                    lightBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
+                    dc->SetTarget(sharpTargetBmp.Get());
+                    dc->BeginDraw();
+                    dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+                    dc->DrawImage(lightBlur.Get());
+                    if (SUCCEEDED(dc->EndDraw())) {
+                        D2D1_BITMAP_PROPERTIES1 sp = D2D1::BitmapProperties1(
+                            D2D1_BITMAP_OPTIONS_NONE,
+                            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                        ComPtr<ID2D1Bitmap1> sharpSample;
+                        if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(sharpW, sharpH), nullptr, 0,
+                                                       &sp, &sharpSample)) &&
+                            SUCCEEDED(sharpSample->CopyFromBitmap(nullptr, sharpTargetBmp.Get(), nullptr))) {
+                            m_sharpWallpaper = sharpSample;
+                        }
+                    }
+                    dc->SetTarget(nullptr);
+                }
+            }
+        }
+    }
+    // 诊断：确认液态玻璃真的拿到了壁纸纹理（拿不到时玻璃只能画成一片白/灰）
+    {
+        static int s_logCount = 0;
+        if (s_logCount < 3) {
+            ++s_logCount;
+            wchar_t tempPath[MAX_PATH]{};
+            if (GetTempPathW(MAX_PATH, tempPath) > 0) {
+                std::wstring logPath = std::wstring(tempPath) + L"lg_wallpaper.log";
+                wchar_t line[512]{};
+                swprintf_s(line, L"source=%s src=%ux%u dst=%ux%u bitmap=%s\n",
+                           wpPath.c_str(), srcW, srcH, dstW, dstH,
+                           m_blurredWallpaper ? L"OK" : L"NULL");
+                HANDLE hf = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ,
+                                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0;
+                    const char* narrow = nullptr;
+                    char utf8[1024]{};
+                    int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
+                    if (n > 0) {
+                        narrow = utf8;
+                        WriteFile(hf, narrow, static_cast<DWORD>(n - 1), &written, nullptr);
+                    }
+                    CloseHandle(hf);
+                }
+            }
+        }
+    }
 }
 
 } // namespace lg

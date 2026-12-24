@@ -7,12 +7,14 @@ namespace lg {
 
 class ClockWidget;
 class MusicWidget;
+class LyricWidget;
 
 class WidgetManager final : public IModule {
 public:
     enum class WidgetId {
         Clock,
-        Music
+        Music,
+        Lyric
     };
 
     WidgetManager();
@@ -35,11 +37,14 @@ public:
 private:
     void CreateClockWidget();
     void CreateMusicWidget();
+    void CreateLyricWidget();
+    void AlignMusicBelowClock();
     void DestroyWidget(WidgetId id);
 
     AppContext* m_ctx = nullptr;
     std::unique_ptr<ClockWidget> m_clock;
     std::unique_ptr<MusicWidget> m_music;
+    std::unique_ptr<LyricWidget> m_lyric;
 };
 
 } // namespace lg

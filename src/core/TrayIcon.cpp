@@ -13,7 +13,6 @@ constexpr UINT kMenuIdToggleAutoStart = 40002;
 constexpr UINT kMenuIdExit = 40003;
 constexpr UINT kMenuIdToggleClockWidget = 40004;
 constexpr UINT kMenuIdToggleMusicWidget = 40005;
-constexpr UINT kMenuIdToggleIsland = 40006;
 constexpr UINT kMenuIdOpenControlCenter = 40007;
 constexpr UINT kMenuIdOpenLauncher = 40008;
 constexpr UINT kMenuIdOpenSettings = 40009;
@@ -105,7 +104,17 @@ HICON TrayIcon::CreateGlassOrbIcon() {
 bool TrayIcon::Initialize(HWND hostHwnd, Callbacks callbacks) {
     m_hostHwnd = hostHwnd;
     m_callbacks = std::move(callbacks);
-    m_icon = CreateGlassOrbIcon();
+    // 优先使用嵌入的 Vellum 多分辨率高清棱镜图标（16/24/32px 自适应 DPI），缺失时回退程序化玻璃球
+    m_icon = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr),
+        MAKEINTRESOURCEW(101),
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR));
+    if (!m_icon) {
+        m_icon = CreateGlassOrbIcon();
+    }
 
     m_nid = {};
     m_nid.cbSize = sizeof(m_nid);
@@ -114,7 +123,7 @@ bool TrayIcon::Initialize(HWND hostHwnd, Callbacks callbacks) {
     m_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     m_nid.uCallbackMessage = kTrayCallbackMsg;
     m_nid.hIcon = m_icon;
-    wcsncpy_s(m_nid.szTip, L"LiquidGlass 液态玻璃桌面套件", _TRUNCATE);
+    wcsncpy_s(m_nid.szTip, L"Vellum · 琉光液态玻璃桌面", _TRUNCATE);
 
     m_added = Shell_NotifyIconW(NIM_ADD, &m_nid) != FALSE;
     return m_added;
@@ -143,7 +152,6 @@ void TrayIcon::ShowContextMenu() {
         return;
     }
 
-    bool islandEnabled = m_callbacks.isIslandEnabled ? m_callbacks.isIslandEnabled() : false;
     bool statusBarEnabled = m_callbacks.isStatusBarEnabled ? m_callbacks.isStatusBarEnabled() : false;
     bool clockEnabled = m_callbacks.isClockWidgetEnabled ? m_callbacks.isClockWidgetEnabled() : false;
     bool musicEnabled = m_callbacks.isMusicWidgetEnabled ? m_callbacks.isMusicWidgetEnabled() : false;
@@ -155,12 +163,6 @@ void TrayIcon::ShowContextMenu() {
     AppendMenuW(hMenu, MF_STRING, kMenuIdOpenControlCenter, L"快捷控制中心");
     AppendMenuW(hMenu, MF_STRING, kMenuIdOpenSettings, L"设置中心...");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-
-    AppendMenuW(
-        hMenu,
-        MF_STRING | (islandEnabled ? MF_CHECKED : MF_UNCHECKED),
-        kMenuIdToggleIsland,
-        L"灵动岛");
 
     AppendMenuW(
         hMenu,
@@ -238,11 +240,6 @@ void TrayIcon::ShowContextMenu() {
     case kMenuIdOpenControlCenter:
         if (m_callbacks.onOpenControlCenter) {
             m_callbacks.onOpenControlCenter();
-        }
-        break;
-    case kMenuIdToggleIsland:
-        if (m_callbacks.onToggleIsland) {
-            m_callbacks.onToggleIsland();
         }
         break;
     case kMenuIdToggleStatusBar:

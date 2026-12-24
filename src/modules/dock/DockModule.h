@@ -1,11 +1,18 @@
 #pragma once
 
 #include <windows.h>
+#include <d2d1_1.h>
+#include <wrl/client.h>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "core/IModule.h"
+#include "modules/dock/DockGenie.h"
 #include "modules/dock/DockWindow.h"
 
 namespace lg {
@@ -34,19 +41,25 @@ public:
 
 private:
     struct RunningUnpinnedApp {
+        std::wstring groupKey;
         std::wstring name;
         std::wstring fullPath;
         std::wstring exeLower;
+        std::wstring relaunchIcon;
+        HWND sampleHwnd = nullptr;
+        bool isDedicatedPwa = false;
     };
 
     void RebuildItems();
     void RefreshRunningIndicators();
+    void ApplyPendingRunningIndicators();
     void RefreshRecycleBinState();
     void ActivateApp(size_t index, bool forceNewInstance);
     void UnpinItem(size_t index);
     void PinRunningApp(size_t index);
     void MovePinnedItem(size_t index, bool moveLeft);
     void ReorderItem(size_t fromIndex, size_t toIndex);
+    void CommitItemOrder();
     void AddAppViaDialog();
     void AddFolderViaDialog();
     void EmptyRecycleBin();
@@ -58,9 +71,22 @@ private:
 
     AppContext* m_ctx = nullptr;
     DockWindow m_window;
+    DockGenie m_genie;
     std::vector<RunningUnpinnedApp> m_runningUnpinned;
     std::unordered_set<std::wstring> m_dismissedRunningExes;
+    std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> m_pwaIconCache;
+    struct RunScanShared {
+        std::mutex mtx;
+        std::unordered_map<std::wstring, int> windowCounts;
+        bool explorerRunning = false;
+        std::atomic<bool> ready{ false };
+        std::atomic<bool> inFlight{ false };
+        std::atomic<bool> alive{ true };
+    };
+    std::shared_ptr<RunScanShared> m_runScan = std::make_shared<RunScanShared>();
     bool m_recycleBinHasItems = false;
+    std::atomic<bool> m_rbScanInFlight{ false };
+    std::atomic<int> m_rbPendingState{ -1 };
 };
 
 } // namespace lg

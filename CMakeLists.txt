@@ -12,28 +12,25 @@ set(SOURCES
     src/main.cpp
     src/core/AppContext.cpp
     src/core/GraphicsDevice.cpp
+    src/core/LiquidGlassLensEffect.cpp
+    src/core/BackdropCapture.cpp
+    src/core/GlassTunerOverlay.cpp
     src/core/VSyncScheduler.cpp
     src/core/SystemEventMonitor.cpp
     src/core/ConfigManager.cpp
     src/core/IconCache.cpp
     src/core/MediaService.cpp
-    src/core/ScreenTimeService.cpp
-    src/core/SecretStore.cpp
-    src/core/QuotaService.cpp
-    src/core/MailService.cpp
     src/core/DesktopHelper.cpp
     src/core/TrayIcon.cpp
+    src/core/WindowPreviewPopup.cpp
     src/modules/dock/DockModule.cpp
     src/modules/dock/DockWindow.cpp
     src/modules/dock/DockRenderer.cpp
-    src/modules/island/ClipboardStore.cpp
-    src/modules/island/NotesStore.cpp
-    src/modules/island/HydrationStore.cpp
-    src/modules/island/IslandWindow.cpp
-    src/modules/island/IslandModule.cpp
+    src/modules/dock/DockGenie.cpp
     src/modules/widgets/WidgetBase.cpp
     src/modules/widgets/ClockWidget.cpp
     src/modules/widgets/MusicWidget.cpp
+    src/modules/widgets/LyricWidget.cpp
     src/modules/widgets/WidgetManager.cpp
     src/modules/control_center/AudioController.cpp
     src/modules/control_center/BrightnessController.cpp
@@ -48,6 +45,7 @@ set(SOURCES
 )
 
 add_executable(LiquidGlass WIN32 ${SOURCES})
+set_target_properties(LiquidGlass PROPERTIES OUTPUT_NAME "Vellum")
 
 target_include_directories(LiquidGlass PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -87,6 +85,7 @@ endif()
 
 target_link_libraries(LiquidGlass PRIVATE
     d3d11
+    d3dcompiler
     dxgi
     dxguid
     d2d1
@@ -115,6 +114,8 @@ target_link_libraries(LiquidGlass PRIVATE
     advapi32
     comctl32
     psapi
+    propsys
+    wbemuuid
 )
 
 # 原生 Windows 11 任务栏 XAML 透明桥接 DLL（官方 InitializeXamlDiagnosticsEx 协议，零挂钩、退出自动还原）
@@ -155,4 +156,5 @@ target_link_libraries(TaskbarTap PRIVATE
     oleaut32
     uuid
     user32
+    dwmapi
 )

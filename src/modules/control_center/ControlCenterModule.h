@@ -36,8 +36,8 @@ public:
 private:
     static constexpr UINT kMsgAudioChanged = WM_APP + 301;
     static constexpr UINT kMsgBrightnessChanged = WM_APP + 302;
-    static constexpr float kPanelW = 340.0f;
-    static constexpr float kPanelH = 404.0f;
+    static constexpr float kPanelW = 356.0f;
+    static constexpr float kPanelH = 446.0f;
     static constexpr float kCornerRadius = 22.0f;
 
     static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -70,6 +70,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_titleFmt;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_labelFmt;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_subFmt;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fluentFmt;
 
     AudioController m_audio;
     BrightnessController m_brightness;

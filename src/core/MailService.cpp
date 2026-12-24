@@ -320,7 +320,9 @@ std::wstring BytesToWideCodePage(const std::string& bytes, const std::string& ch
     UINT cp = CP_UTF8;
     std::string cs = charset;
     std::transform(cs.begin(), cs.end(), cs.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (cs.find("gb") != std::string::npos) {
+    if (cs.find("gb18030") != std::string::npos) {
+        cp = 54936;
+    } else if (cs.find("gb") != std::string::npos) {
         cp = 936;
     } else if (cs.find("iso-8859-1") != std::string::npos) {
         cp = 28591;
@@ -335,6 +337,37 @@ std::wstring BytesToWideCodePage(const std::string& bytes, const std::string& ch
     std::wstring out(static_cast<size_t>(len), L'\0');
     MultiByteToWideChar(cp, 0, bytes.data(), static_cast<int>(bytes.size()), out.data(), len);
     return out;
+}
+
+std::wstring CleanBodySnippet(const std::string& rawBody) {
+    std::string plain;
+    plain.reserve(std::min<size_t>(rawBody.size(), 512));
+    bool inTag = false;
+    bool prevSpace = false;
+    for (char ch : rawBody) {
+        if (ch == '<') { inTag = true; continue; }
+        if (ch == '>') { inTag = false; continue; }
+        if (inTag) continue;
+        if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+            if (!prevSpace && !plain.empty()) {
+                plain.push_back(' ');
+                prevSpace = true;
+            }
+            continue;
+        }
+        prevSpace = false;
+        plain.push_back(ch);
+        if (plain.size() >= 240) break;
+    }
+    if (plain.empty()) return {};
+    // 优先按 UTF-8 解析；若含非法 UTF-8 字节则回退 GBK
+    int uLen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, plain.data(), static_cast<int>(plain.size()), nullptr, 0);
+    if (uLen > 0) {
+        std::wstring w(static_cast<size_t>(uLen), L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, plain.data(), static_cast<int>(plain.size()), w.data(), uLen);
+        return w;
+    }
+    return BytesToWideCodePage(plain, "gb18030");
 }
 
 } // namespace
@@ -398,6 +431,122 @@ void MailService::RefreshNow() {
     }
     m_manualTrigger.store(true, std::memory_order_release);
     m_cv.notify_one();
+}
+
+void MailService::MarkAsReadAsync(const std::wstring& accountId, const std::wstring& uid) {
+    if (!m_config || !m_secrets || accountId.empty() || uid.empty()) {
+        return;
+    }
+    MailAccountConfig accCopy{};
+    bool found = false;
+    for (const auto& a : m_config->Config().mailAccounts) {
+        if (a.id == accountId) {
+            accCopy = a;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return;
+    const std::wstring pass = m_secrets->GetSecret(accountId);
+    {
+        std::lock_guard<std::mutex> lock(m_dataMtx);
+        for (auto& m : m_unread) {
+            if (m.accountId == accountId && m.uid == uid) {
+                m.isUnread = false;
+                break;
+            }
+        }
+    }
+    if (m_hostHwnd) {
+        PostMessageW(m_hostHwnd, kMsgMailUpdated, 0, 0);
+    }
+    std::thread([accCopy, pass, uid]() {
+        SchannelTlsSocket tls;
+        if (!tls.Connect(accCopy.imapHost, accCopy.imapPort > 0 ? accCopy.imapPort : 993)) {
+            return;
+        }
+        std::string rx;
+        if (!tls.RecvChunk(rx) || rx.find("* OK") == std::string::npos) return;
+        rx.clear();
+        const std::string emailUtf8 = EscapeImapString(ConfigManager::WideToUtf8(accCopy.email));
+        const std::string passUtf8 = EscapeImapString(ConfigManager::WideToUtf8(pass));
+        if (!tls.SendAll("M001 LOGIN \"" + emailUtf8 + "\" \"" + passUtf8 + "\"\r\n")) return;
+        if (ReadUntilTagged(tls, rx, "M001 ").find("M001 OK") == std::string::npos) return;
+        tls.SendAll("M002 ID (\"name\" \"LiquidGlass\" \"version\" \"1.0\" \"vendor\" \"LiquidGlass\")\r\n");
+        ReadUntilTagged(tls, rx, "M002 ");
+        if (!tls.SendAll("M003 SELECT INBOX\r\n")) return;
+        if (ReadUntilTagged(tls, rx, "M003 ").find("M003 OK") == std::string::npos) return;
+        const std::string uidUtf8 = ConfigManager::WideToUtf8(uid);
+        tls.SendAll("M004 UID STORE " + uidUtf8 + " +FLAGS (\\Seen)\r\n");
+        ReadUntilTagged(tls, rx, "M004 ");
+        tls.SendAll("M005 LOGOUT\r\n");
+    }).detach();
+}
+
+bool MailService::TestConnection(
+    const MailAccountConfig& acc,
+    const std::wstring& password,
+    int& outUnreadCount,
+    std::wstring& outErr)
+{
+    outUnreadCount = 0;
+    outErr.clear();
+    if (acc.imapHost.empty() || acc.email.empty() || password.empty()) {
+        outErr = L"请填写服务器、邮箱账号和授权码";
+        return false;
+    }
+    SchannelTlsSocket tls;
+    if (!tls.Connect(acc.imapHost, acc.imapPort > 0 ? acc.imapPort : 993)) {
+        outErr = L"无法建立 TLS 993 连接，请检查主机与网络";
+        return false;
+    }
+    std::string rx;
+    if (!tls.RecvChunk(rx) || rx.find("* OK") == std::string::npos) {
+        outErr = L"IMAP 服务器握手异常";
+        return false;
+    }
+    rx.clear();
+    const std::string emailUtf8 = EscapeImapString(ConfigManager::WideToUtf8(acc.email));
+    const std::string passUtf8 = EscapeImapString(ConfigManager::WideToUtf8(password));
+    if (!tls.SendAll("T001 LOGIN \"" + emailUtf8 + "\" \"" + passUtf8 + "\"\r\n")) {
+        outErr = L"登录指令发送失败";
+        return false;
+    }
+    const std::string loginResp = ReadUntilTagged(tls, rx, "T001 ");
+    if (loginResp.find("T001 OK") == std::string::npos) {
+        outErr = L"认证失败：请检查邮箱账号与 IMAP 授权码";
+        return false;
+    }
+    // 网易 163/126 必须发送 IMAP ID，否则 SELECT INBOX 会被拒绝（Unsafe Login）
+    tls.SendAll("T002 ID (\"name\" \"LiquidGlass\" \"version\" \"1.0\" \"vendor\" \"LiquidGlass\")\r\n");
+    ReadUntilTagged(tls, rx, "T002 ");
+
+    if (!tls.SendAll("T003 SELECT INBOX\r\n")) {
+        outErr = L"发送 SELECT INBOX 失败";
+        return false;
+    }
+    const std::string selResp = ReadUntilTagged(tls, rx, "T003 ");
+    if (selResp.find("T003 OK") == std::string::npos) {
+        outErr = L"无法打开收件箱（请确认已开启 IMAP 服务）";
+        return false;
+    }
+    if (tls.SendAll("T004 UID SEARCH UNSEEN\r\n")) {
+        const std::string sr = ReadUntilTagged(tls, rx, "T004 ");
+        size_t sPos = sr.find("* SEARCH");
+        if (sPos != std::string::npos) {
+            size_t eol = sr.find("\r\n", sPos);
+            std::string line = sr.substr(sPos + 8, eol == std::string::npos ? std::string::npos : (eol - sPos - 8));
+            std::istringstream iss(line);
+            std::string tok;
+            while (iss >> tok) {
+                if (!tok.empty() && std::all_of(tok.begin(), tok.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+                    ++outUnreadCount;
+                }
+            }
+        }
+    }
+    tls.SendAll("T005 LOGOUT\r\n");
+    return true;
 }
 
 void MailService::AddListener(void* token, std::function<void(const MailHeaderItem* newMail)> cb) {
@@ -539,6 +688,10 @@ bool MailService::FetchUnreadImapTls(
         return false;
     }
 
+    // 网易 163/126 等邮局要求登录进入收件箱前发送标准 RFC 2971 IMAP ID，防止 Unsafe Login 拒绝
+    tls.SendAll("A001B ID (\"name\" \"LiquidGlass\" \"version\" \"1.0\" \"vendor\" \"LiquidGlass\")\r\n");
+    ReadUntilTagged(tls, rx, "A001B ");
+
     if (!tls.SendAll("A002 SELECT INBOX\r\n")) {
         return false;
     }
@@ -548,29 +701,38 @@ bool MailService::FetchUnreadImapTls(
         return false;
     }
 
-    if (!tls.SendAll("A003 UID SEARCH UNSEEN\r\n")) {
-        return false;
-    }
-    std::string searchResp = ReadUntilTagged(tls, rx, "A003 ");
-    std::vector<std::string> uids;
-    {
-        size_t sPos = searchResp.find("* SEARCH");
+    auto parseSearchUids = [](const std::string& sr) {
+        std::vector<std::string> res;
+        size_t sPos = sr.find("* SEARCH");
         if (sPos != std::string::npos) {
-            size_t eol = searchResp.find("\r\n", sPos);
-            std::string line = searchResp.substr(sPos + 8, eol == std::string::npos ? std::string::npos : (eol - sPos - 8));
+            size_t eol = sr.find("\r\n", sPos);
+            std::string line = sr.substr(sPos + 8, eol == std::string::npos ? std::string::npos : (eol - sPos - 8));
             std::istringstream iss(line);
             std::string tok;
             while (iss >> tok) {
                 if (!tok.empty() && std::all_of(tok.begin(), tok.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
-                    uids.push_back(tok);
+                    res.push_back(tok);
                 }
             }
         }
+        return res;
+    };
+
+    std::unordered_set<std::string> unseenSet;
+    if (tls.SendAll("A003A UID SEARCH UNSEEN\r\n")) {
+        for (const auto& u : parseSearchUids(ReadUntilTagged(tls, rx, "A003A "))) {
+            unseenSet.insert(u);
+        }
     }
 
-    // 仅拉取最新 8 封未读邮件头（不下载正文与附件）
+    if (!tls.SendAll("A003B UID SEARCH ALL\r\n")) {
+        return false;
+    }
+    std::vector<std::string> uids = parseSearchUids(ReadUntilTagged(tls, rx, "A003B "));
+
+    // 拉取最近 15 封邮件（含已读/未读状态与轻量正文摘要）
     if (!uids.empty()) {
-        size_t startIdx = (uids.size() > 8) ? (uids.size() - 8) : 0;
+        size_t startIdx = (uids.size() > 15) ? (uids.size() - 15) : 0;
         std::string uidList;
         for (size_t i = startIdx; i < uids.size(); ++i) {
             if (!uidList.empty()) {
@@ -579,7 +741,7 @@ bool MailService::FetchUnreadImapTls(
             uidList += uids[i];
         }
 
-        if (tls.SendAll("A004 UID FETCH " + uidList + " (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])\r\n")) {
+        if (tls.SendAll("A004 UID FETCH " + uidList + " (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)] BODY.PEEK[TEXT]<0.1024>)\r\n")) {
             std::string fetchResp = ReadUntilTagged(tls, rx, "A004 ");
             size_t cur = 0;
             while ((cur = fetchResp.find("* ", cur)) != std::string::npos) {
@@ -594,13 +756,27 @@ bool MailService::FetchUnreadImapTls(
                 item.webmailUrl = acc.webmailUrl;
 
                 size_t uidPos = block.find("UID ");
+                std::string uidAscii;
                 if (uidPos != std::string::npos) {
                     size_t uEnd = block.find_first_not_of("0123456789", uidPos + 4);
-                    item.uid = ConfigManager::Utf8ToWide(block.substr(uidPos + 4, uEnd - (uidPos + 4)));
+                    uidAscii = block.substr(uidPos + 4, uEnd - (uidPos + 4));
+                    item.uid = ConfigManager::Utf8ToWide(uidAscii);
+                }
+                item.isUnread = unseenSet.contains(uidAscii) || (block.find("\\Seen") == std::string::npos);
+
+                // 提取 BODY[TEXT]<0> 轻量摘要片段
+                size_t bodyTag = block.find("BODY[TEXT]");
+                if (bodyTag != std::string::npos) {
+                    size_t bLineEnd = block.find("\r\n", bodyTag);
+                    if (bLineEnd != std::string::npos && bLineEnd + 2 < block.size()) {
+                        std::string rawSnippet = block.substr(bLineEnd + 2, std::min<size_t>(900, block.size() - (bLineEnd + 2)));
+                        item.snippet = CleanBodySnippet(rawSnippet);
+                    }
                 }
 
                 // 展开折行头并提取 From / Subject / Date
-                std::istringstream iss(block);
+                std::string headerPart = (bodyTag != std::string::npos) ? block.substr(0, bodyTag) : block;
+                std::istringstream iss(headerPart);
                 std::string line, curKey, curVal;
                 auto commitHeader = [&]() {
                     if (curKey == "from") {

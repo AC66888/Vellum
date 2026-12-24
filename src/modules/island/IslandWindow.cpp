@@ -1,7 +1,9 @@
 #include "modules/island/IslandWindow.h"
+#include "core/AccountDialogs.h"
 #include "core/AppContext.h"
-#include "core/GlassBackdrop.h"
+#include "core/ClickAuditLog.h"
 #include "core/MediaService.h"
+#include "core/QuotaService.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -9,44 +11,55 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 
 namespace lg {
 
 namespace {
-constexpr wchar_t kIslandOverlayClass[] = L"LiquidGlassIslandOverlay";
-constexpr wchar_t kIslandBackdropClass[] = L"LiquidGlassIslandBackdrop";
 
-enum WINDOWCOMPOSITIONATTRIB {
-    WCA_ACCENT_POLICY = 19
+constexpr wchar_t kIslandRenderClass[] = L"LiquidGlassDynamicIslandRenderV2";
+constexpr wchar_t kIslandHitClass[] = L"LiquidGlassDynamicIslandHitV2";
+constexpr float kPi = 3.14159265358979323846f;
+
+// iOS 原生系统色板
+const D2D1_COLOR_F kIosGreen  = D2D1::ColorF(0x30D158, 1.0f);
+const D2D1_COLOR_F kIosBlue   = D2D1::ColorF(0x0A84FF, 1.0f);
+const D2D1_COLOR_F kIosCyan   = D2D1::ColorF(0x64D2FF, 1.0f);
+const D2D1_COLOR_F kIosOrange = D2D1::ColorF(0xFF9F0A, 1.0f);
+const D2D1_COLOR_F kIosRed    = D2D1::ColorF(0xFF453A, 1.0f);
+const D2D1_COLOR_F kIosPurple = D2D1::ColorF(0xBF5AF2, 1.0f);
+
+constexpr const wchar_t* kTabNames[6] = {
+    L"总览", L"音乐", L"剪贴板", L"待办", L"AI", L"邮件"
 };
-
-enum ACCENT_STATE {
-    ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
-};
-
-struct ACCENT_POLICY {
-    int AccentState;
-    int AccentFlags;
-    DWORD GradientColor;
-    int AnimationId;
-};
-
-struct WINDOWCOMPOSITIONATTRIBDATA {
-    WINDOWCOMPOSITIONATTRIB Attrib;
-    PVOID pvData;
-    SIZE_T cbData;
-};
-
-using SetWindowCompositionAttributeFn = BOOL(WINAPI*)(HWND, WINDOWCOMPOSITIONATTRIBDATA*);
 
 bool PtInRectF(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
-std::wstring FlattenSingleLine(const std::wstring& s) {
+float EaseOutCubic(float t) {
+    const float u = 1.0f - std::clamp(t, 0.0f, 1.0f);
+    return 1.0f - u * u * u;
+}
+
+float EaseInOutCubic(float t) {
+    const float x = std::clamp(t, 0.0f, 1.0f);
+    return (x < 0.5f) ? (4.0f * x * x * x) : (1.0f - std::pow(-2.0f * x + 2.0f, 3.0f) * 0.5f);
+}
+
+std::wstring FormatTimeSec(double sec) {
+    const int total = std::max(0, static_cast<int>(std::floor(sec + 0.5)));
+    const int mm = total / 60;
+    const int ss = total % 60;
+    wchar_t buf[16]{};
+    swprintf_s(buf, L"%d:%02d", mm, ss);
+    return buf;
+}
+
+std::wstring FlattenOneLine(const std::wstring& s, size_t maxLen = 72) {
     std::wstring out;
-    out.reserve(std::min<size_t>(s.size(), 96));
+    out.reserve(std::min(s.size(), maxLen));
     for (wchar_t c : s) {
         if (c == L'\r' || c == L'\n' || c == L'\t') {
             if (!out.empty() && out.back() != L' ') {
@@ -55,15 +68,14 @@ std::wstring FlattenSingleLine(const std::wstring& s) {
         } else {
             out.push_back(c);
         }
-        if (out.size() >= 96) {
+        if (out.size() >= maxLen) {
             break;
         }
     }
     return out;
 }
 
-// 智能提取邮件/剪贴板中的 4~8 位数字验证码（支持中英文常见关键词）
-std::wstring ExtractVerificationCode(const std::wstring& text) {
+std::wstring ExtractOtpCode(const std::wstring& text) {
     if (text.empty()) {
         return {};
     }
@@ -91,7 +103,7 @@ std::wstring ExtractVerificationCode(const std::wstring& text) {
             while (j < text.size() && text[j] >= L'0' && text[j] <= L'9') {
                 ++j;
             }
-            size_t len = j - i;
+            const size_t len = j - i;
             if (len >= 4 && len <= 8) {
                 return text.substr(i, len);
             }
@@ -103,12 +115,12 @@ std::wstring ExtractVerificationCode(const std::wstring& text) {
     return {};
 }
 
-bool CopyWideToSystemClipboard(HWND owner, const std::wstring& text) {
+bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
     if (text.empty() || !OpenClipboard(owner)) {
         return false;
     }
     EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (hMem) {
         void* ptr = GlobalLock(hMem);
@@ -124,135 +136,412 @@ bool CopyWideToSystemClipboard(HWND owner, const std::wstring& text) {
     return true;
 }
 
+std::wstring ReadClipboardText(HWND owner) {
+    std::wstring out;
+    if (!OpenClipboard(owner)) {
+        return out;
+    }
+    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+    if (hData) {
+        const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(hData));
+        if (ptr) {
+            out = ptr;
+            GlobalUnlock(hData);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+bool StepSpring240(SpringValue& s, float h, float stiffness, float damping, float epsVal = 0.01f, float epsVel = 0.02f) {
+    const float acc = (s.target - s.value) * stiffness - s.velocity * damping;
+    s.velocity += acc * h;
+    s.value += s.velocity * h;
+    if (std::fabs(s.target - s.value) <= epsVal && std::fabs(s.velocity) <= epsVel) {
+        s.value = s.target;
+        s.velocity = 0.0f;
+        return false;
+    }
+    return true;
+}
+
+bool IsSpringSettled(const SpringValue& s, float epsVal = 0.01f, float epsVel = 0.02f) {
+    return std::fabs(s.target - s.value) <= epsVal && std::fabs(s.velocity) <= epsVel;
+}
+
+void DrawBentoCard(
+    ID2D1DeviceContext* dc,
+    const D2D1_RECT_F& r,
+    float radius,
+    float alpha,
+    bool highlighted = false,
+    D2D1_COLOR_F accentGlow = D2D1::ColorF(0, 0, 0, 0))
+{
+    using Microsoft::WRL::ComPtr;
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, radius, radius);
+    ComPtr<ID2D1SolidColorBrush> bg;
+    const float fillA = (highlighted ? 0.085f : 0.055f) * alpha;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, fillA), &bg))) {
+        dc->FillRoundedRectangle(rr, bg.Get());
+    }
+    // 核心卡片左上角极克制 6%~9% 主题色径向氛围光晕
+    if (accentGlow.a > 0.005f) {
+        D2D1_GRADIENT_STOP gStops[2]{
+            { 0.0f, D2D1::ColorF(accentGlow.r, accentGlow.g, accentGlow.b, accentGlow.a * alpha) },
+            { 1.0f, D2D1::ColorF(accentGlow.r, accentGlow.g, accentGlow.b, 0.0f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> gCol;
+        ComPtr<ID2D1RadialGradientBrush> gBr;
+        const float gw = std::max(40.0f, (r.right - r.left) * 0.55f);
+        const float gh = std::max(32.0f, (r.bottom - r.top) * 0.85f);
+        if (SUCCEEDED(dc->CreateGradientStopCollection(gStops, 2, &gCol)) &&
+            SUCCEEDED(dc->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(D2D1::Point2F(r.left + 14.0f, r.top + 8.0f), D2D1::Point2F(0, 0), gw, gh),
+                gCol.Get(), &gBr))) {
+            dc->FillRoundedRectangle(rr, gBr.Get());
+        }
+    }
+    // 顶部发丝渐变高光边（上 0.14 渐隐至下 0.015），彻底消除生硬均匀灰框
+    D2D1_GRADIENT_STOP stops[2]{
+        { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, (highlighted ? 0.20f : 0.14f) * alpha) },
+        { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.015f * alpha) }
+    };
+    ComPtr<ID2D1GradientStopCollection> col;
+    ComPtr<ID2D1LinearGradientBrush> rimBr;
+    if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &col)) &&
+        SUCCEEDED(dc->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.left, r.bottom)),
+            col.Get(), &rimBr))) {
+        const D2D1_RECT_F inset = D2D1::RectF(r.left + 0.4f, r.top + 0.4f, r.right - 0.4f, r.bottom - 0.4f);
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(inset, std::max(1.0f, radius - 0.4f), std::max(1.0f, radius - 0.4f)),
+                                 rimBr.Get(), 0.75f);
+    }
+}
+
+void DrawCircleIconButton(ID2D1DeviceContext* dc, const D2D1_RECT_F& r, float alpha, bool undoArrow) {
+    using Microsoft::WRL::ComPtr;
+    const float cx = (r.left + r.right) * 0.5f;
+    const float cy = (r.top + r.bottom) * 0.5f;
+    const float rad = std::min(r.right - r.left, r.bottom - r.top) * 0.5f;
+    ComPtr<ID2D1SolidColorBrush> bg, rim, fg;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.085f * alpha), &bg))) {
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad, rad), bg.Get());
+    }
+    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f * alpha), &rim))) {
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad - 0.4f, rad - 0.4f), rim.Get(), 0.75f);
+    }
+    if (!SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.82f * alpha), &fg))) {
+        return;
+    }
+    // 精致矢量环形箭头（reset ↺ / undo ↶）
+    const float ar = rad * 0.44f;
+    ComPtr<ID2D1Factory> factory;
+    dc->GetFactory(&factory);
+    ComPtr<ID2D1PathGeometry> geo;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (factory && SUCCEEDED(factory->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+        if (!undoArrow) {
+            // 逆时针重置环 ↺
+            sink->BeginFigure(D2D1::Point2F(cx - ar * 0.75f, cy - ar * 0.55f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(cx - ar * 0.95f, cy + ar * 0.2f),
+                D2D1::SizeF(ar, ar), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        } else {
+            // 简洁左弯撤销弧 ↶
+            sink->BeginFigure(D2D1::Point2F(cx - ar * 0.85f, cy - ar * 0.1f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(cx + ar * 0.85f, cy + ar * 0.45f),
+                D2D1::SizeF(ar * 0.95f, ar * 0.85f), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+        sink->Close();
+        dc->DrawGeometry(geo.Get(), fg.Get(), 1.35f);
+    }
+    // 箭头尖角
+    const float ax = cx - ar * 0.85f;
+    const float ay = undoArrow ? (cy - ar * 0.1f) : (cy - ar * 0.55f);
+    dc->DrawLine(D2D1::Point2F(ax, ay), D2D1::Point2F(ax + 3.2f, ay - 1.2f), fg.Get(), 1.35f);
+    dc->DrawLine(D2D1::Point2F(ax, ay), D2D1::Point2F(ax + 1.0f, ay + 3.0f), fg.Get(), 1.35f);
+}
+
+void DrawVectorPinIcon(ID2D1DeviceContext* dc, const D2D1_RECT_F& r, bool pinned, float alpha) {
+    using Microsoft::WRL::ComPtr;
+    const float cx = (r.left + r.right) * 0.5f;
+    const float cy = (r.top + r.bottom) * 0.5f;
+    const float rad = std::min(r.right - r.left, r.bottom - r.top) * 0.5f;
+
+    // 极克制圆形底座 + 固定后微弱暖橙光晕
+    if (pinned) {
+        D2D1_GRADIENT_STOP stops[2]{
+            { 0.0f, D2D1::ColorF(1.0f, 0.624f, 0.039f, 0.26f * alpha) },
+            { 1.0f, D2D1::ColorF(1.0f, 0.624f, 0.039f, 0.0f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> col;
+        ComPtr<ID2D1RadialGradientBrush> halo;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &col)) &&
+            SUCCEEDED(dc->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0, 0), rad * 1.25f, rad * 1.25f),
+                col.Get(), &halo))) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad * 1.2f, rad * 1.2f), halo.Get());
+        }
+    }
+    ComPtr<ID2D1SolidColorBrush> bg, fg;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(
+            pinned ? D2D1::ColorF(1.0f, 0.624f, 0.039f, 0.18f * alpha)
+                   : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.06f * alpha), &bg))) {
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad, rad), bg.Get());
+    }
+    if (!SUCCEEDED(dc->CreateSolidColorBrush(
+            pinned ? D2D1::ColorF(1.0f, 0.68f, 0.14f, 0.98f * alpha)
+                   : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.58f * alpha), &fg))) {
+        return;
+    }
+
+    D2D1::Matrix3x2F prevXf;
+    dc->GetTransform(&prevXf);
+    // 未固定 45° 斜置，固定后竖直 0°
+    if (!pinned) {
+        dc->SetTransform(D2D1::Matrix3x2F::Rotation(42.0f, D2D1::Point2F(cx, cy)) * prevXf);
+    }
+    // 矢量图钉：顶帽 + 钉身 + 底座翼 + 针尖
+    const D2D1_ROUNDED_RECT capR = D2D1::RoundedRect(D2D1::RectF(cx - 3.2f, cy - 5.4f, cx + 3.2f, cy - 3.4f), 1.0f, 1.0f);
+    const D2D1_ROUNDED_RECT bodyR = D2D1::RoundedRect(D2D1::RectF(cx - 2.1f, cy - 3.4f, cx + 2.1f, cy + 0.6f), 0.8f, 0.8f);
+    const D2D1_ROUNDED_RECT flangeR = D2D1::RoundedRect(D2D1::RectF(cx - 4.4f, cy + 0.2f, cx + 4.4f, cy + 2.0f), 0.9f, 0.9f);
+    if (pinned) {
+        dc->FillRoundedRectangle(capR, fg.Get());
+        dc->FillRoundedRectangle(bodyR, fg.Get());
+        dc->FillRoundedRectangle(flangeR, fg.Get());
+    } else {
+        dc->DrawRoundedRectangle(capR, fg.Get(), 1.05f);
+        dc->DrawRoundedRectangle(bodyR, fg.Get(), 1.05f);
+        dc->DrawRoundedRectangle(flangeR, fg.Get(), 1.05f);
+    }
+    dc->DrawLine(D2D1::Point2F(cx, cy + 2.0f), D2D1::Point2F(cx, cy + 6.0f), fg.Get(), 1.3f);
+    dc->SetTransform(prevXf);
+}
+
+void DrawActionPill(
+    ID2D1DeviceContext* dc,
+    const D2D1_RECT_F& r,
+    const std::wstring& label,
+    IDWriteTextFormat* fmt,
+    D2D1_COLOR_F bgCol,
+    D2D1_COLOR_F fgCol,
+    float alpha)
+{
+    const float rad = (r.bottom - r.top) * 0.5f;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> bg, fg;
+    bgCol.a *= alpha;
+    fgCol.a *= alpha;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(bgCol, &bg))) {
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), bg.Get());
+    }
+    if (fmt && SUCCEEDED(dc->CreateSolidColorBrush(fgCol, &fg))) {
+        dc->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), fmt, r, fg.Get());
+    }
+}
+
 } // namespace
 
 IslandWindow::~IslandWindow() {
     Destroy();
 }
 
+float IslandWindow::EffectiveScale() const {
+    return std::clamp(m_uiScale, 0.8f, 1.4f);
+}
+
+float IslandWindow::SdRoundedBox(float px, float py, float halfW, float halfH, float radius) {
+    const float rr = std::min(radius, std::min(halfW, halfH));
+    const float qx = std::fabs(px) - (halfW - rr);
+    const float qy = std::fabs(py) - (halfH - rr);
+    const float ox = std::max(qx, 0.0f);
+    const float oy = std::max(qy, 0.0f);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - rr;
+}
+
+D2D1_RECT_F IslandWindow::CurrentCapsuleRectDip() const {
+    const float cx = kCanvasBaseW * 0.5f;
+    const float halfW = std::max(44.0f, m_width.value * 0.5f);
+    const float top = kCanvasTopPadDip + m_fullscreenSlideY.value;
+    const float h = std::max(18.0f, m_height.value);
+    return D2D1::RectF(cx - halfW, top, cx + halfW, top + h);
+}
+
+float IslandWindow::CurrentCapsuleRadiusDip() const {
+    const float maxR = std::min(m_width.value, m_height.value) * 0.5f;
+    return std::clamp(m_radius.value, 6.0f, std::max(6.0f, maxR));
+}
+
+D2D1_RECT_F IslandWindow::TargetCapsuleRectDip() const {
+    const float cx = kCanvasBaseW * 0.5f;
+    const float targetW = (m_state == IslandState::Expanded) ? kExpandedW : std::min(m_width.target, kMusicBarMaxW);
+    const float targetH = (m_state == IslandState::Expanded) ? kExpandedH : ((m_state == IslandState::MusicBar) ? kMusicBarH : kCompactH);
+    const float halfW = std::max(44.0f, targetW * 0.5f);
+    const float top = kCanvasTopPadDip + m_fullscreenSlideY.target;
+    const float h = std::max(18.0f, targetH);
+    return D2D1::RectF(cx - halfW, top, cx + halfW, top + h);
+}
+
+float IslandWindow::TargetCapsuleRadiusDip() const {
+    const float targetW = (m_state == IslandState::Expanded) ? kExpandedW : std::min(m_width.target, kMusicBarMaxW);
+    const float targetH = (m_state == IslandState::Expanded) ? kExpandedH : ((m_state == IslandState::MusicBar) ? kMusicBarH : kCompactH);
+    const float maxR = std::min(targetW, targetH) * 0.5f;
+    return std::clamp(m_radius.target, 6.0f, std::max(6.0f, maxR));
+}
+
+bool IslandWindow::IsPointInCurrentCapsule(float dipX, float dipY) const {
+    const D2D1_RECT_F r = CurrentCapsuleRectDip();
+    const float cx = (r.left + r.right) * 0.5f;
+    const float cy = (r.top + r.bottom) * 0.5f;
+    const float hw = (r.right - r.left) * 0.5f;
+    const float hh = (r.bottom - r.top) * 0.5f;
+    return SdRoundedBox(dipX - cx, dipY - cy, hw, hh, CurrentCapsuleRadiusDip()) <= 0.0f;
+}
+
+bool IslandWindow::IsAltPassThroughActive() const {
+    return (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+}
+
 bool IslandWindow::Create(AppContext& ctx) {
+    if (m_renderHwnd) {
+        return true;
+    }
+
     m_ctx = &ctx;
     m_isLightTheme = ctx.IsLightTheme();
-    m_pinned = ctx.ConfigMgr().Config().islandPinned;
     m_petEnabled = ctx.ConfigMgr().Config().islandPetEnabled;
+    m_pinned = ctx.ConfigMgr().Config().islandPinned;
+    m_uiScale = std::clamp(ctx.ConfigMgr().Config().islandScale, 0.8f, 1.4f);
+    m_fullscreenHidden = ctx.IsFullscreen();
+    m_lastCursorMoveMs = GetTickCount64();
 
+    // 加载岛仔全能数据存储
     m_clipboard.Load();
     m_notes.Load();
     m_hydration.Load();
-    UpdateHydrationTargets(true);
-    RefreshPowerStatus();
-    RefreshCompactClockText();
+    m_hydration.EnsureToday();
 
-    HINSTANCE hInst = ctx.Instance();
+    WNDCLASSEXW rc{};
+    rc.cbSize = sizeof(rc);
+    rc.lpfnWndProc = &IslandWindow::RenderWndProc;
+    rc.hInstance = ctx.Instance();
+    rc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    rc.lpszClassName = kIslandRenderClass;
+    RegisterClassExW(&rc);
 
-    WNDCLASSEXW wcOverlay{};
-    wcOverlay.cbSize = sizeof(wcOverlay);
-    wcOverlay.lpfnWndProc = &IslandWindow::OverlayWndProc;
-    wcOverlay.hInstance = hInst;
-    wcOverlay.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wcOverlay.lpszClassName = kIslandOverlayClass;
-    RegisterClassExW(&wcOverlay);
+    WNDCLASSEXW hc{};
+    hc.cbSize = sizeof(hc);
+    hc.lpfnWndProc = &IslandWindow::HitWndProc;
+    hc.hInstance = ctx.Instance();
+    hc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    hc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    hc.lpszClassName = kIslandHitClass;
+    RegisterClassExW(&hc);
 
-    WNDCLASSEXW wcBackdrop{};
-    wcBackdrop.cbSize = sizeof(wcBackdrop);
-    wcBackdrop.lpfnWndProc = &IslandWindow::BackdropWndProc;
-    wcBackdrop.hInstance = hInst;
-    wcBackdrop.lpszClassName = kIslandBackdropClass;
-    RegisterClassExW(&wcBackdrop);
-
-    HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(hMon, &mi);
-    m_workArea = mi.rcWork;
-
-    // 纯单层 DirectComposition 苹果黑灵动岛（无需毛玻璃背板，绝无黑白块与闪烁，弹性变形丝滑 0 延迟）
-    m_overlayHwnd = CreateWindowExW(
-        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        kIslandOverlayClass,
-        L"LiquidGlassIsland",
+    // 1. 纯渲染窗：WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT（严禁调用 SetLayeredWindowAttributes），实现 100% 跨进程鼠标穿透
+    m_renderHwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        kIslandRenderClass,
+        L"LiquidGlassDynamicIslandRender",
         WS_POPUP,
-        0, 0, 420, 250,
-        nullptr,
-        nullptr,
-        hInst,
-        this);
-    if (!m_overlayHwnd) {
-        Destroy();
+        0, 0, 1, 1,
+        nullptr, nullptr, ctx.Instance(), this);
+    if (!m_renderHwnd) {
         return false;
     }
 
-    m_dpiScale = static_cast<float>(GetDpiForWindow(m_overlayHwnd)) / 96.0f;
-    m_overlayW = static_cast<int>(std::ceil(kMaxOverlayW * m_dpiScale));
-    m_overlayH = static_cast<int>(std::ceil(kMaxOverlayH * m_dpiScale));
-    int workW = m_workArea.right - m_workArea.left;
-    m_overlayX = m_workArea.left + (workW - m_overlayW) / 2;
-    m_overlayY = m_workArea.top + static_cast<int>(std::lround(kTopMarginDip * m_dpiScale));
+    // 2. 纯交互碰撞窗：WS_EX_LAYERED + alpha=1（肉眼全透但 100% 接收区域内所有鼠标/滚轮事件）+ SetWindowRgn 严格贴合胶囊
+    m_hitHwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        kIslandHitClass,
+        L"LiquidGlassDynamicIslandHit",
+        WS_POPUP,
+        0, 0, 1, 1,
+        nullptr, nullptr, ctx.Instance(), this);
+    if (!m_hitHwnd) {
+        Destroy();
+        return false;
+    }
+    SetLayeredWindowAttributes(m_hitHwnd, 0, 1, LWA_ALPHA);
 
+    RefreshDisplayGeometry();
     if (!CreateRenderResources() || !CreateTextFormats()) {
         Destroy();
         return false;
     }
 
-    m_clipboard.AttachListener(m_overlayHwnd);
+    m_clipboard.AttachListener(m_renderHwnd);
 
-    // 复用全局 MediaService（零重复 SMTC 订阅与封面解码）
-    ctx.Media().AddListener(this, [this]() {
-        UpdateTargetSize();
-        SyncLyricsAndPlaybackTimers();
+    // 订阅 SMTC 媒体、AI 额度、邮件服务事件
+    m_ctx->Media().AddListener(this, [this]() {
+        OnMediaServiceUpdated();
+    });
+    m_ctx->Quota().AddListener(this, [this]() {
         m_dirty = true;
-        if (m_ctx) {
-            m_ctx->RequestFrame();
-        }
+        if (m_ctx) m_ctx->RequestFrame();
     });
-
-    ctx.Quota().AddListener(this, [this]() {
-        if (m_expanded && m_activeTab == Tab::AiQuota && m_ctx) {
-            m_dirty = true;
-            m_ctx->RequestFrame();
-        }
-    });
-
-    ctx.Mail().AddListener(this, [this](const MailHeaderItem* newMail) {
-        if (newMail && !m_fullscreenHidden && !m_expanded && m_overlayHwnd) {
-            // 新邮件到达：收起态灵动岛丝滑横展 4.5 秒弹出通知胶囊
-            m_mailAlertActive = true;
-            m_mailAlertItem = *newMail;
-            UpdateTargetSize();
-            m_dirty = true;
-            SetTimer(m_overlayHwnd, kTimerMailAlert, 4500, nullptr);
-            if (m_ctx) {
-                m_ctx->RequestFrame();
+    m_ctx->Mail().AddListener(this, [this](const MailHeaderItem* newMail) {
+        if (newMail) {
+            const std::wstring otp = ExtractOtpCode(newMail->subject);
+            if (!otp.empty()) {
+                ShowToast(L"新邮件验证码 " + otp, 4500);
+            } else {
+                ShowToast(L"新邮件：" + FlattenOneLine(newMail->subject, 20), 3500);
             }
-        } else if (m_expanded && m_activeTab == Tab::Mail && m_ctx) {
-            m_dirty = true;
-            m_ctx->RequestFrame();
+        }
+        m_dirty = true;
+        if (m_ctx) m_ctx->RequestFrame();
+    });
+
+    m_ctx->RegisterScreenshotYieldHandler(this, [this](HWND shotHwnd) {
+        ApplyScreenshotYield(shotHwnd);
+    });
+    m_ctx->RegisterTransientPopupCloser(this, [this]() {
+        if (m_state == IslandState::Expanded && !m_pinned) {
+            RequestCollapseState();
         }
     });
 
-    UpdateTargetSize();
+    RefreshPowerStatus();
+    RefreshCompactClockText();
+    ScheduleMinuteClockTimer();
+    SampleSystemPerformance();
+    UpdateTargetState();
+
     m_width.Snap(m_width.target);
     m_height.Snap(m_height.target);
     m_radius.Snap(m_radius.target);
-    m_topOffsetY.Snap(m_topOffsetY.target);
-    m_collapsedContentAlpha.Snap(m_collapsedContentAlpha.target);
-    m_expandAlpha.Snap(m_expanded ? 1.0f : 0.0f);
+    m_compactAlpha.Snap(m_compactAlpha.target);
+    m_musicBarAlpha.Snap(m_musicBarAlpha.target);
+    m_expandedAlpha.Snap(m_expandedAlpha.target);
+    m_fullscreenSlideY.Snap(m_fullscreenHidden ? -(kExpandedH + 40.0f) : 0.0f);
+    m_altAlpha.Snap(1.0f);
+    m_tabPillX.Snap(TabRect(D2D1::RectF(0, 0, kExpandedW, kExpandedH), static_cast<int>(m_activeTab)).left);
 
-    SyncWindowBounds();
-
-    if (!ctx.IsFullscreen()) {
-        ShowWindow(m_overlayHwnd, SW_SHOWNOACTIVATE);
-        ScheduleMinuteClockTimer();
-        if (m_petEnabled) {
-            RegisterMouseRawInput(true);
-            ScheduleNextPetBlink();
-        }
-        SyncLyricsAndPlaybackTimers();
-        ctx.RequestFrame();
-    } else {
-        m_fullscreenHidden = true;
+    if (m_petEnabled) {
+        RegisterMouseRawInput(true);
+        ScheduleNextPetBlink();
     }
 
+    if (!m_fullscreenHidden) {
+        ShowWindow(m_renderHwnd, SW_SHOWNOACTIVATE);
+        SyncIslandHitRegion(true);
+        ShowWindow(m_hitHwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(m_hitHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        SetWindowPos(m_renderHwnd, m_hitHwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+
+    ClickAuditLog::Instance().LogWindowState("IslandRenderHwnd", m_renderHwnd,
+        m_fullscreenHidden ? "fsHidden=1" : "fsHidden=0");
+    ClickAuditLog::Instance().LogWindowState("IslandHitHwnd", m_hitHwnd,
+        m_altPassThrough ? "altPass=1" : "altPass=0");
+    ClickAuditLog::Instance().AuditVisibleClickableWindows("IslandInit");
+    AuditIslandPassThrough("IslandInit");
+
+    m_dirty = true;
+    m_ctx->RequestFrame();
     return true;
 }
 
@@ -261,89 +550,106 @@ void IslandWindow::Destroy() {
         m_ctx->Media().RemoveListener(this);
         m_ctx->Quota().RemoveListener(this);
         m_ctx->Mail().RemoveListener(this);
+        m_ctx->UnregisterScreenshotYieldHandler(this);
+        m_ctx->UnregisterTransientPopupCloser(this);
     }
-    if (m_overlayHwnd) {
+
+    if (m_renderHwnd) {
+        m_clipboard.DetachListener(m_renderHwnd);
+        KillTimer(m_renderHwnd, kTimerHoverExpand);
+        KillTimer(m_renderHwnd, kTimerHoverOutGrace);
+        KillTimer(m_renderHwnd, kTimerMinuteClock);
+        KillTimer(m_renderHwnd, kTimerPetBlink);
+        KillTimer(m_renderHwnd, kTimerDoubleBlink);
+        KillTimer(m_renderHwnd, kTimerIdleSuspend);
+        KillTimer(m_renderHwnd, kTimerAltPoll);
+        KillTimer(m_renderHwnd, kTimerSysPerf);
+        KillTimer(m_renderHwnd, kTimerFocusTick);
+        KillTimer(m_renderHwnd, kTimerToastClear);
+        KillTimer(m_renderHwnd, kTimerExpandGuard);
+        KillTimer(m_renderHwnd, kTimerClipboardDebounce);
         RegisterMouseRawInput(false);
-        KillTimer(m_overlayHwnd, kTimerAutoCollapse);
-        KillTimer(m_overlayHwnd, kTimerMinuteClock);
-        KillTimer(m_overlayHwnd, kTimerToastClear);
-        KillTimer(m_overlayHwnd, kTimerHoverExpand);
-        KillTimer(m_overlayHwnd, kTimerPetBlink);
-        KillTimer(m_overlayHwnd, kTimerNextLyric);
-        KillTimer(m_overlayHwnd, kTimerPlaybackTick);
-        KillTimer(m_overlayHwnd, kTimerMailAlert);
-        KillTimer(m_overlayHwnd, kTimerTabDwell);
-        KillTimer(m_overlayHwnd, kTimerSysPerf);
-        KillTimer(m_overlayHwnd, kTimerFocusTick);
-        m_clipboard.DetachListener(m_overlayHwnd);
     }
 
-    m_centerSmallFormat.Reset();
-    m_titleFormat.Reset();
-    m_smallBoldFormat.Reset();
-    m_smallFormat.Reset();
     ReleaseRenderResources();
+    m_compactTextFmt.Reset();
+    m_lyricBarFmt.Reset();
+    m_tabFmt.Reset();
+    m_bigClockFmt.Reset();
+    m_titleFmt.Reset();
+    m_bodyFmt.Reset();
+    m_subFmt.Reset();
+    m_centerBoldFmt.Reset();
+    m_centerSubFmt.Reset();
+    m_microFmt.Reset();
 
-    if (m_overlayHwnd) {
-        DestroyWindow(m_overlayHwnd);
-        m_overlayHwnd = nullptr;
+    if (m_hitHwnd) {
+        DestroyWindow(m_hitHwnd);
+        m_hitHwnd = nullptr;
     }
-    if (m_backdropHwnd) {
-        DestroyWindow(m_backdropHwnd);
-        m_backdropHwnd = nullptr;
+    if (m_renderHwnd) {
+        DestroyWindow(m_renderHwnd);
+        m_renderHwnd = nullptr;
     }
-    m_lastBackdropW = 0;
-    m_lastBackdropH = 0;
-    m_lastBackdropR = 0;
+    m_lastHitX = m_lastHitY = m_lastHitW = m_lastHitH = m_lastHitR = 0;
+    m_hitPassThroughApplied = false;
     m_ctx = nullptr;
 }
 
 bool IslandWindow::CreateRenderResources() {
-    ReleaseRenderResources();
-    if (!m_ctx || !m_overlayHwnd) {
+    if (!m_ctx || !m_renderHwnd || m_overlayW <= 0 || m_overlayH <= 0) {
         return false;
     }
-    auto& graphics = m_ctx->Graphics();
-    if (!graphics.CreateD2DDeviceContext(m_d2dContext)) {
-        return false;
-    }
-    if (!graphics.CreateSwapChainForComposition(
-            static_cast<UINT>(std::max(m_overlayW, 1)),
-            static_cast<UINT>(std::max(m_overlayH, 1)),
-            m_swapChain)) {
-        return false;
-    }
-    if (!BindBackBuffer()) {
-        return false;
-    }
-
-    IDCompositionDesktopDevice* dcomp = graphics.DCompDevice();
+    auto& gfx = m_ctx->Graphics();
+    IDCompositionDesktopDevice* dcomp = gfx.DCompDevice();
     if (!dcomp) {
         return false;
     }
-    if (FAILED(dcomp->CreateTargetForHwnd(m_overlayHwnd, TRUE, &m_dcompTarget))) {
+    if (!gfx.CreateD2DDeviceContext(m_d2dContext)) {
         return false;
     }
-    if (FAILED(dcomp->CreateVisual(&m_dcompVisual))) {
+    if (!gfx.CreateSwapChainForComposition(
+            static_cast<UINT>(m_overlayW),
+            static_cast<UINT>(m_overlayH),
+            m_swapChain)) {
         return false;
     }
-    if (FAILED(m_dcompVisual->SetContent(m_swapChain.Get()))) {
+    if (FAILED(dcomp->CreateTargetForHwnd(m_renderHwnd, TRUE, &m_dcompTarget)) ||
+        FAILED(dcomp->CreateVisual(&m_dcompVisual)) ||
+        FAILED(m_dcompVisual->SetContent(m_swapChain.Get())) ||
+        FAILED(m_dcompTarget->SetRoot(m_dcompVisual.Get()))) {
         return false;
     }
-    if (FAILED(m_dcompTarget->SetRoot(m_dcompVisual.Get()))) {
-        return false;
+    dcomp->Commit();
+    // 启动阶段预编译 Tab 液态玻璃折射 Shader，彻底消除首次展开灵动岛时 180ms 同步编译卡顿
+    if (!m_tabLensInited && gfx.D3DDevice()) {
+        m_tabLensInited = m_tabLensEffect.Initialize(gfx.D3DDevice());
+        if (m_tabLensInited) {
+            auto& p = m_tabLensEffect.Profile();
+            p.stiffness = 360.0f;
+            p.damping = 24.0f;
+            p.bevelWidthPx = 12.0f;
+            p.refractStrengthPx = 18.0f;
+            p.centerZoom = 1.08f;
+            p.dispersionRatio = 0.16f;
+            p.protrudePx = 3.5f;
+            p.specularIntensity = 1.08f;
+            p.innerTroughDarkness = 0.14f;
+        }
     }
-    if (FAILED(dcomp->Commit())) {
-        return false;
-    }
-    return true;
+    return BindBackBuffer();
 }
 
 void IslandWindow::ReleaseRenderResources() {
+    ReleaseExpandedCache();
+    ReleaseTabStripTextures();
+    m_tabLensEffect.Shutdown();
+    m_tabLensInited = false;
     if (m_d2dContext) {
         m_d2dContext->SetTarget(nullptr);
     }
     m_targetBitmap.Reset();
+    m_hitDcompTarget.Reset();
     m_dcompVisual.Reset();
     m_dcompTarget.Reset();
     m_swapChain.Reset();
@@ -361,18 +667,207 @@ bool IslandWindow::BindBackBuffer() {
     if (FAILED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&surface)))) {
         return false;
     }
-    float dpi = 96.0f * m_dpiScale;
+    const float dpi = 96.0f * m_dpiScale * EffectiveScale();
     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        dpi,
-        dpi);
+        dpi, dpi);
     if (FAILED(m_d2dContext->CreateBitmapFromDxgiSurface(surface.Get(), &props, &m_targetBitmap))) {
         return false;
     }
     m_d2dContext->SetDpi(dpi, dpi);
     m_d2dContext->SetTarget(m_targetBitmap.Get());
     return true;
+}
+
+bool IslandWindow::EnsureExpandedCache(UINT widthPx, UINT heightPx) {
+    if (!m_ctx || !m_d2dContext || widthPx == 0 || heightPx == 0) {
+        return false;
+    }
+    if (m_expandedCacheTex && m_expandedCacheD2dBmp &&
+        m_expandedCacheW == widthPx && m_expandedCacheH == heightPx) {
+        return true;
+    }
+    ReleaseExpandedCache();
+
+    ID3D11Device* dev = m_ctx->Graphics().D3DDevice();
+    if (!dev) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = widthPx;
+    td.Height = heightPx;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    const float dpi = 96.0f * m_dpiScale * EffectiveScale();
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        dpi, dpi);
+
+    Microsoft::WRL::ComPtr<IDXGISurface> surf;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &m_expandedCacheTex)) ||
+        FAILED(m_expandedCacheTex.As(&surf)) ||
+        FAILED(m_d2dContext->CreateBitmapFromDxgiSurface(surf.Get(), &props, &m_expandedCacheD2dBmp))) {
+        ReleaseExpandedCache();
+        return false;
+    }
+    m_expandedCacheW = widthPx;
+    m_expandedCacheH = heightPx;
+    return true;
+}
+
+void IslandWindow::ReleaseExpandedCache() {
+    if (m_d2dContext) {
+        m_d2dContext->SetTarget(m_targetBitmap.Get());
+    }
+    m_expandedCacheD2dBmp.Reset();
+    m_expandedCacheTex.Reset();
+    m_expandedCacheW = 0;
+    m_expandedCacheH = 0;
+}
+
+bool IslandWindow::EnsureTabStripTextures(UINT widthPx, UINT heightPx) {
+    if (!m_ctx || !m_d2dContext || widthPx == 0 || heightPx == 0) {
+        return false;
+    }
+    ID3D11Device* d3d = m_ctx->Graphics().D3DDevice();
+    if (!d3d) {
+        return false;
+    }
+    if (m_tabStripTex && m_tabStripSRV && m_tabStripD2dBmp &&
+        m_tabLensOutTex && m_tabLensOutRTV && m_tabLensOutD2dBmp &&
+        m_tabStripW == widthPx && m_tabStripH == heightPx) {
+        return true;
+    }
+    ReleaseTabStripTextures();
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = widthPx;
+    td.Height = heightPx;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    const float effDpi = 96.0f * m_dpiScale * EffectiveScale();
+    const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        effDpi, effDpi);
+
+    Microsoft::WRL::ComPtr<IDXGISurface> srcSurf, outSurf;
+    if (FAILED(d3d->CreateTexture2D(&td, nullptr, &m_tabStripTex)) ||
+        FAILED(d3d->CreateShaderResourceView(m_tabStripTex.Get(), nullptr, &m_tabStripSRV)) ||
+        FAILED(m_tabStripTex.As(&srcSurf)) ||
+        FAILED(m_d2dContext->CreateBitmapFromDxgiSurface(srcSurf.Get(), &props, &m_tabStripD2dBmp)) ||
+        FAILED(d3d->CreateTexture2D(&td, nullptr, &m_tabLensOutTex)) ||
+        FAILED(d3d->CreateRenderTargetView(m_tabLensOutTex.Get(), nullptr, &m_tabLensOutRTV)) ||
+        FAILED(m_tabLensOutTex.As(&outSurf)) ||
+        FAILED(m_d2dContext->CreateBitmapFromDxgiSurface(outSurf.Get(), &props, &m_tabLensOutD2dBmp))) {
+        ReleaseTabStripTextures();
+        return false;
+    }
+    m_tabStripW = widthPx;
+    m_tabStripH = heightPx;
+    if (!m_tabLensInited) {
+        m_tabLensInited = m_tabLensEffect.Initialize(d3d);
+        if (m_tabLensInited) {
+            auto& p = m_tabLensEffect.Profile();
+            p.stiffness = 360.0f;
+            p.damping = 24.0f;
+            p.bevelWidthPx = 12.0f;
+            p.refractStrengthPx = 18.0f;
+            p.centerZoom = 1.08f;
+            p.dispersionRatio = 0.16f;
+            p.protrudePx = 3.5f;
+            p.specularIntensity = 1.08f;
+            p.innerTroughDarkness = 0.14f;
+        }
+    }
+    return true;
+}
+
+void IslandWindow::ReleaseTabStripTextures() {
+    m_tabLensOutD2dBmp.Reset();
+    m_tabLensOutRTV.Reset();
+    m_tabLensOutTex.Reset();
+    m_tabStripD2dBmp.Reset();
+    m_tabStripSRV.Reset();
+    m_tabStripTex.Reset();
+    m_tabStripW = 0;
+    m_tabStripH = 0;
+    m_tabLensReady = false;
+}
+
+void IslandWindow::RenderTabStripWithLens(float totalScale) {
+    m_tabLensReady = false;
+    if (!m_ctx || !m_d2dContext) {
+        return;
+    }
+    constexpr float kStripLeft = 8.0f;
+    constexpr float kStripTop = 4.0f;
+    const float kStripW = kExpandedW - 48.0f;
+    constexpr float kStripH = 40.0f;
+    const UINT pxW = std::max(1u, static_cast<UINT>(std::lround(kStripW * totalScale)));
+    const UINT pxH = std::max(1u, static_cast<UINT>(std::lround(kStripH * totalScale)));
+    if (!EnsureTabStripTextures(pxW, pxH)) {
+        return;
+    }
+
+    // Step A: 仅将顶部 Tab 栏区域（纯黑 OLED 底板 + 轨道 + 全部 Tab 文字）绘制到局部离屏纹理，零桌面抓屏
+    m_d2dContext->SetTarget(m_tabStripD2dBmp.Get());
+    m_d2dContext->BeginDraw();
+    m_d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+    m_d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+    const D2D1_RECT_F cardLocal = D2D1::RectF(-kStripLeft, -kStripTop, kExpandedW - kStripLeft, kExpandedH - kStripTop);
+    const D2D1_RECT_F segBg = D2D1::RectF(cardLocal.left + 14.0f, cardLocal.top + 8.0f, cardLocal.right - 44.0f, cardLocal.top + 40.0f);
+
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> baseOledBr, trackBr, txtBr;
+    m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.024f, 0.024f, 0.031f, 1.0f), &baseOledBr);
+    m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.055f), &trackBr);
+    m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.72f), &txtBr);
+    if (baseOledBr) {
+        m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(segBg, 16.0f, 16.0f), baseOledBr.Get());
+    }
+    if (trackBr) {
+        m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(segBg, 16.0f, 16.0f), trackBr.Get());
+    }
+    if (m_tabFmt && txtBr) {
+        for (int i = 0; i < kTabCount; ++i) {
+            const D2D1_RECT_F tr = TabRect(cardLocal, i);
+            m_d2dContext->DrawTextW(kTabNames[i], static_cast<UINT32>(wcslen(kTabNames[i])),
+                                    m_tabFmt.Get(), tr, txtBr.Get());
+        }
+    }
+    if (FAILED(m_d2dContext->EndDraw())) {
+        return;
+    }
+
+    // Step B: 复用底栏同款 LiquidGlassLensEffect 对局部 Tab 纹理做真实 SDF 曲面折射 + 色散 + 菲涅尔高光
+    ID3D11DeviceContext* d3dCtx = m_ctx->Graphics().D3DContext();
+    if (!d3dCtx || !m_tabLensInited || !m_tabLensEffect.IsActive()) {
+        return;
+    }
+    const float segCxPx = ((segBg.left + segBg.right) * 0.5f) * totalScale;
+    const float segCyPx = ((segBg.top + segBg.bottom) * 0.5f) * totalScale;
+    const float segHalfWPx = ((segBg.right - segBg.left) * 0.5f) * totalScale;
+    const float segHalfHPx = ((segBg.bottom - segBg.top) * 0.5f) * totalScale;
+    m_tabLensEffect.SetTargetSize(pxW, pxH);
+    m_tabLensEffect.SetBaseCapsule(segCxPx, segCyPx, segHalfWPx, segHalfHPx, 16.0f * totalScale, totalScale);
+    m_tabLensEffect.Render(d3dCtx, m_tabStripSRV.Get(), m_tabStripSRV.Get(), m_tabLensOutRTV.Get());
+    // 关键：必须立刻解绑 outRTV，否则 D2D DrawBitmap(m_tabLensOutD2dBmp) 触发 D3D11 RTV/SRV 冲突导致液态玻璃胶囊完全不可见！
+    ID3D11RenderTargetView* nullRtv[1] = { nullptr };
+    d3dCtx->OMSetRenderTargets(1, nullRtv, nullptr);
+    m_tabLensReady = true;
 }
 
 bool IslandWindow::CreateTextFormats() {
@@ -385,586 +880,950 @@ bool IslandWindow::CreateTextFormats() {
     }
 
     auto makeFmt = [&](float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align,
-                       Microsoft::WRL::ComPtr<IDWriteTextFormat>& out) -> bool {
-        if (FAILED(dw->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
-                                        DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &out))) {
-            return false;
+                       Microsoft::WRL::ComPtr<IDWriteTextFormat>& out, bool ellipsis = true) -> bool {
+        out.Reset();
+        if (FAILED(dw->CreateTextFormat(L"Segoe UI Variable Text", nullptr, weight,
+                                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                        size, L"zh-CN", &out))) {
+            if (FAILED(dw->CreateTextFormat(L"Segoe UI", nullptr, weight,
+                                            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                            size, L"zh-CN", &out))) {
+                return false;
+            }
         }
-        out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         out->SetTextAlignment(align);
         out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-        Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
-        if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(out.Get(), &ellipsis))) {
-            out->SetTrimming(&trim, ellipsis.Get());
+        out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (ellipsis) {
+            Microsoft::WRL::ComPtr<IDWriteInlineObject> sign;
+            if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(out.Get(), &sign))) {
+                DWRITE_TRIMMING trim{};
+                trim.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+                out->SetTrimming(&trim, sign.Get());
+            }
+        } else {
+            DWRITE_TRIMMING noTrim{};
+            noTrim.granularity = DWRITE_TRIMMING_GRANULARITY_NONE;
+            out->SetTrimming(&noTrim, nullptr);
         }
         return true;
     };
 
-    return makeFmt(12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_smallFormat) &&
-           makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, m_smallBoldFormat) &&
-           makeFmt(15.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, m_titleFormat) &&
-           makeFmt(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, m_centerSmallFormat);
+    // 大号时钟 / 倒计时改用 Segoe UI Variable Display SemiBold，摒弃笨重加粗字体
+    auto makeDisplayFmt = [&](float size, Microsoft::WRL::ComPtr<IDWriteTextFormat>& out) -> bool {
+        out.Reset();
+        if (FAILED(dw->CreateTextFormat(L"Segoe UI Variable Display", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                        size, L"zh-CN", &out))) {
+            return makeFmt(size, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, out);
+        }
+        out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        return true;
+    };
+
+    // Windows 11 原生 Segoe Fluent Icons 字体格式（\uE718 图钉 / \uE72C 刷新 / \uE710 添加 / \uE74D 删除等）
+    m_iconFmt.Reset();
+    if (FAILED(dw->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                    12.0f, L"", &m_iconFmt))) {
+        dw->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                             12.0f, L"", &m_iconFmt);
+    }
+    if (m_iconFmt) {
+        m_iconFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_iconFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    return makeFmt(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, m_compactTextFmt) &&
+           makeFmt(11.8f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, m_lyricBarFmt, false) &&
+           makeFmt(11.2f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, m_tabFmt) &&
+           makeDisplayFmt(26.0f, m_bigClockFmt) &&
+           makeFmt(13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, m_titleFmt) &&
+           makeFmt(11.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, m_bodyFmt) &&
+           makeFmt(11.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, m_subFmt) &&
+           makeFmt(11.8f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, m_centerBoldFmt) &&
+           makeFmt(10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, m_centerSubFmt) &&
+           makeFmt(10.2f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, m_microFmt);
 }
 
-void IslandWindow::ApplyBackdropAcrylic(bool /*isLightTheme*/) {
-    GlassBackdrop::ApplyAcrylic(m_backdropHwnd, 0x06000000u);
-}
-
-void IslandWindow::UpdateBackdropRoundRegion(int widthPx, int heightPx, int radiusPx) {
-    if (!m_backdropHwnd || widthPx <= 0 || heightPx <= 0) {
-        return;
-    }
-    if (widthPx == m_lastBackdropW && heightPx == m_lastBackdropH && radiusPx == m_lastBackdropR) {
-        return;
-    }
-    m_lastBackdropW = widthPx;
-    m_lastBackdropH = heightPx;
-    m_lastBackdropR = radiusPx;
-
-    // 每一变形帧均按当前实时物理像素半径向内微缩 1px 裁剪，确保动画全过程零四角溢出
-    GlassBackdrop::ApplyRoundedClip(m_backdropHwnd, widthPx, heightPx, m_radius.value, m_dpiScale);
-}
-
-void IslandWindow::SyncWindowBounds() {
-    if (!m_overlayHwnd) {
-        return;
-    }
-    m_allowElevate = true;
-    SetWindowPos(
-        m_overlayHwnd,
-        HWND_BOTTOM,
-        m_overlayX,
-        m_overlayY,
-        m_overlayW,
-        m_overlayH,
-        SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    m_allowElevate = false;
-}
-
-void IslandWindow::UpdateTargetSize() {
-    if (m_expanded) {
-        m_width.target = kExpandedW;
-        m_height.target = kExpandedH;
-        m_radius.target = 24.0f;
-        m_topOffsetY.target = 6.0f;
-        m_collapsedContentAlpha.target = 0.0f;
-        m_expandAlpha.target = 1.0f;
-        return;
-    }
-
-    if (m_mailAlertActive) {
-        m_width.target = 368.0f;
-        m_height.target = 40.0f;
-        m_radius.target = 20.0f;
-        m_topOffsetY.target = 6.0f;
-        m_collapsedContentAlpha.target = 1.0f;
-        m_expandAlpha.target = 0.0f;
-        return;
-    }
-
-    const bool isPlaying = m_ctx && m_ctx->Media().State().hasSession && m_ctx->Media().State().isPlaying;
-    if (isPlaying || m_focusRunning) {
-        m_width.target = m_hasBattery ? 288.0f : 234.0f;
-        m_height.target = 36.0f;
-        m_radius.target = 18.0f;
-        m_topOffsetY.target = 6.0f;
-        m_collapsedContentAlpha.target = 1.0f;
-        m_expandAlpha.target = 0.0f;
-        return;
-    }
-
-    if (m_trackingMouse) {
-        m_width.target = m_hasBattery ? 168.0f : 118.0f;
-        m_height.target = 34.0f;
-        m_radius.target = 17.0f;
-        m_topOffsetY.target = 6.0f;
-        m_collapsedContentAlpha.target = 1.0f;
-        m_expandAlpha.target = 0.0f;
-        return;
-    }
-
-    // 无操作静默态：自动贴合屏幕顶部收起为极简苹果灵动条，不遮挡视野，鼠标靠近立即弹性滑出
-    m_width.target = 98.0f;
-    m_height.target = 13.0f;
-    m_radius.target = 6.5f;
-    m_topOffsetY.target = -3.0f;
-    m_collapsedContentAlpha.target = 0.0f;
-    m_expandAlpha.target = 0.0f;
-}
-
-void IslandWindow::SetExpanded(bool expanded) {
-    if (m_expanded == expanded) {
-        return;
-    }
-    m_expanded = expanded;
-    if (!m_expanded) {
-        m_inputFocused = false;
-    }
-    m_dirty = true;
-    UpdateTargetSize();
-    SyncSysPerfTimer();
-    if (m_ctx) {
-        m_ctx->RequestFrame();
-    }
-}
-
-void IslandWindow::SyncSysPerfTimer() {
-    if (!m_overlayHwnd) {
-        return;
-    }
-    if (m_expanded && m_activeTab == Tab::Overview && !m_fullscreenHidden) {
-        SampleSystemPerformance();
-        SetTimer(m_overlayHwnd, kTimerSysPerf, 1000, nullptr);
+void IslandWindow::RefreshDisplayGeometry() {
+    HMONITOR mon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        m_monitorRect = mi.rcMonitor;
     } else {
-        KillTimer(m_overlayHwnd, kTimerSysPerf);
+        m_monitorRect = RECT{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
     }
+    UINT dpi = m_renderHwnd ? GetDpiForWindow(m_renderHwnd) : 96u;
+    m_dpiScale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+    PlaceOverlay();
 }
 
-void IslandWindow::SampleSystemPerformance() {
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > 0) {
-        m_ramPercent = static_cast<float>(ms.dwMemoryLoad);
-        m_ramTotalGb = static_cast<float>(static_cast<double>(ms.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0));
-        m_ramUsedGb = static_cast<float>(static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0));
+void IslandWindow::PlaceOverlay() {
+    if (!m_renderHwnd) {
+        return;
+    }
+    const float totalScale = m_dpiScale * EffectiveScale();
+    const int newW = std::max(1, static_cast<int>(std::lround(kCanvasBaseW * totalScale)));
+    const int newH = std::max(1, static_cast<int>(std::lround(kCanvasBaseH * totalScale)));
+    const int monW = m_monitorRect.right - m_monitorRect.left;
+
+    const int newX = m_monitorRect.left + (monW - newW) / 2;
+    const int newY = m_monitorRect.top + static_cast<int>(std::lround((kTopMarginDip - kCanvasTopPadDip) * totalScale));
+
+    const bool sizeChanged = (newW != m_overlayW || newH != m_overlayH);
+    m_overlayX = newX;
+    m_overlayY = newY;
+    m_overlayW = newW;
+    m_overlayH = newH;
+
+    UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if (m_screenshotYielded) {
+        flags |= SWP_NOZORDER;
+    }
+    SetWindowPos(m_renderHwnd, m_screenshotYielded ? HWND_NOTOPMOST : HWND_TOPMOST,
+                 m_overlayX, m_overlayY, m_overlayW, m_overlayH, flags);
+    if (m_hitHwnd && !m_screenshotYielded) {
+        SetWindowPos(m_hitHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        SetWindowPos(m_renderHwnd, m_hitHwnd, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
-    FILETIME ftIdle{}, ftKernel{}, ftUser{};
-    if (GetSystemTimes(&ftIdle, &ftKernel, &ftUser)) {
-        auto toU64 = [](const FILETIME& ft) -> ULONGLONG {
-            return (static_cast<ULONGLONG>(ft.dwHighDateTime) << 32) | static_cast<ULONGLONG>(ft.dwLowDateTime);
-        };
-        ULONGLONG idle = toU64(ftIdle);
-        ULONGLONG kernel = toU64(ftKernel);
-        ULONGLONG user = toU64(ftUser);
-        if (m_prevCpuKernel != 0 || m_prevCpuUser != 0) {
-            ULONGLONG dIdle = idle - m_prevCpuIdle;
-            ULONGLONG dTotal = (kernel - m_prevCpuKernel) + (user - m_prevCpuUser);
-            if (dTotal > 0) {
-                double busy = static_cast<double>(dTotal > dIdle ? (dTotal - dIdle) : 0) * 100.0 / static_cast<double>(dTotal);
-                m_cpuPercent = static_cast<float>(std::clamp(busy, 0.0, 100.0));
+    if (sizeChanged && m_swapChain && m_d2dContext) {
+        ReleaseExpandedCache();
+        m_d2dContext->SetTarget(nullptr);
+        m_targetBitmap.Reset();
+        if (SUCCEEDED(m_swapChain->ResizeBuffers(0, static_cast<UINT>(m_overlayW), static_cast<UINT>(m_overlayH),
+                                                 DXGI_FORMAT_UNKNOWN, 0))) {
+            BindBackBuffer();
+        }
+    }
+    SyncIslandHitRegion(true);
+    m_dirty = true;
+}
+
+void IslandWindow::SyncIslandHitRegion(bool force) {
+    if (!m_hitHwnd) {
+        return;
+    }
+    // 全屏隐藏、截图退让或 Alt 穿透时，必须直接 SW_HIDE 彻底撤销碰撞窗，绝不留透明拦截层
+    if (m_fullscreenHidden || m_altPassThrough || m_screenshotYielded) {
+        if (IsWindowVisible(m_hitHwnd)) {
+            ShowWindow(m_hitHwnd, SW_HIDE);
+            ClickAuditLog::Instance().Log("IslandHitResize", "state=%d hidden=1 (fs=%d alt=%d shot=%d)",
+                                          static_cast<int>(m_state),
+                                          m_fullscreenHidden ? 1 : 0,
+                                          m_altPassThrough ? 1 : 0,
+                                          m_screenshotYielded ? 1 : 0);
+        }
+        return;
+    }
+    if (!IsWindowVisible(m_hitHwnd)) {
+        ShowWindow(m_hitHwnd, SW_SHOWNOACTIVATE);
+    }
+
+    // 严格按当前可见胶囊精确边界（零外阴影留白）同步碰撞窗：
+    // 收起态(state=0/1)当毫秒立刻缩回小胶囊，展开态(state=2)严格匹配可见黑卡尺寸
+    const D2D1_RECT_F cap = TargetCapsuleRectDip();
+    const float totalScale = m_dpiScale * EffectiveScale();
+    const int hx = m_overlayX + static_cast<int>(std::lround(cap.left * totalScale));
+    const int hy = m_overlayY + static_cast<int>(std::lround(cap.top * totalScale));
+    int hw = std::max(1, static_cast<int>(std::lround((cap.right - cap.left) * totalScale)));
+    int hh = std::max(1, static_cast<int>(std::lround((cap.bottom - cap.top) * totalScale)));
+    const int hr = std::max(1, static_cast<int>(std::lround(TargetCapsuleRadiusDip() * totalScale)));
+
+    if (m_state != IslandState::Expanded) {
+        const int maxCollapsedW = std::max(1, static_cast<int>(std::lround(kMusicBarMaxW * totalScale)));
+        const int maxCollapsedH = std::max(1, static_cast<int>(std::lround(kMusicBarH * totalScale)));
+        hw = std::min(hw, maxCollapsedW);
+        hh = std::min(hh, maxCollapsedH);
+    }
+
+    // 严格脏值去重：即便 force=true，若矩形、圆角与可见态完全未变则直接返回，杜绝 1~2ms 内重复调 SetWindowPos/SetWindowRgn
+    const bool alreadyVisible = IsWindowVisible(m_hitHwnd) != FALSE;
+    if (alreadyVisible && hx == m_lastHitX && hy == m_lastHitY && hw == m_lastHitW && hh == m_lastHitH && hr == m_lastHitR) {
+        return;
+    }
+    const bool shapeChanged = force || (hw != m_lastHitW || hh != m_lastHitH || hr != m_lastHitR);
+    const bool stateChanged = (m_lastLoggedHitState != static_cast<int>(m_state));
+    m_lastHitX = hx;
+    m_lastHitY = hy;
+    m_lastHitW = hw;
+    m_lastHitH = hh;
+    m_lastHitR = hr;
+
+    SetWindowPos(m_hitHwnd, nullptr, hx, hy, hw, hh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    if (m_renderHwnd && !m_screenshotYielded) {
+        SetWindowPos(m_renderHwnd, m_hitHwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+
+    if (shapeChanged) {
+        HRGN rgn = CreateRoundRectRgn(0, 0, hw + 1, hh + 1, hr * 2, hr * 2);
+        if (rgn) {
+            if (!SetWindowRgn(m_hitHwnd, rgn, TRUE)) {
+                DeleteObject(rgn);
             }
         }
-        m_prevCpuIdle = idle;
-        m_prevCpuKernel = kernel;
-        m_prevCpuUser = user;
+    }
+    if (force || stateChanged || shapeChanged) {
+        m_lastLoggedHitState = static_cast<int>(m_state);
+        ClickAuditLog::Instance().Log("IslandHitResize", "state=%d rect=(%d,%d,%dx%d) r=%d",
+                                      static_cast<int>(m_state), hx, hy, hw, hh, hr);
+    }
+}
+
+void IslandWindow::AuditIslandPassThrough(const char* reason) const {
+    const DWORD selfPid = GetCurrentProcessId();
+    const POINT pts[2] = { POINT{ 1000, 220 }, POINT{ 1500, 220 } };
+    for (const POINT& pt : pts) {
+        HWND hit = WindowFromPoint(pt);
+        DWORD pid = 0;
+        wchar_t cls[96]{};
+        if (hit) {
+            GetWindowThreadProcessId(hit, &pid);
+            GetClassNameW(hit, cls, ARRAYSIZE(cls));
+        }
+        const int pass = (pid != selfPid) ? 1 : 0;
+        ClickAuditLog::Instance().Log(
+            "HIT_PASS_TEST",
+            "reason=%s pt=(%ld,%ld) hwnd=0x%p pid=%lu selfPid=%lu class=%ls PASS=%d",
+            reason ? reason : "", pt.x, pt.y, static_cast<void*>(hit),
+            static_cast<unsigned long>(pid), static_cast<unsigned long>(selfPid),
+            cls[0] ? cls : L"(null)", pass);
+    }
+}
+
+void IslandWindow::SetHitWindowPassThrough(bool passThrough) {
+    if (!m_hitHwnd || m_hitPassThroughApplied == passThrough) {
+        return;
+    }
+    m_hitPassThroughApplied = passThrough;
+    LONG_PTR ex = GetWindowLongPtrW(m_hitHwnd, GWL_EXSTYLE);
+    if (passThrough) {
+        ex |= WS_EX_TRANSPARENT;
+    } else {
+        ex &= ~WS_EX_TRANSPARENT;
+    }
+    SetWindowLongPtrW(m_hitHwnd, GWL_EXSTYLE, ex);
+}
+
+void IslandWindow::ApplyUiScale() {
+    if (!m_ctx) return;
+    m_uiScale = std::clamp(m_ctx->ConfigMgr().Config().islandScale, 0.8f, 1.4f);
+    PlaceOverlay();
+    m_ctx->RequestFrame();
+}
+
+void IslandWindow::ApplyEdgeFromConfig() {
+    PlaceOverlay();
+    if (m_ctx) m_ctx->RequestFrame();
+}
+
+void IslandWindow::RefreshTheme(bool isLightTheme) {
+    m_isLightTheme = isLightTheme;
+    m_dirty = true;
+    if (m_ctx) m_ctx->RequestFrame();
+}
+
+void IslandWindow::SetPetEnabled(bool enabled) {
+    m_petEnabled = enabled;
+    RegisterMouseRawInput(enabled);
+    if (enabled) {
+        ScheduleNextPetBlink();
+    } else if (m_renderHwnd) {
+        KillTimer(m_renderHwnd, kTimerPetBlink);
+        KillTimer(m_renderHwnd, kTimerDoubleBlink);
+        m_petBlinking = false;
+        m_petBlinkClosure = 0.0f;
+    }
+    UpdateTargetState();
+    m_dirty = true;
+    if (m_ctx) m_ctx->RequestFrame();
+}
+
+void IslandWindow::SetFullscreenHidden(bool hidden) {
+    if (m_fullscreenHidden == hidden) {
+        return;
+    }
+    m_fullscreenHidden = hidden;
+    if (hidden) {
+        if (m_state == IslandState::Expanded) {
+            RequestCollapseState();
+        }
+        if (m_hitHwnd) {
+            ShowWindow(m_hitHwnd, SW_HIDE);
+        }
+        m_fullscreenSlideY.target = -(kExpandedH + 40.0f);
+    } else {
+        m_fullscreenSlideY.target = 0.0f;
+        if (m_renderHwnd) {
+            ShowWindow(m_renderHwnd, SW_SHOWNOACTIVATE);
+            if (!m_screenshotYielded) {
+                SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+        }
+        if (m_hitHwnd) {
+            SyncIslandHitRegion(true);
+            ShowWindow(m_hitHwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+    m_dirty = true;
+    if (m_ctx) m_ctx->RequestFrame();
+}
+
+void IslandWindow::EnsureTopmostOverDesktop() {
+    if (!m_renderHwnd || m_fullscreenHidden || m_screenshotYielded) {
+        return;
+    }
+    if (m_ctx && m_ctx->ActiveScreenshotOverlay() != nullptr) {
+        return;
+    }
+    SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    if (m_hitHwnd) {
+        SetWindowPos(m_hitHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+void IslandWindow::ApplyScreenshotYield(HWND screenshotHwnd) {
+    if (!m_renderHwnd || m_fullscreenHidden) {
+        return;
+    }
+    if (screenshotHwnd && IsWindow(screenshotHwnd)) {
+        m_screenshotYielded = true;
+        SetWindowPos(m_renderHwnd, screenshotHwnd, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if (m_hitHwnd) {
+            SetWindowPos(m_hitHwnd, screenshotHwnd, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    } else {
+        m_screenshotYielded = false;
+        SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if (m_hitHwnd) {
+            SetWindowPos(m_hitHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+}
+
+void IslandWindow::OnDeviceLost() {
+    ReleaseRenderResources();
+}
+
+void IslandWindow::OnDeviceRestored() {
+    if (CreateRenderResources()) {
+        m_dirty = true;
+        if (m_ctx) m_ctx->RequestFrame();
     }
 }
 
 void IslandWindow::RefreshPowerStatus() {
     SYSTEM_POWER_STATUS sps{};
-    if (GetSystemPowerStatus(&sps) &&
-        sps.BatteryFlag != 255 &&
-        (sps.BatteryFlag & 128) == 0 &&
-        sps.BatteryLifePercent <= 100) {
+    if (GetSystemPowerStatus(&sps) && sps.BatteryFlag != 128 && sps.BatteryFlag != 255 && sps.BatteryLifePercent <= 100) {
         m_hasBattery = true;
         m_batteryPercent = static_cast<int>(sps.BatteryLifePercent);
-        m_isCharging = (sps.ACLineStatus == 1);
+        m_isCharging = (sps.ACLineStatus == 1) || ((sps.BatteryFlag & 8) != 0);
     } else {
         m_hasBattery = false;
-        m_isCharging = false;
-        m_batteryPercent = 100;
     }
 }
 
 void IslandWindow::RefreshCompactClockText() {
     SYSTEMTIME st{};
     GetLocalTime(&st);
-    wchar_t buf[16]{};
-    swprintf_s(buf, L"%02u:%02u", st.wHour, st.wMinute);
-    m_compactTimeText = buf;
+    wchar_t tBuf[16]{};
+    swprintf_s(tBuf, L"%02u:%02u", st.wHour, st.wMinute);
+    m_compactTimeText = tBuf;
 
     static constexpr const wchar_t* kWeekdays[7] = { L"周日", L"周一", L"周二", L"周三", L"周四", L"周五", L"周六" };
-    wchar_t dbuf[32]{};
-    swprintf_s(dbuf, L"%u月%02u日 %s", st.wMonth, st.wDay, kWeekdays[st.wDayOfWeek % 7]);
-    m_compactDateText = dbuf;
+    wchar_t dBuf[32]{};
+    swprintf_s(dBuf, L"%u月%u日 %ls", st.wMonth, st.wDay, kWeekdays[st.wDayOfWeek % 7]);
+    m_compactDateText = dBuf;
 }
 
 void IslandWindow::ScheduleMinuteClockTimer() {
-    if (!m_overlayHwnd) {
-        return;
-    }
+    if (!m_renderHwnd) return;
     SYSTEMTIME st{};
     GetLocalTime(&st);
-    // 对齐到下一个整分触发，无空转
-    UINT remainMs = static_cast<UINT>((60 - st.wSecond) * 1000 - st.wMilliseconds + 20);
-    remainMs = std::clamp(remainMs, 200u, 61000u);
-    SetTimer(m_overlayHwnd, kTimerMinuteClock, remainMs, nullptr);
+    const UINT delayMs = std::max<UINT>(200, (60u - st.wSecond) * 1000u - st.wMilliseconds + 40u);
+    SetTimer(m_renderHwnd, kTimerMinuteClock, delayMs, nullptr);
 }
 
-void IslandWindow::ShowToast(const std::wstring& msg) {
+void IslandWindow::SyncSysPerfTimer() {
+    if (!m_renderHwnd) return;
+    if (m_state == IslandState::Expanded && m_activeTab == Tab::Overview) {
+        SampleSystemPerformance();
+        SetTimer(m_renderHwnd, kTimerSysPerf, 1000, nullptr);
+    } else {
+        KillTimer(m_renderHwnd, kTimerSysPerf);
+    }
+}
+
+void IslandWindow::SampleSystemPerformance() {
+    FILETIME ftIdle{}, ftKernel{}, ftUser{};
+    if (GetSystemTimes(&ftIdle, &ftKernel, &ftUser)) {
+        auto toU64 = [](const FILETIME& ft) -> ULONGLONG {
+            return (static_cast<ULONGLONG>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        };
+        const ULONGLONG idle = toU64(ftIdle);
+        const ULONGLONG kernel = toU64(ftKernel);
+        const ULONGLONG user = toU64(ftUser);
+        if (m_prevCpuKernel != 0 || m_prevCpuUser != 0) {
+            const ULONGLONG dIdle = idle - m_prevCpuIdle;
+            const ULONGLONG dSys = (kernel - m_prevCpuKernel) + (user - m_prevCpuUser);
+            if (dSys > 0) {
+                const double busy = static_cast<double>(dSys > dIdle ? (dSys - dIdle) : 0) / static_cast<double>(dSys);
+                m_cpuPercent = std::clamp(static_cast<float>(busy * 100.0), 0.0f, 100.0f);
+            }
+        }
+        m_prevCpuIdle = idle;
+        m_prevCpuKernel = kernel;
+        m_prevCpuUser = user;
+    }
+
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    if (GlobalMemoryStatusEx(&mem) && mem.ullTotalPhys > 0) {
+        constexpr double kGb = 1024.0 * 1024.0 * 1024.0;
+        m_ramTotalGb = static_cast<float>(static_cast<double>(mem.ullTotalPhys) / kGb);
+        m_ramUsedGb = static_cast<float>(static_cast<double>(mem.ullTotalPhys - mem.ullAvailPhys) / kGb);
+        m_ramPercent = std::clamp(static_cast<float>(mem.dwMemoryLoad), 0.0f, 100.0f);
+    }
+}
+
+void IslandWindow::ShowToast(const std::wstring& msg, UINT durationMs) {
     m_toastText = msg;
+    if (m_renderHwnd) {
+        SetTimer(m_renderHwnd, kTimerToastClear, durationMs, nullptr);
+    }
+    UpdateTargetState();
     m_dirty = true;
-    if (m_overlayHwnd) {
-        SetTimer(m_overlayHwnd, kTimerToastClear, 1500, nullptr);
-    }
-    if (m_ctx) {
-        m_ctx->RequestFrame();
-    }
-}
-
-void IslandWindow::UpdateHydrationTargets(bool snap) {
-    m_hydration.EnsureToday();
-    int ml = m_hydration.CurrentMl();
-    float b1 = std::clamp(static_cast<float>(ml) / static_cast<float>(HydrationStore::kBucketMl), 0.0f, 1.0f);
-    float b2 = std::clamp(static_cast<float>(ml - HydrationStore::kBucketMl) / static_cast<float>(HydrationStore::kBucketMl), 0.0f, 1.0f);
-    if (snap) {
-        m_bucket1Fill.Snap(b1);
-        m_bucket2Fill.Snap(b2);
-    } else {
-        m_bucket1Fill.target = b1;
-        m_bucket2Fill.target = b2;
-    }
-}
-
-void IslandWindow::SyncLyricsAndPlaybackTimers() {
-    if (!m_overlayHwnd || !m_ctx) {
-        return;
-    }
-    KillTimer(m_overlayHwnd, kTimerNextLyric);
-    KillTimer(m_overlayHwnd, kTimerPlaybackTick);
-
-    const MediaState& media = m_ctx->Media().State();
-    if (m_fullscreenHidden || !media.hasSession) {
-        m_currentLyric.clear();
-        return;
-    }
-
-    double pos = m_ctx->Media().CurrentPositionSec();
-    std::wstring lyric;
-    double secToNext = -1.0;
-    m_ctx->Media().GetCurrentLyric(pos, lyric, secToNext);
-    if (lyric != m_currentLyric) {
-        m_currentLyric = std::move(lyric);
-        m_lyricFade.Snap(0.15f);
-        m_lyricFade.target = 1.0f;
-    }
-
-    if (media.isPlaying) {
-        if (secToNext > 0.0) {
-            UINT ms = static_cast<UINT>(std::clamp(secToNext * 1000.0 + 25.0, 60.0, 60000.0));
-            SetTimer(m_overlayHwnd, kTimerNextLyric, ms, nullptr);
-        }
-        if (media.hasTimeline && media.durationSec > 0.0) {
-            // 仅播放且具备时间线时每秒轻刷进度条，暂停/全屏立即 KillTimer 归零
-            SetTimer(m_overlayHwnd, kTimerPlaybackTick, 1000, nullptr);
-        }
-    }
-}
-
-D2D1_RECT_F IslandWindow::MusicSeekBarRect() const {
-D2D1_RECT_F cap = CurrentCapsuleRectDip();
-    D2D1_RECT_F contentRect = D2D1::RectF(cap.left + 16.0f, cap.top + 52.0f, cap.right - 16.0f, cap.bottom - 14.0f);
-    return D2D1::RectF(contentRect.left + 4.0f, contentRect.bottom - 34.0f, contentRect.right - 4.0f, contentRect.bottom - 14.0f);
-}
-
-void IslandWindow::HandleMusicSeekDrag(float dipX) {
-    if (!m_ctx) {
-        return;
-    }
-    const MediaState& media = m_ctx->Media().State();
-    if (!media.hasTimeline || media.durationSec <= 0.0) {
-        return;
-    }
-    D2D1_RECT_F bar = MusicSeekBarRect();
-    float trackL = bar.left + 38.0f;
-    float trackR = bar.right - 38.0f;
-    if (trackR <= trackL) {
-        return;
-    }
-    float ratio = std::clamp((dipX - trackL) / (trackR - trackL), 0.0f, 1.0f);
-    m_ctx->Media().SeekToSeconds(ratio * media.durationSec);
-    SyncLyricsAndPlaybackTimers();
-    m_ctx->RequestFrame();
-}
-
-void IslandWindow::SetPetEnabled(bool enabled) {
-    m_petEnabled = enabled;
-    if (!m_overlayHwnd) {
-        return;
-    }
-    if (m_petEnabled && !m_fullscreenHidden) {
-        RegisterMouseRawInput(true);
-        ScheduleNextPetBlink();
-    } else {
-        RegisterMouseRawInput(false);
-        KillTimer(m_overlayHwnd, kTimerPetBlink);
-        m_petBlinking = false;
-        m_petHovered = false;
-    }
-    if (m_ctx) {
-        m_ctx->RequestFrame();
-    }
+    if (m_ctx) m_ctx->RequestFrame();
 }
 
 void IslandWindow::RegisterMouseRawInput(bool enable) {
-    if (!m_overlayHwnd) {
-        return;
-    }
-    if (enable == m_rawInputRegistered) {
-        return;
-    }
-    RAWINPUTDEVICE rid{};
-    rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
-    rid.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
-    rid.dwFlags = enable ? RIDEV_INPUTSINK : RIDEV_REMOVE;
-    rid.hwndTarget = enable ? m_overlayHwnd : nullptr;
-    if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
-        m_rawInputRegistered = enable;
+    if (!m_renderHwnd) return;
+    if (enable && !m_rawInputRegistered) {
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = 0x01;
+        rid.usUsage = 0x02;
+        rid.dwFlags = RIDEV_INPUTSINK;
+        rid.hwndTarget = m_renderHwnd;
+        if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
+            m_rawInputRegistered = true;
+        }
+    } else if (!enable && m_rawInputRegistered) {
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = 0x01;
+        rid.usUsage = 0x02;
+        rid.dwFlags = RIDEV_REMOVE;
+        rid.hwndTarget = nullptr;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+        m_rawInputRegistered = false;
     }
 }
 
 void IslandWindow::ScheduleNextPetBlink() {
-    if (!m_overlayHwnd || !m_petEnabled || m_fullscreenHidden) {
-        return;
+    if (!m_renderHwnd || !m_petEnabled) return;
+    static thread_local std::mt19937 rng{ std::random_device{}() };
+    std::uniform_int_distribution<UINT> dist(2800, 6500);
+    SetTimer(m_renderHwnd, kTimerPetBlink, dist(rng), nullptr);
+}
+
+void IslandWindow::MarkCursorActivity() {
+    m_lastCursorMoveMs = GetTickCount64();
+    m_idleSuspended = false;
+    if (m_renderHwnd) {
+        SetTimer(m_renderHwnd, kTimerIdleSuspend, kCursorIdleSuspendMs + 50, nullptr);
     }
-    static std::mt19937 rng{ std::random_device{}() };
-    std::uniform_int_distribution<UINT> dist(3200, 6200);
-    SetTimer(m_overlayHwnd, kTimerPetBlink, dist(rng), nullptr);
 }
 
 void IslandWindow::UpdatePetGazeFromGlobalCursor() {
-    if (!m_petEnabled || m_fullscreenHidden || !m_overlayHwnd) {
+    if (!m_petEnabled || !m_renderHwnd || m_fullscreenHidden) {
         return;
     }
     POINT pt{};
     if (!GetCursorPos(&pt)) {
         return;
     }
-    float petScreenX = static_cast<float>(m_overlayX) + m_petCenterDipX * m_dpiScale;
-    float petScreenY = static_cast<float>(m_overlayY) + m_petCenterDipY * m_dpiScale;
+    const float totalScale = m_dpiScale * EffectiveScale();
+    const float petScreenX = static_cast<float>(m_overlayX) + m_petCenterDipX * totalScale;
+    const float petScreenY = static_cast<float>(m_overlayY) + m_petCenterDipY * totalScale;
+    const float dx = static_cast<float>(pt.x) - petScreenX;
+    const float dy = static_cast<float>(pt.y) - petScreenY;
+    const float dist = std::sqrt(dx * dx + dy * dy);
+    const float reach = std::clamp(dist / (220.0f * m_dpiScale), 0.0f, 1.0f);
+    if (dist > 1.0f) {
+        m_petLookX.target = (dx / dist) * reach;
+        m_petLookY.target = (dy / dist) * reach;
+    } else {
+        m_petLookX.target = 0.0f;
+        m_petLookY.target = 0.0f;
+    }
 
-    float dx = static_cast<float>(pt.x) - petScreenX;
-    float dy = static_cast<float>(pt.y) - petScreenY;
-    float dist = std::sqrt(dx * dx + dy * dy);
-
-    // 距离越近视角越柔和，平滑归一化到 [-1, 1]
-    float normScale = std::min(dist / (220.0f * m_dpiScale), 1.0f);
-    float tx = (dist > 1.0f) ? (dx / dist) * normScale : 0.0f;
-    float ty = (dist > 1.0f) ? (dy / dist) * normScale : 0.0f;
-
-    bool nowHovered = dist <= (m_petRadiusDip * 1.45f * m_dpiScale);
-    bool changed = (nowHovered != m_petHovered) ||
-                   (std::fabs(tx - m_petLookX.target) > 0.015f) ||
-                   (std::fabs(ty - m_petLookY.target) > 0.015f);
-
-    m_petHovered = nowHovered;
-    m_petLookX.target = tx;
-    m_petLookY.target = ty;
-
-    if (changed && m_ctx) {
-        m_ctx->RequestFrame();
+    const float localDipX = (static_cast<float>(pt.x) - static_cast<float>(m_overlayX)) / totalScale;
+    const float localDipY = (static_cast<float>(pt.y) - static_cast<float>(m_overlayY)) / totalScale;
+    const float pdx = localDipX - m_petCenterDipX;
+    const float pdy = localDipY - m_petCenterDipY;
+    const float hitR = m_petRadiusDip + 5.0f;
+    const bool nowPetHover = m_cursorInsideCapsule && (pdx * pdx + pdy * pdy <= hitR * hitR);
+    if (nowPetHover != m_petHovered) {
+        m_petHovered = nowPetHover;
+        m_petSmile.target = m_petHovered ? 1.0f : 0.0f;
+        m_petTilt.target = m_petHovered ? 10.0f : 0.0f;
     }
 }
 
-void IslandWindow::DrawCompanionPet(ID2D1DeviceContext* dc, float cx, float cy, float r, float alpha) {
-    using Microsoft::WRL::ComPtr;
-    m_petCenterDipX = cx;
-    m_petCenterDipY = cy;
-    m_petRadiusDip = r;
+float IslandWindow::MeasureTextWidthDip(const std::wstring& text, IDWriteTextFormat* fmt) const {
+    if (!m_ctx || !fmt || text.empty()) return 0.0f;
+    IDWriteFactory* dw = m_ctx->Graphics().DWriteFactory();
+    if (!dw) return 0.0f;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(dw->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), fmt, 2000.0f, 40.0f, &layout))) {
+        return 0.0f;
+    }
+    DWRITE_TEXT_METRICS tm{};
+    return SUCCEEDED(layout->GetMetrics(&tm)) ? tm.widthIncludingTrailingWhitespace : 0.0f;
+}
 
-    // 1. 柔和液态微光光晕
-    D2D1_GRADIENT_STOP auraStops[2]{
-        { 0.0f, m_petHovered ? D2D1::ColorF(1.0f, 0.68f, 0.85f, 0.50f * alpha)
-                             : D2D1::ColorF(0.45f, 0.85f, 1.0f, 0.45f * alpha) },
-        { 1.0f, D2D1::ColorF(0.45f, 0.85f, 1.0f, 0.0f) }
-    };
-    ComPtr<ID2D1GradientStopCollection> auraCol;
-    if (SUCCEEDED(dc->CreateGradientStopCollection(auraStops, 2, &auraCol))) {
-        ComPtr<ID2D1RadialGradientBrush> auraBrush;
-        if (SUCCEEDED(dc->CreateRadialGradientBrush(
-                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0.0f, 0.0f), r * 1.55f, r * 1.55f),
-                auraCol.Get(),
-                &auraBrush))) {
-            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 1.55f, r * 1.55f), auraBrush.Get());
+void IslandWindow::OnMediaServiceUpdated() {
+    UpdateLyricsAndAudioState(0.0f);
+    UpdateTargetState();
+    m_dirty = true;
+    if (m_ctx) m_ctx->RequestFrame();
+}
+
+void IslandWindow::UpdateLyricsAndAudioState(float dt) {
+    if (!m_ctx) return;
+    const auto& media = m_ctx->Media();
+    const auto& ms = media.State();
+
+    if (!ms.hasSession) {
+        m_lastLyricIndex = -2;
+        m_prevLyricLine.clear();
+        m_currLyricLine.clear();
+        m_nextLyricLine.clear();
+        m_outgoingLyricLine.clear();
+        m_lyricTransition = 1.0f;
+        m_lyricMarqueePhase = 0.0f;
+        return;
+    }
+
+    const double posSec = media.CurrentPositionSec();
+    std::wstring prevL, currL, nextL;
+    int currIdx = -1;
+    double secToNext = -1.0;
+    const bool hasLyr = media.GetLyricWindow(posSec, prevL, currL, nextL, currIdx, secToNext);
+
+    std::wstring displayLine = hasLyr ? currL : (ms.title + (ms.artist.empty() ? L"" : (L" · " + ms.artist)));
+    if (displayLine != m_currLyricLine || currIdx != m_lastLyricIndex) {
+        if (!m_currLyricLine.empty() && displayLine != m_currLyricLine) {
+            m_outgoingLyricLine = m_currLyricLine;
+            m_lyricTransition = 0.0f;
+        }
+        m_prevLyricLine = std::move(prevL);
+        m_currLyricLine = std::move(displayLine);
+        m_nextLyricLine = std::move(nextL);
+        m_lastLyricIndex = currIdx;
+        m_lyricMarqueePhase = 0.0f;
+
+        const float textW = MeasureTextWidthDip(m_currLyricLine, m_lyricBarFmt.Get());
+        const float petPad = m_petEnabled ? 24.0f : 0.0f;
+        const float desired = 14.0f + 22.0f + 8.0f + petPad + textW + 14.0f + 22.0f + 14.0f;
+        m_musicBarDesiredW = std::clamp(desired, kMusicBarMinW, kMusicBarMaxW);
+        if (m_state == IslandState::MusicBar) {
+            m_width.target = m_musicBarDesiredW;
         }
     }
 
-    // 2. 液态玻璃精灵球体（带左上径向高光）
-    D2D1_GRADIENT_STOP bodyStops[2]{
-        { 0.0f, D2D1::ColorF(0.75f, 0.94f, 1.0f, 0.95f * alpha) },
-        { 1.0f, m_petHovered ? D2D1::ColorF(0.58f, 0.66f, 1.0f, 0.92f * alpha)
-                             : D2D1::ColorF(0.24f, 0.56f, 0.96f, 0.92f * alpha) }
-    };
-    ComPtr<ID2D1GradientStopCollection> bodyCol;
-    if (SUCCEEDED(dc->CreateGradientStopCollection(bodyStops, 2, &bodyCol))) {
-        ComPtr<ID2D1RadialGradientBrush> bodyBrush;
-        if (SUCCEEDED(dc->CreateRadialGradientBrush(
-                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx - r * 0.3f, cy - r * 0.35f), D2D1::Point2F(0.0f, 0.0f), r * 1.25f, r * 1.25f),
-                bodyCol.Get(),
-                &bodyBrush))) {
-            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), bodyBrush.Get());
+    if (m_lyricTransition < 1.0f && dt > 0.0f) {
+        m_lyricTransition = std::min(1.0f, m_lyricTransition + dt / kLyricTransitionSec);
+        if (m_lyricTransition >= 1.0f) {
+            m_outgoingLyricLine.clear();
         }
     }
 
-    // 3. 灵动双眼（瞳孔与轻微脸部偏移平滑跟随全屏鼠标指针）
-    float faceX = cx + m_petLookX.value * (r * 0.24f);
-    float faceY = cy + m_petLookY.value * (r * 0.20f);
-    float eyeSep = r * 0.34f;
+    if (ms.isPlaying && dt > 0.0f) {
+        m_lyricMarqueePhase += dt;
+        m_vizTime += dt;
+        m_petMusicBouncePhase += dt * 4.8f;
+        if (m_petMusicBouncePhase > 2.0f * kPi) m_petMusicBouncePhase -= 2.0f * kPi;
 
-    ComPtr<ID2D1SolidColorBrush> eyeBrush;
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.09f, 0.16f, 0.96f * alpha), &eyeBrush);
-    ComPtr<ID2D1SolidColorBrush> glintBrush;
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f * alpha), &glintBrush);
+        static constexpr float kFreq[4] = { 5.2f, 7.6f, 6.1f, 8.4f };
+        static constexpr float kPhase[4] = { 0.0f, 1.3f, 2.7f, 4.1f };
+        for (int i = 0; i < 4; ++i) {
+            const float wave = 0.5f + 0.35f * std::sin(m_vizTime * kFreq[i] + kPhase[i])
+                             + 0.15f * std::sin(m_vizTime * (kFreq[i] * 1.73f) + kPhase[i] * 0.7f);
+            m_vizBars[i] = std::clamp(wave, 0.18f, 1.0f);
+        }
+    } else if (dt > 0.0f) {
+        for (int i = 0; i < 4; ++i) {
+            m_vizBars[i] += (0.20f - m_vizBars[i]) * std::min(1.0f, dt * 10.0f);
+        }
+    }
+}
 
-    if (eyeBrush) {
-        if (m_petHovered) {
-            // 鼠标悬停到精灵上时呈现开心眯眼 ^ ^
-            for (int side : { -1, 1 }) {
-                float ex = faceX + side * eyeSep;
-                dc->DrawLine(D2D1::Point2F(ex - r * 0.16f, faceY + r * 0.06f),
-                             D2D1::Point2F(ex, faceY - r * 0.10f), eyeBrush.Get(), 1.35f);
-                dc->DrawLine(D2D1::Point2F(ex, faceY - r * 0.10f),
-                             D2D1::Point2F(ex + r * 0.16f, faceY + r * 0.06f), eyeBrush.Get(), 1.35f);
-            }
+void IslandWindow::UpdateTargetState() {
+    if (!m_ctx) return;
+    const auto& cfg = m_ctx->ConfigMgr().Config();
+    const auto& ms = m_ctx->Media().State();
+    const bool showClock = (cfg.islandShowClock != 0);
+    const bool showBattery = (cfg.islandShowBattery != 0) && m_hasBattery;
+    const bool showLyric = (cfg.islandShowLyric != 0);
+    const bool musicBarActive = ms.hasSession && ms.isPlaying && showLyric && m_toastText.empty();
+
+    const IslandState prevState = m_state;
+    if (m_state != IslandState::Expanded) {
+        m_state = musicBarActive ? IslandState::MusicBar : IslandState::Compact;
+    }
+
+    if (m_state == IslandState::Expanded) {
+        m_isExpandingMotion = true;
+        m_width.target = kExpandedW;
+        m_height.target = kExpandedH;
+        m_radius.target = kExpandedRadius;
+    } else if (m_state == IslandState::MusicBar) {
+        m_isExpandingMotion = (prevState == IslandState::Compact);
+        m_width.target = std::clamp(m_musicBarDesiredW, kMusicBarMinW, kMusicBarMaxW);
+        m_height.target = kMusicBarH;
+        m_radius.target = kMusicBarH * 0.5f;
+    } else {
+        m_isExpandingMotion = false;
+        float w = kCompactMinW;
+        if (!m_toastText.empty()) {
+            const float tw = MeasureTextWidthDip(m_toastText, m_compactTextFmt.Get());
+            w = std::clamp(tw + 52.0f, 180.0f, 320.0f);
         } else {
-            // 自然眨眼压扁系数（1.0=睁眼，0.12=闭眼）
-            float openFactor = 1.0f;
-            if (m_petBlinking) {
-                openFactor = std::max(0.12f, 1.0f - std::sin(m_petBlinkPhase * 3.1415926f));
-            }
-            float eyeRx = r * 0.14f;
-            float eyeRy = r * 0.20f * openFactor;
-            for (int side : { -1, 1 }) {
-                float ex = faceX + side * eyeSep;
-                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ex, faceY), eyeRx, eyeRy), eyeBrush.Get());
-                if (openFactor > 0.55f && glintBrush) {
-                    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ex - eyeRx * 0.35f, faceY - eyeRy * 0.35f),
-                                                  eyeRx * 0.35f, eyeRx * 0.35f),
-                                    glintBrush.Get());
-                }
-            }
+            const int slots = (showClock ? 1 : 0) + (showBattery ? 1 : 0);
+            if (slots == 1) w = 184.0f;
+            else if (slots >= 2) w = 216.0f;
+            w = std::clamp(w, kCompactMinW, kCompactMaxW);
         }
+        m_width.target = w;
+        m_height.target = kCompactH;
+        m_radius.target = kCompactH * 0.5f;
     }
 
-    // 4. 球体边缘高光描边
-    ComPtr<ID2D1SolidColorBrush> rimBrush;
-    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f * alpha), &rimBrush))) {
-        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r - 0.4f, r - 0.4f), rimBrush.Get(), 0.8f);
-    }
+    m_compactAlpha.target = (m_state == IslandState::Compact) ? 1.0f : 0.0f;
+    m_musicBarAlpha.target = (m_state == IslandState::MusicBar) ? 1.0f : 0.0f;
+    m_expandedAlpha.target = (m_state == IslandState::Expanded) ? 1.0f : 0.0f;
+    SyncIslandHitRegion(false);
 }
 
-D2D1_RECT_F IslandWindow::CurrentCapsuleRectDip() const {
-    float overlayDipW = static_cast<float>(m_overlayW) / m_dpiScale;
-    float left = (overlayDipW - m_width.value) * 0.5f;
-    float top = m_topOffsetY.value;
-    return D2D1::RectF(left, top, left + m_width.value, top + m_height.value);
+void IslandWindow::EnterExpandedState(bool /*autoSelectMusicTab*/) {
+    if (m_fullscreenHidden || m_state == IslandState::Expanded) {
+        return;
+    }
+    if (m_ctx) {
+        m_ctx->NotifyTransientPopupOpened(this);
+    }
+    m_state = IslandState::Expanded;
+    m_isExpandingMotion = true;
+    m_expandOutsideSinceMs = 0;
+    m_tabPillX.Snap(TabRect(D2D1::RectF(0, 0, kExpandedW, kExpandedH), static_cast<int>(m_activeTab)).left);
+    SyncSysPerfTimer();
+    UpdateTargetState();
+    SyncIslandHitRegion(true);
+    if (m_renderHwnd) {
+        SetTimer(m_renderHwnd, kTimerExpandGuard, 80, nullptr);
+    }
+    m_dirty = true;
+    if (m_ctx) m_ctx->RequestFrame();
 }
 
-bool IslandWindow::IsPointInCurrentCapsule(float dipX, float dipY) const {
-    D2D1_RECT_F cap = CurrentCapsuleRectDip();
-    if (!m_expanded && m_height.value < 22.0f) {
-        // 收顶静默态扩大顶部感应区，鼠标轻触屏幕顶部居中即刻唤出
-        cap.left -= 14.0f;
-        cap.right += 14.0f;
-        cap.top = 0.0f;
-        cap.bottom = std::max(cap.bottom + 8.0f, 20.0f);
+void IslandWindow::RequestCollapseState() {
+    if (m_state != IslandState::Expanded || m_pinned) {
+        return;
     }
-    return PtInRectF(cap, dipX, dipY);
+    if (m_renderHwnd) {
+        KillTimer(m_renderHwnd, kTimerExpandGuard);
+        KillTimer(m_renderHwnd, kTimerHoverOutGrace);
+    }
+    m_expandOutsideSinceMs = 0;
+    m_hoverOutGraceArmed = false;
+    m_cursorInsideCapsule = false;
+    m_state = IslandState::Compact;
+    m_isExpandingMotion = false;
+    m_hoveredTab = -1;
+    m_hoveredButton = -1;
+    m_pressedButton = -1;
+    m_seekHovered = false;
+    m_seekThickness.target = 5.0f;
+    for (int i = 0; i < 3; ++i) m_btnScale[i].target = 1.0f;
+    SyncSysPerfTimer();
+    UpdateTargetState();
+    SyncIslandHitRegion(true);
+    ClickAuditLog::Instance().AuditVisibleClickableWindows("IslandCollapse");
+    AuditIslandPassThrough("IslandCollapse");
+    m_dirty = true;
+    if (m_ctx) m_ctx->RequestFrame();
 }
 
-bool IslandWindow::IsPointInNotesInput(float dipX, float dipY) const {
-    if (!m_expanded || m_activeTab != Tab::Notes) {
-        return false;
+void IslandWindow::SwitchTab(Tab newTab) {
+    if (m_activeTab == newTab) {
+        return;
     }
-D2D1_RECT_F cap = CurrentCapsuleRectDip();
-    D2D1_RECT_F inputRect = D2D1::RectF(cap.left + 16.0f, cap.top + 52.0f, cap.right - 56.0f, cap.top + 82.0f);
-    return PtInRectF(inputRect, dipX, dipY);
+    m_activeTab = newTab;
+    m_tabPillX.target = TabRect(D2D1::RectF(0, 0, kExpandedW, kExpandedH), static_cast<int>(m_activeTab)).left;
+    if (m_activeTab == Tab::AiQuota && m_ctx) {
+        m_ctx->Quota().RefreshIfStale(60);
+    }
+    SyncSysPerfTimer();
+    m_dirty = true;
+    if (m_ctx) m_ctx->RequestFrame();
 }
 
 bool IslandWindow::StepAndRender(float dt) {
-    if (!m_d2dContext || !m_swapChain || !m_ctx || m_fullscreenHidden) {
+    if (!m_renderHwnd || !m_ctx || !m_d2dContext || !m_swapChain) {
         return false;
     }
 
-    bool animating = false;
-    // 苹果灵动岛果冻弹性阻尼弹簧（欠阻尼轻度过冲回弹，灵动自然）
-    if (m_width.Step(dt, 340.0f, 21.5f)) {
-        animating = true;
+    const float clampedDt = std::clamp(dt, 0.0f, 0.05f);
+    const auto& cfg = m_ctx->ConfigMgr().Config();
+    if (cfg.islandShowClock != m_lastShowClock ||
+        cfg.islandShowBattery != m_lastShowBattery ||
+        cfg.islandShowLyric != m_lastShowLyric) {
+        m_lastShowClock = cfg.islandShowClock;
+        m_lastShowBattery = cfg.islandShowBattery;
+        m_lastShowLyric = cfg.islandShowLyric;
+        UpdateTargetState();
+        m_dirty = true;
     }
-    if (m_height.Step(dt, 340.0f, 21.5f)) {
-        animating = true;
+
+    const auto& ms = m_ctx->Media().State();
+    const bool musicPlaying = ms.hasSession && ms.isPlaying;
+
+    const bool altNow = IsAltPassThroughActive();
+    if (altNow != m_altPassThrough) {
+        m_altPassThrough = altNow;
+        m_altAlpha.target = altNow ? 0.30f : 1.0f;
+        SetHitWindowPassThrough(altNow);
+        m_dirty = true;
+        if (altNow) SetTimer(m_renderHwnd, kTimerAltPoll, 32, nullptr);
+        else KillTimer(m_renderHwnd, kTimerAltPoll);
     }
-    if (m_radius.Step(dt, 360.0f, 24.0f)) {
-        animating = true;
-    }
-    if (m_topOffsetY.Step(dt, 360.0f, 24.0f)) {
-        animating = true;
-    }
-    if (m_collapsedContentAlpha.Step(dt, 380.0f, 32.0f)) {
-        animating = true;
-    }
-    if (m_expandAlpha.Step(dt, 380.0f, 30.0f)) {
-        animating = true;
-    }
-    if (m_tabPillX.Step(dt, 420.0f, 25.0f)) {
-        animating = true;
-    }
-    if (m_tabContentAlpha.Step(dt, 380.0f, 34.0f)) {
-        animating = true;
-    }
-    if (m_lyricFade.Step(dt, 260.0f, 28.0f)) {
-        animating = true;
-    }
-    if (m_bucket1Fill.Step(dt, 240.0f, 24.0f)) {
-        animating = true;
-    }
-    if (m_bucket2Fill.Step(dt, 240.0f, 24.0f)) {
-        animating = true;
-    }
-    if (m_petEnabled) {
-        if (m_petLookX.Step(dt, 280.0f, 26.0f)) {
-            animating = true;
-        }
-        if (m_petLookY.Step(dt, 280.0f, 26.0f)) {
-            animating = true;
-        }
-        if (m_petBlinking) {
-            m_petBlinkPhase += dt / 0.16f;
-            if (m_petBlinkPhase >= 1.0f) {
-                m_petBlinking = false;
-                m_petBlinkPhase = 0.0f;
+
+    UpdateLyricsAndAudioState(clampedDt);
+
+    bool blinkAnimating = false;
+    if (m_petBlinking) {
+        m_petBlinkElapsed += clampedDt;
+        const float totalBlink = kBlinkCloseSec + kBlinkOpenSec;
+        if (m_petBlinkElapsed < kBlinkCloseSec) {
+            m_petBlinkClosure = EaseOutCubic(m_petBlinkElapsed / kBlinkCloseSec);
+            blinkAnimating = true;
+        } else if (m_petBlinkElapsed < totalBlink) {
+            m_petBlinkClosure = 1.0f - EaseInOutCubic((m_petBlinkElapsed - kBlinkCloseSec) / kBlinkOpenSec);
+            blinkAnimating = true;
+        } else {
+            m_petBlinking = false;
+            m_petBlinkElapsed = 0.0f;
+            m_petBlinkClosure = 0.0f;
+            if (m_petDoubleBlinkPending) {
+                m_petDoubleBlinkPending = false;
+                SetTimer(m_renderHwnd, kTimerDoubleBlink, 120, nullptr);
             } else {
-                animating = true;
+                ScheduleNextPetBlink();
             }
         }
     }
 
-    if (!animating && !m_dirty) {
+    const float morphK = m_isExpandingMotion ? kExpandStiffness : kCollapseStiffness;
+    const float morphC = m_isExpandingMotion ? kExpandDamping : kCollapseDamping;
+
+    const float baseH = (m_state == IslandState::MusicBar) ? kMusicBarH : kCompactH;
+    const float expandNorm = std::clamp((m_height.value - baseH) / std::max(1.0f, kExpandedH - baseH), 0.0f, 1.0f);
+
+    if (m_state == IslandState::Expanded) {
+        m_compactAlpha.target = 0.0f;
+        m_musicBarAlpha.target = 0.0f;
+        m_expandedAlpha.target = (expandNorm >= 0.40f) ? 1.0f : 0.0f;
+    } else {
+        m_expandedAlpha.target = 0.0f;
+        const bool readyCompact = (expandNorm <= 0.42f);
+        m_compactAlpha.target = (readyCompact && m_state == IslandState::Compact) ? 1.0f : 0.0f;
+        m_musicBarAlpha.target = (readyCompact && m_state == IslandState::MusicBar) ? 1.0f : 0.0f;
+    }
+
+    m_physicsAccum = std::min(m_physicsAccum + clampedDt, 0.05f);
+    bool anyMoving = false;
+    while (m_physicsAccum >= kSubstepSec) {
+        anyMoving |= StepSpring240(m_width, kSubstepSec, morphK, morphC, 0.05f, 0.08f);
+        anyMoving |= StepSpring240(m_height, kSubstepSec, morphK, morphC, 0.05f, 0.08f);
+        anyMoving |= StepSpring240(m_radius, kSubstepSec, morphK, morphC, 0.05f, 0.08f);
+        anyMoving |= StepSpring240(m_fullscreenSlideY, kSubstepSec, 220.0f, 28.0f, 0.05f, 0.08f);
+        anyMoving |= StepSpring240(m_altAlpha, kSubstepSec, 340.0f, 32.0f, 0.004f, 0.01f);
+
+        anyMoving |= StepSpring240(m_compactAlpha, kSubstepSec, 460.0f, 38.0f, 0.004f, 0.01f);
+        anyMoving |= StepSpring240(m_musicBarAlpha, kSubstepSec, 460.0f, 38.0f, 0.004f, 0.01f);
+        anyMoving |= StepSpring240(m_expandedAlpha, kSubstepSec, 420.0f, 36.0f, 0.004f, 0.01f);
+        anyMoving |= StepSpring240(m_tabPillX, kSubstepSec, 420.0f, 34.0f, 0.05f, 0.08f);
+
+        anyMoving |= StepSpring240(m_seekThickness, kSubstepSec, 360.0f, 30.0f, 0.02f, 0.05f);
+        for (int i = 0; i < 3; ++i) {
+            anyMoving |= StepSpring240(m_btnScale[i], kSubstepSec, 480.0f, 32.0f, 0.003f, 0.01f);
+        }
+
+        if (m_petEnabled) {
+            anyMoving |= StepSpring240(m_petLookX, kSubstepSec, 130.0f, 20.0f, 0.004f, 0.01f);
+            anyMoving |= StepSpring240(m_petLookY, kSubstepSec, 130.0f, 20.0f, 0.004f, 0.01f);
+            anyMoving |= StepSpring240(m_petTilt, kSubstepSec, 240.0f, 24.0f, 0.02f, 0.05f);
+            anyMoving |= StepSpring240(m_petSmile, kSubstepSec, 300.0f, 28.0f, 0.004f, 0.01f);
+        }
+        m_physicsAccum -= kSubstepSec;
+    }
+
+    // 驱动顶部 Tab 栏液态玻璃折射小球/胶囊弹簧物理（stiffness=360, damping=24 + 水平速度拉伸）
+    std::optional<LensTarget> tabLensTarget;
+    if (m_state == IslandState::Expanded) {
+        constexpr float kStripLeft = 8.0f;
+        constexpr float kStripTop = 4.0f;
+        const float totalScale = m_dpiScale * EffectiveScale();
+        const int targetIdx = (m_hoveredTab >= 0 && m_hoveredTab < kTabCount)
+            ? m_hoveredTab : static_cast<int>(m_activeTab);
+        const D2D1_RECT_F tr = TabRect(D2D1::RectF(0.0f, 0.0f, kExpandedW, kExpandedH), targetIdx);
+        LensTarget lt{};
+        lt.centerX = ((tr.left + tr.right) * 0.5f - kStripLeft) * totalScale;
+        lt.centerY = ((tr.top + tr.bottom) * 0.5f - kStripTop) * totalScale;
+        lt.width = ((tr.right - tr.left) + 4.0f) * totalScale;
+        lt.height = ((tr.bottom - tr.top) + 4.0f) * totalScale;
+        lt.cornerRadius = lt.height * 0.5f;
+        tabLensTarget = lt;
+    }
+    const bool tabLensMoving = m_tabLensEffect.UpdatePhysics(clampedDt, tabLensTarget);
+    anyMoving |= tabLensMoving;
+
+    // 动画过程中不再每帧高频调用 SetWindowPos + SetWindowRgn；仅在动画刚收敛静止时做一次最终目标校验
+    if (m_wasAnimating && !anyMoving) {
+        SyncIslandHitRegion(false);
+    }
+    m_wasAnimating = anyMoving;
+
+    if (m_fullscreenHidden && IsSpringSettled(m_fullscreenSlideY, 0.1f, 0.1f)) {
+        if (IsWindowVisible(m_renderHwnd)) ShowWindow(m_renderHwnd, SW_HIDE);
+        if (m_hitHwnd && IsWindowVisible(m_hitHwnd)) ShowWindow(m_hitHwnd, SW_HIDE);
+        m_dirty = false;
         return false;
     }
-    m_dirty = false;
 
-D2D1_RECT_F cap = CurrentCapsuleRectDip();
+    const ULONGLONG nowMs = GetTickCount64();
+    const bool lyricAnimating = (m_lyricTransition < 1.0f);
+    const bool hasAnyAnimation = anyMoving || blinkAnimating || lyricAnimating;
+    // 灵动岛音乐条仅迷你波形在动时节流至 ~30fps（33ms），避免无形变时 250Hz 空跑重绘
+    static ULONGLONG s_lastWaveDrawMs = 0;
+    bool waveTickDue = false;
+    if (musicPlaying && !hasAnyAnimation && !m_dirty) {
+        if (nowMs - s_lastWaveDrawMs >= 33) {
+            s_lastWaveDrawMs = nowMs;
+            waveTickDue = true;
+        }
+    }
+    const bool shouldDraw = m_dirty || hasAnyAnimation || waveTickDue;
+    if (shouldDraw) {
+        if (musicPlaying) {
+            s_lastWaveDrawMs = nowMs;
+        }
+        RenderFrame();
+        m_dirty = false;
+    }
 
+    const bool cursorRecentlyActive = (nowMs - m_lastCursorMoveMs) < kCursorIdleSuspendMs;
+
+    // 严禁在静态音乐播放态持续返回 true 驱动 240Hz VSync 空转！仅在真实动画进行中才续帧，静止立即回落 idle_wait (0% CPU)
+    if (!hasAnyAnimation && !cursorRecentlyActive) {
+        m_idleSuspended = true;
+        return false;
+    }
+    return hasAnyAnimation;
+}
+
+void IslandWindow::RenderFrame() {
+    if (!m_ctx || !m_d2dContext || !m_swapChain || !m_targetBitmap) {
+        return;
+    }
+
+    const D2D1_RECT_F capRect = CurrentCapsuleRectDip();
+    const float capRadius = CurrentCapsuleRadiusDip();
+    const float globalAlpha = std::clamp(m_altAlpha.value, 0.0f, 1.0f);
+    const float totalScale = m_dpiScale * EffectiveScale();
+
+    // 若需要绘制展开大卡，先渲染顶部 Tab 液态玻璃折射层，再将展开大卡绘制到常驻离屏缓存
+    const float expA = std::clamp(m_expandedAlpha.value, 0.0f, 1.0f) * globalAlpha;
+    bool hasExpandedCache = false;
+    if (expA > 0.005f) {
+        RenderTabStripWithLens(totalScale);
+        const UINT cardPxW = std::max(1u, static_cast<UINT>(std::lround(kExpandedW * totalScale)));
+        const UINT cardPxH = std::max(1u, static_cast<UINT>(std::lround(kExpandedH * totalScale)));
+        if (EnsureExpandedCache(cardPxW, cardPxH)) {
+            m_d2dContext->SetTarget(m_expandedCacheD2dBmp.Get());
+            m_d2dContext->BeginDraw();
+            m_d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+            m_d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            DrawExpandedCard(m_d2dContext.Get(), D2D1::RectF(0.0f, 0.0f, kExpandedW, kExpandedH), 1.0f);
+            if (SUCCEEDED(m_d2dContext->EndDraw())) {
+                hasExpandedCache = true;
+            }
+        }
+    }
+
+    m_d2dContext->SetTarget(m_targetBitmap.Get());
     m_d2dContext->BeginDraw();
     m_d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
     m_d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-    DrawGlassCapsule(m_d2dContext.Get(), cap, m_radius.value);
+    // 1. iOS 原生黑曜石灵动岛机身
+    DrawIosObsidianShell(m_d2dContext.Get(), capRect, capRadius, globalAlpha);
 
-    // 裁剪内容到当前胶囊边界，防止形态过渡期间内容溢出
-    Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> clipGeom;
-    D2D1_ROUNDED_RECT clipRR = D2D1::RoundedRect(cap, m_radius.value, m_radius.value);
-    if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreateRoundedRectangleGeometry(clipRR, &clipGeom))) {
-        Microsoft::WRL::ComPtr<ID2D1Layer> layer;
-        if (SUCCEEDED(m_d2dContext->CreateLayer(&layer))) {
-            m_d2dContext->PushLayer(D2D1::LayerParameters(cap, clipGeom.Get()), layer.Get());
+    // 2. 圆角裁切内错峰合成三态内容
+    Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;
+    Microsoft::WRL::ComPtr<ID2D1Layer> clipLayer;
+    bool clipOn = false;
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(capRect, capRadius, capRadius);
+    if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreateRoundedRectangleGeometry(rr, &clipGeo)) &&
+        SUCCEEDED(m_d2dContext->CreateLayer(&clipLayer))) {
+        m_d2dContext->PushLayer(D2D1::LayerParameters1(capRect, clipGeo.Get()), clipLayer.Get());
+        clipOn = true;
+    }
 
-            float collapsedAlpha = std::clamp(1.0f - m_expandAlpha.value * 1.8f, 0.0f, 1.0f) *
-                                   std::clamp(m_collapsedContentAlpha.value, 0.0f, 1.0f);
-            float expandedAlpha = std::clamp((m_expandAlpha.value - 0.25f) * 1.35f, 0.0f, 1.0f);
+    const float cmpA = std::clamp(m_compactAlpha.value, 0.0f, 1.0f) * globalAlpha;
+    if (cmpA > 0.005f) {
+        const float sc = 0.95f + 0.05f * std::clamp(m_compactAlpha.value, 0.0f, 1.0f);
+        DrawCompactContent(m_d2dContext.Get(), capRect, cmpA, sc);
+    }
 
-            if (collapsedAlpha > 0.01f) {
-                DrawCollapsedContent(m_d2dContext.Get(), cap, collapsedAlpha);
-            }
-            if (expandedAlpha > 0.01f) {
-                DrawExpandedContent(m_d2dContext.Get(), cap, expandedAlpha);
-            }
+    const float barA = std::clamp(m_musicBarAlpha.value, 0.0f, 1.0f) * globalAlpha;
+    if (barA > 0.005f) {
+        const float sc = 0.95f + 0.05f * std::clamp(m_musicBarAlpha.value, 0.0f, 1.0f);
+        DrawMusicBarContent(m_d2dContext.Get(), capRect, barA, sc);
+    }
 
-            m_d2dContext->PopLayer();
+    if (expA > 0.005f) {
+        const float sc = 0.95f + 0.05f * std::clamp(m_expandedAlpha.value, 0.0f, 1.0f);
+        const float cx = (capRect.left + capRect.right) * 0.5f;
+        const float cy = (capRect.top + capRect.bottom) * 0.5f;
+        const D2D1_RECT_F cardDest = D2D1::RectF(
+            cx - kExpandedW * 0.5f, cy - kExpandedH * 0.5f,
+            cx + kExpandedW * 0.5f, cy + kExpandedH * 0.5f);
+        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(cx, cy)));
+        if (hasExpandedCache && m_expandedCacheD2dBmp) {
+            m_d2dContext->DrawBitmap(m_expandedCacheD2dBmp.Get(), cardDest, expA, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        } else {
+            DrawExpandedCard(m_d2dContext.Get(), cardDest, expA);
         }
+        m_d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+
+    if (clipOn) {
+        m_d2dContext->PopLayer();
     }
 
     HRESULT hr = m_d2dContext->EndDraw();
@@ -974,2044 +1833,2025 @@ D2D1_RECT_F cap = CurrentCapsuleRectDip();
             if (IDCompositionDesktopDevice* dcomp = m_ctx->Graphics().DCompDevice()) {
                 dcomp->Commit();
             }
-            return animating;
+            return;
         }
     }
-
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == D2DERR_RECREATE_TARGET) {
         m_ctx->HandleDeviceLost();
     }
-    return false;
 }
 
-void IslandWindow::DrawGlassCapsule(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius) {
+void IslandWindow::DrawIosObsidianShell(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius, float alpha) {
+    if (!dc || !m_ctx || alpha <= 0.004f) {
+        return;
+    }
     using Microsoft::WRL::ComPtr;
-    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, radius, radius);
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, radius, radius);
 
-    // 1. 柔和外圈深色悬浮投影（让苹果黑灵动岛呈现真实立体悬浮感）
-    struct ShadowPass {
-        float spread;
-        float offsetY;
-        float opacity;
-    };
-    static constexpr ShadowPass kShadowPasses[] = {
-        { 12.0f, 8.0f, 0.035f },
-        {  8.0f, 5.5f, 0.060f },
-        {  4.5f, 3.2f, 0.095f },
-        {  2.0f, 1.5f, 0.130f }
-    };
-    for (const auto& sp : kShadowPasses) {
-        ComPtr<ID2D1SolidColorBrush> sb;
-        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, sp.opacity), &sb))) {
-            D2D1_RECT_F sr = D2D1::RectF(
-                rect.left - sp.spread,
-                rect.top - sp.spread * 0.35f + sp.offsetY,
-                rect.right + sp.spread,
-                rect.bottom + sp.spread * 0.65f + sp.offsetY);
-            float srad = radius + sp.spread * 0.55f;
-            dc->FillRoundedRectangle(D2D1::RoundedRect(sr, srad, srad), sb.Get());
+    // 1. 柔和多层苹果硬件级悬浮扩散阴影（浅色壁纸上立体深邃）
+    for (int i = 0; i < 4; ++i) {
+        const float spread = 1.0f + static_cast<float>(i) * 1.6f;
+        const float op = (0.14f - static_cast<float>(i) * 0.03f) * alpha;
+        if (op <= 0.0f) continue;
+        ComPtr<ID2D1SolidColorBrush> sh;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, op), &sh))) {
+            const D2D1_RECT_F sr = D2D1::RectF(
+                rect.left - spread,
+                rect.top - spread * 0.2f + 3.2f,
+                rect.right + spread,
+                rect.bottom + spread + 3.2f);
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(sr, radius + spread, radius + spread), sh.Get(), 3.2f);
         }
     }
 
-    // 2. 收起态与展开态统一纯正 Apple 曜石黑（#050608 -> #0C0D12）+ 光标跟随克制氛围微光晕
-    D2D1_GRADIENT_STOP blackStops[2]{
-        { 0.0f, D2D1::ColorF(0.035f, 0.038f, 0.048f, 0.985f) },
-        { 1.0f, D2D1::ColorF(0.015f, 0.018f, 0.024f, 0.992f) }
-    };
-    ComPtr<ID2D1GradientStopCollection> blackCol;
-    if (SUCCEEDED(dc->CreateGradientStopCollection(blackStops, 2, &blackCol))) {
-        ComPtr<ID2D1LinearGradientBrush> blackBrush;
-        if (SUCCEEDED(dc->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.left, rect.bottom)),
-                blackCol.Get(),
-                &blackBrush))) {
-            dc->FillRoundedRectangle(rr, blackBrush.Get());
+    // 2. 纯正 visionOS / iOS OLED 黑曜石机身（#060608）
+    {
+        ComPtr<ID2D1SolidColorBrush> obsidianBr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.024f, 0.024f, 0.031f, 0.985f * alpha), &obsidianBr))) {
+            dc->FillRoundedRectangle(rr, obsidianBr.Get());
         }
     }
 
-    if (m_trackingMouse && m_mouseDipX >= 0.0f && m_expanded) {
-        ComPtr<ID2D1RoundedRectangleGeometry> glowClip;
-        ComPtr<ID2D1Layer> glowLayer;
-        if (m_ctx && SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreateRoundedRectangleGeometry(rr, &glowClip)) &&
-            SUCCEEDED(dc->CreateLayer(&glowLayer))) {
-            dc->PushLayer(D2D1::LayerParameters(rect, glowClip.Get()), glowLayer.Get());
-            const bool playing = m_ctx->Media().State().isPlaying;
-            D2D1_GRADIENT_STOP gStops[2]{
-                { 0.0f, playing ? D2D1::ColorF(0.45f, 0.52f, 1.0f, 0.16f) : D2D1::ColorF(0.42f, 0.78f, 1.0f, 0.13f) },
-                { 1.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f) }
-            };
-            ComPtr<ID2D1GradientStopCollection> gCol;
-            if (SUCCEEDED(dc->CreateGradientStopCollection(gStops, 2, &gCol))) {
-                ComPtr<ID2D1RadialGradientBrush> gBr;
-                if (SUCCEEDED(dc->CreateRadialGradientBrush(
-                        D2D1::RadialGradientBrushProperties(D2D1::Point2F(m_mouseDipX, m_mouseDipY), D2D1::Point2F(0.0f, 0.0f), 130.0f, 130.0f),
-                        gCol.Get(), &gBr))) {
-                    dc->FillRectangle(rect, gBr.Get());
-                }
+    // 3. 顶部极微妙径向环境光（rgba(255,255,255,0.035)），杜绝右侧接缝与溢白
+    {
+        D2D1_GRADIENT_STOP topStops[2]{
+            { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.035f * alpha) },
+            { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> col;
+        ComPtr<ID2D1RadialGradientBrush> br;
+        const float cx = (rect.left + rect.right) * 0.5f;
+        const float rw = (rect.right - rect.left) * 0.55f;
+        const float rh = std::max(28.0f, (rect.bottom - rect.top) * 0.45f);
+        if (SUCCEEDED(dc->CreateGradientStopCollection(topStops, 2, &col)) &&
+            SUCCEEDED(dc->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, rect.top), D2D1::Point2F(0, 0), rw, rh),
+                col.Get(), &br))) {
+            dc->FillRoundedRectangle(rr, br.Get());
+        }
+    }
+
+    const auto& ms = m_ctx->Media().State();
+    const float musicGlow = (m_state == IslandState::MusicBar || (m_state == IslandState::Expanded && m_activeTab == Tab::Music))
+        ? std::max(m_musicBarAlpha.value, m_expandedAlpha.value) : 0.0f;
+    if (ms.hasSession && ms.hasCoverAccent && musicGlow > 0.01f) {
+        const D2D1_COLOR_F ac = ms.coverAccent;
+        D2D1_GRADIENT_STOP stops[2]{
+            { 0.0f, D2D1::ColorF(ac.r, ac.g, ac.b, 0.18f * musicGlow * alpha) },
+            { 1.0f, D2D1::ColorF(ac.r, ac.g, ac.b, 0.0f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> col;
+        ComPtr<ID2D1RadialGradientBrush> radBr;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &col)) &&
+            SUCCEEDED(dc->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(
+                    D2D1::Point2F(rect.left + 58.0f, rect.top + std::min(72.0f, (rect.bottom - rect.top) * 0.5f)),
+                    D2D1::Point2F(0.0f, 0.0f), 110.0f, 82.0f),
+                col.Get(), &radBr))) {
+            dc->FillRoundedRectangle(rr, radBr.Get());
+        }
+    }
+
+    // 4. 0.75px 顶部高光渐变描边（顶部 0.16 -> 底部 0.03），内缩 0.5px 严密对齐圆角
+    D2D1_GRADIENT_STOP rimStops[2]{
+        { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f * alpha) },
+        { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.03f * alpha) }
+    };
+    ComPtr<ID2D1GradientStopCollection> rimCol;
+    ComPtr<ID2D1LinearGradientBrush> rimBr;
+    if (SUCCEEDED(dc->CreateGradientStopCollection(rimStops, 2, &rimCol)) &&
+        SUCCEEDED(dc->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(rect.left, rect.top),
+                                                D2D1::Point2F(rect.left, rect.bottom)),
+            rimCol.Get(), &rimBr))) {
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f),
+                              std::max(radius - 0.5f, 1.0f), std::max(radius - 0.5f, 1.0f)),
+            rimBr.Get(), 0.75f);
+    }
+}
+
+void IslandWindow::DrawCompanionPet(ID2D1DeviceContext* dc, float cx, float cy, float radius, float alpha) {
+    if (!dc || !m_petEnabled || alpha <= 0.005f) return;
+    using Microsoft::WRL::ComPtr;
+
+    m_petCenterDipX = cx;
+    m_petCenterDipY = cy;
+    m_petRadiusDip = radius;
+
+    const bool playing = m_ctx && m_ctx->Media().State().hasSession && m_ctx->Media().State().isPlaying;
+    const float bounceY = playing ? (-std::fabs(std::sin(m_petMusicBouncePhase)) * 1.15f) : 0.0f;
+    const float scaleX = playing ? (1.0f + std::sin(m_petMusicBouncePhase * 2.0f) * 0.022f) : 1.0f;
+    const float scaleY = playing ? (1.0f - std::sin(m_petMusicBouncePhase * 2.0f) * 0.022f) : 1.0f;
+
+    D2D1::Matrix3x2F prevXf;
+    dc->GetTransform(&prevXf);
+    const float drawCy = cy + bounceY;
+    dc->SetTransform(
+        D2D1::Matrix3x2F::Scale(scaleX, scaleY, D2D1::Point2F(cx, drawCy)) *
+        D2D1::Matrix3x2F::Rotation(m_petTilt.value, D2D1::Point2F(cx, drawCy)) *
+        prevXf);
+
+    // 融入 OLED 黑底的暗透玻璃灵动光球（带冰蓝微内辉光与顶部玻璃高光，摒弃生硬白贴纸球底）
+    D2D1_GRADIENT_STOP stops[3]{
+        { 0.0f, D2D1::ColorF(0.24f, 0.34f, 0.52f, 0.92f * alpha) },
+        { 0.58f, D2D1::ColorF(0.10f, 0.14f, 0.22f, 0.96f * alpha) },
+        { 1.0f, D2D1::ColorF(0.05f, 0.07f, 0.12f, 0.98f * alpha) }
+    };
+    ComPtr<ID2D1GradientStopCollection> col;
+    ComPtr<ID2D1RadialGradientBrush> bodyBr;
+    if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 3, &col)) &&
+        SUCCEEDED(dc->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(
+                D2D1::Point2F(cx - radius * 0.22f, drawCy - radius * 0.28f),
+                D2D1::Point2F(0.0f, 0.0f), radius * 1.25f, radius * 1.25f),
+            col.Get(), &bodyBr))) {
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, drawCy), radius, radius * 0.95f), bodyBr.Get());
+    }
+    ComPtr<ID2D1SolidColorBrush> orbRim;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.62f, 0.84f, 1.0f, 0.34f * alpha), &orbRim))) {
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, drawCy), radius - 0.4f, radius * 0.95f - 0.4f), orbRim.Get(), 0.85f);
+    }
+
+    const float faceShiftX = std::clamp(m_petLookX.value, -1.0f, 1.0f) * 1.5f;
+    const float faceShiftY = std::clamp(m_petLookY.value, -1.0f, 1.0f) * 1.5f;
+    const float eyeOffsetX = radius * 0.34f;
+    const float eyeBaseY = drawCy - radius * 0.05f + faceShiftY;
+    const float eyeRx = radius * 0.21f;
+    const float eyeRy = radius * 0.27f;
+    const float smile = std::clamp(m_petSmile.value, 0.0f, 1.0f);
+
+    if (smile > 0.02f) {
+        ComPtr<ID2D1SolidColorBrush> blushBr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.56f, 0.68f, 0.48f * smile * alpha), &blushBr))) {
+            const float bx = radius * 0.52f;
+            const float by = drawCy + radius * 0.24f + faceShiftY * 0.6f;
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - bx + faceShiftX, by), radius * 0.18f, radius * 0.11f), blushBr.Get());
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + bx + faceShiftX, by), radius * 0.18f, radius * 0.11f), blushBr.Get());
+        }
+    }
+
+    ComPtr<ID2D1SolidColorBrush> whiteBr, darkBr, glintBr;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha), &whiteBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.10f, 0.16f, 0.98f * alpha), &darkBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.90f * alpha), &glintBr);
+
+    if (smile > 0.55f && darkBr) {
+        for (int side = -1; side <= 1; side += 2) {
+            const float ex = cx + side * eyeOffsetX + faceShiftX;
+            const float ey = eyeBaseY + radius * 0.04f;
+            ComPtr<ID2D1PathGeometry> arc;
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreatePathGeometry(&arc)) &&
+                SUCCEEDED(arc->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(ex - eyeRx * 1.05f, ey + eyeRy * 0.25f), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+                    D2D1::Point2F(ex, ey - eyeRy * 0.85f),
+                    D2D1::Point2F(ex + eyeRx * 1.05f, ey + eyeRy * 0.25f)));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+                dc->DrawGeometry(arc.Get(), whiteBr.Get(), std::max(1.25f, radius * 0.16f));
             }
-            dc->PopLayer();
+        }
+    } else if (whiteBr && darkBr && glintBr) {
+        const float openFactor = std::max(0.08f, 1.0f - m_petBlinkClosure);
+        const float curEyeRy = eyeRy * openFactor;
+        const float pupilR = radius * 0.135f;
+        const float maxPupilDx = std::max(0.0f, eyeRx - pupilR * 0.85f);
+        const float maxPupilDy = std::max(0.0f, curEyeRy - pupilR * 0.85f);
+
+        float pxOff = m_petLookX.value * maxPupilDx;
+        float pyOff = m_petLookY.value * maxPupilDy;
+        if (maxPupilDx > 0.01f && maxPupilDy > 0.01f) {
+            const float norm = (pxOff * pxOff) / (maxPupilDx * maxPupilDx) + (pyOff * pyOff) / (maxPupilDy * maxPupilDy);
+            if (norm > 1.0f) {
+                const float inv = 1.0f / std::sqrt(norm);
+                pxOff *= inv;
+                pyOff *= inv;
+            }
+        }
+        for (int side = -1; side <= 1; side += 2) {
+            const float ex = cx + side * eyeOffsetX + faceShiftX;
+            const float ey = eyeBaseY;
+            if (openFactor <= 0.16f) {
+                dc->DrawLine(D2D1::Point2F(ex - eyeRx, ey), D2D1::Point2F(ex + eyeRx, ey),
+                             whiteBr.Get(), std::max(1.1f, radius * 0.14f));
+            } else {
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ex, ey), eyeRx, curEyeRy), whiteBr.Get());
+                const float px = ex + pxOff;
+                const float py = ey + pyOff;
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), pupilR, std::min(pupilR, curEyeRy * 0.92f)), darkBr.Get());
+                const float gr = pupilR * 0.36f;
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px - pupilR * 0.28f, py - pupilR * 0.28f), gr, gr), glintBr.Get());
+            }
         }
     }
 
-    // 3. 极细钛金暗边高光（模拟 iPhone 灵动岛微弱边缘光泽）
-    D2D1_GRADIENT_STOP borderStops[3]{
-        { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f) },
-        { 0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f) },
-        { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f) }
-    };
-    ComPtr<ID2D1GradientStopCollection> borderCol;
-    if (SUCCEEDED(dc->CreateGradientStopCollection(borderStops, 3, &borderCol))) {
-        ComPtr<ID2D1LinearGradientBrush> borderBrush;
-        if (SUCCEEDED(dc->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.left, rect.bottom)),
-                borderCol.Get(),
-                &borderBrush))) {
-            D2D1_ROUNDED_RECT strokeRR = D2D1::RoundedRect(
-                D2D1::RectF(rect.left + 0.6f, rect.top + 0.6f, rect.right - 0.6f, rect.bottom - 0.6f),
-                std::max(radius - 0.6f, 1.0f),
-                std::max(radius - 0.6f, 1.0f));
-            dc->DrawRoundedRectangle(strokeRR, borderBrush.Get(), 1.0f);
+    if (darkBr) {
+        ComPtr<ID2D1PathGeometry> mouth;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreatePathGeometry(&mouth)) &&
+            SUCCEEDED(mouth->Open(&sink))) {
+            const float mx = cx + faceShiftX;
+            const float my = drawCy + radius * 0.30f + faceShiftY * 0.7f;
+            const float mw = radius * (0.16f + 0.08f * smile);
+            const float mh = radius * (0.10f + 0.12f * smile);
+            sink->BeginFigure(D2D1::Point2F(mx - mw, my), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(mx, my + mh), D2D1::Point2F(mx + mw, my)));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            dc->DrawGeometry(mouth.Get(), darkBr.Get(), std::max(1.0f, radius * 0.11f));
         }
     }
+    dc->SetTransform(prevXf);
 }
 
 void IslandWindow::DrawBatteryBadge(ID2D1DeviceContext* dc, float rightX, float centerY, float alpha) {
-    if (!m_hasBattery) {
-        return;
-    }
+    if (!dc || !m_hasBattery || alpha <= 0.005f) return;
     using Microsoft::WRL::ComPtr;
 
-    D2D1_COLOR_F fg = D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.92f * alpha);
+    const float batW = 20.0f;
+    const float batH = 10.5f;
+    const float tipW = 1.8f;
+    const float batLeft = rightX - batW - tipW - 1.5f;
+    const float batTop = centerY - batH * 0.5f;
 
-    ComPtr<ID2D1SolidColorBrush> textBrush;
-    dc->CreateSolidColorBrush(fg, &textBrush);
+    ComPtr<ID2D1SolidColorBrush> borderBr, fillBr;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.45f * alpha), &borderBr);
 
-    wchar_t pctBuf[16]{};
-    swprintf_s(pctBuf, L"%d%%", m_batteryPercent);
-    if (m_smallFormat && textBrush) {
-        D2D1_RECT_F txtRect = D2D1::RectF(rightX - 34.0f, centerY - 10.0f, rightX, centerY + 10.0f);
-        dc->DrawTextW(pctBuf, static_cast<UINT32>(wcslen(pctBuf)), m_smallFormat.Get(), txtRect, textBrush.Get());
+    D2D1_COLOR_F fillCol = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f * alpha);
+    if (m_isCharging) fillCol = D2D1::ColorF(kIosGreen.r, kIosGreen.g, kIosGreen.b, alpha);
+    else if (m_batteryPercent <= 20) fillCol = D2D1::ColorF(kIosRed.r, kIosRed.g, kIosRed.b, alpha);
+    dc->CreateSolidColorBrush(fillCol, &fillBr);
+
+    if (borderBr) {
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(batLeft, batTop, batLeft + batW, batTop + batH), 3.0f, 3.0f), borderBr.Get(), 1.0f);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(batLeft + batW + 1.0f, centerY - 2.2f, batLeft + batW + 1.0f + tipW, centerY + 2.2f), 0.9f, 0.9f), borderBr.Get());
     }
-
-    // 迷你矢量电池图标
-    float bx = rightX - 54.0f;
-    float by = centerY - 5.0f;
-    D2D1_ROUNDED_RECT body = D2D1::RoundedRect(D2D1::RectF(bx, by, bx + 16.0f, by + 10.0f), 2.5f, 2.5f);
-    if (textBrush) {
-        dc->DrawRoundedRectangle(body, textBrush.Get(), 1.1f);
-        dc->FillRectangle(D2D1::RectF(bx + 16.2f, centerY - 2.2f, bx + 17.8f, centerY + 2.2f), textBrush.Get());
+    if (fillBr) {
+        const float innerMaxW = batW - 3.8f;
+        const float pct = std::clamp(static_cast<float>(m_batteryPercent) / 100.0f, 0.0f, 1.0f);
+        const float fillW = std::max(1.8f, innerMaxW * pct);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(batLeft + 1.9f, batTop + 1.9f, batLeft + 1.9f + fillW, batTop + batH - 1.9f), 1.6f, 1.6f), fillBr.Get());
     }
-
-    D2D1_COLOR_F fillColor = m_isCharging
-        ? D2D1::ColorF(0.28f, 0.88f, 0.48f, 0.95f * alpha)
-        : (m_batteryPercent <= 20 ? D2D1::ColorF(0.96f, 0.35f, 0.32f, 0.95f * alpha) : fg);
-    ComPtr<ID2D1SolidColorBrush> fillBrush;
-    dc->CreateSolidColorBrush(fillColor, &fillBrush);
-    if (fillBrush) {
-        float fillW = std::clamp(static_cast<float>(m_batteryPercent) / 100.0f, 0.05f, 1.0f) * 12.4f;
-        dc->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(bx + 1.8f, by + 1.8f, bx + 1.8f + fillW, by + 8.2f), 1.2f, 1.2f),
-            fillBrush.Get());
+    if (m_compactTextFmt) {
+        wchar_t pctBuf[8]{};
+        swprintf_s(pctBuf, L"%d%%", m_batteryPercent);
+        ComPtr<ID2D1SolidColorBrush> txtBr;
+        const D2D1_COLOR_F tc = m_isCharging
+            ? D2D1::ColorF(kIosGreen.r, kIosGreen.g, kIosGreen.b, 0.96f * alpha)
+            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.88f * alpha);
+        if (SUCCEEDED(dc->CreateSolidColorBrush(tc, &txtBr))) {
+            m_compactTextFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            dc->DrawTextW(pctBuf, static_cast<UINT32>(wcslen(pctBuf)), m_compactTextFmt.Get(),
+                          D2D1::RectF(batLeft - 38.0f, centerY - 9.0f, batLeft - 4.0f, centerY + 9.0f), txtBr.Get());
+            m_compactTextFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
     }
 }
 
-void IslandWindow::DrawCollapsedContent(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float alpha) {
+void IslandWindow::DrawAudioVisualizer(ID2D1DeviceContext* dc, float x, float cy, float maxH, float alpha, D2D1_COLOR_F accent) {
+    if (!dc || alpha <= 0.005f) return;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br;
+    const D2D1_COLOR_F col = D2D1::ColorF(
+        std::clamp(accent.r * 0.78f + 0.22f, 0.0f, 1.0f),
+        std::clamp(accent.g * 0.78f + 0.22f, 0.0f, 1.0f),
+        std::clamp(accent.b * 0.78f + 0.22f, 0.0f, 1.0f),
+        0.96f * alpha);
+    if (FAILED(dc->CreateSolidColorBrush(col, &br))) return;
+
+    constexpr float kBarW = 2.5f;
+    constexpr float kBarGap = 2.2f;
+    for (int i = 0; i < 4; ++i) {
+        const float h = std::max(3.2f, maxH * m_vizBars[i]);
+        const float bx = x + static_cast<float>(i) * (kBarW + kBarGap);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx, cy - h * 0.5f, bx + kBarW, cy + h * 0.5f), kBarW * 0.5f, kBarW * 0.5f), br.Get());
+    }
+}
+
+void IslandWindow::DrawScrollingLyricSingleLine(
+    ID2D1DeviceContext* dc,
+    const D2D1_RECT_F& box,
+    const std::wstring& text,
+    float alpha,
+    float offsetY,
+    float scrollOffsetPx)
+{
+    if (!dc || !m_lyricBarFmt || text.empty() || alpha <= 0.005f) return;
     using Microsoft::WRL::ComPtr;
-    const MediaState& media = m_ctx->Media().State();
-    float cy = (rect.top + rect.bottom) * 0.5f;
-    float rightLimit = m_hasBattery ? (rect.right - 66.0f) : (rect.right - 14.0f);
 
-    // 苹果黑色灵动岛收起态始终使用纯净白字，清晰锐利
-    D2D1_COLOR_F textColor = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha);
+    const float boxW = std::max(1.0f, box.right - box.left);
+    const float textW = MeasureTextWidthDip(text, m_lyricBarFmt.Get());
+    ComPtr<ID2D1SolidColorBrush> txtBr;
+    if (FAILED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f * alpha), &txtBr))) return;
 
-    ComPtr<ID2D1SolidColorBrush> textBrush;
-    dc->CreateSolidColorBrush(textColor, &textBrush);
-
-    // 新邮件实时通知胶囊（4.5 秒自动缩回）
-    if (m_mailAlertActive) {
-        ComPtr<ID2D1SolidColorBrush> mailAccent;
-        dc->CreateSolidColorBrush(D2D1::ColorF(0.36f, 0.78f, 1.0f, 0.96f * alpha), &mailAccent);
-        // 矢量信封图标
-        D2D1_RECT_F envR = D2D1::RectF(rect.left + 14.0f, cy - 7.0f, rect.left + 32.0f, cy + 7.0f);
-        if (mailAccent) {
-            dc->DrawRoundedRectangle(D2D1::RoundedRect(envR, 2.5f, 2.5f), mailAccent.Get(), 1.4f);
-            dc->DrawLine(D2D1::Point2F(envR.left + 1.0f, envR.top + 1.5f), D2D1::Point2F((envR.left + envR.right) * 0.5f, cy + 1.0f), mailAccent.Get(), 1.2f);
-            dc->DrawLine(D2D1::Point2F(envR.right - 1.0f, envR.top + 1.5f), D2D1::Point2F((envR.left + envR.right) * 0.5f, cy + 1.0f), mailAccent.Get(), 1.2f);
+    ComPtr<ID2D1Layer> maskLayer;
+    ComPtr<ID2D1LinearGradientBrush> maskBr;
+    bool useFadeMask = (textW > boxW + 2.0f);
+    if (useFadeMask && SUCCEEDED(dc->CreateLayer(&maskLayer))) {
+        const float fadeFrac = std::clamp(14.0f / boxW, 0.04f, 0.16f);
+        D2D1_GRADIENT_STOP stops[4]{
+            { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f) },
+            { fadeFrac, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) },
+            { 1.0f - fadeFrac, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) },
+            { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> col;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 4, &col)) &&
+            SUCCEEDED(dc->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(box.left, box.top), D2D1::Point2F(box.right, box.top)),
+                col.Get(), &maskBr))) {
+            dc->PushLayer(D2D1::LayerParameters1(box, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                 D2D1::IdentityMatrix(), 1.0f, maskBr.Get()),
+                          maskLayer.Get());
+        } else {
+            useFadeMask = false;
         }
-        std::wstring otp = ExtractVerificationCode(m_mailAlertItem.subject);
-        std::wstring alertTxt = !otp.empty()
-            ? (L"验证码 " + otp + L" · 点击一键复制  (" + m_mailAlertItem.from + L")")
-            : (m_mailAlertItem.from + L" · " + m_mailAlertItem.subject);
-        if (m_smallBoldFormat && textBrush) {
-            dc->DrawTextW(alertTxt.c_str(), static_cast<UINT32>(alertTxt.size()), m_smallBoldFormat.Get(),
-                          D2D1::RectF(rect.left + 40.0f, rect.top, rect.right - 14.0f, rect.bottom), textBrush.Get());
+    } else {
+        useFadeMask = false;
+    }
+    if (!useFadeMask) dc->PushAxisAlignedClip(box, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    const D2D1_RECT_F drawRect = D2D1::RectF(
+        box.left - scrollOffsetPx, box.top + offsetY,
+        box.left - scrollOffsetPx + std::max(boxW, textW + 16.0f), box.bottom + offsetY);
+    dc->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), m_lyricBarFmt.Get(), drawRect, txtBr.Get());
+
+    if (useFadeMask) dc->PopLayer();
+    else dc->PopAxisAlignedClip();
+}
+
+void IslandWindow::DrawCompactContent(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float alpha, float scale) {
+    if (!dc || !m_ctx || alpha <= 0.005f) return;
+    const auto& cfg = m_ctx->ConfigMgr().Config();
+    const bool showClock = (cfg.islandShowClock != 0);
+    const bool showBattery = (cfg.islandShowBattery != 0) && m_hasBattery;
+
+    const float cx = (rect.left + rect.right) * 0.5f;
+    const float cy = (rect.top + rect.bottom) * 0.5f;
+
+    D2D1::Matrix3x2F prevXf;
+    dc->GetTransform(&prevXf);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale, D2D1::Point2F(cx, cy)) * prevXf);
+
+    const float fixedW = m_width.target;
+    const float left = cx - fixedW * 0.5f;
+    const float right = cx + fixedW * 0.5f;
+
+    // 实时 iOS Live Activity Toast（如验证码复制/新邮件/喝水提示）
+    if (!m_toastText.empty() && m_compactTextFmt) {
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dotBr, txtBr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(kIosGreen.r, kIosGreen.g, kIosGreen.b, alpha), &dotBr))) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(left + 16.0f, cy), 3.8f, 3.8f), dotBr.Get());
         }
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha), &txtBr))) {
+            dc->DrawTextW(m_toastText.c_str(), static_cast<UINT32>(m_toastText.size()),
+                          m_compactTextFmt.Get(), D2D1::RectF(left + 26.0f, cy - 10.0f, right - 12.0f, cy + 10.0f), txtBr.Get());
+        }
+        dc->SetTransform(prevXf);
         return;
     }
 
-    // 番茄专注倒计时运行中：收起态直接展示简洁倒计时胶囊
-    if (m_focusRunning) {
-        ComPtr<ID2D1SolidColorBrush> focusDot;
-        dc->CreateSolidColorBrush(
-            m_focusBreakMode ? D2D1::ColorF(0.32f, 0.90f, 0.56f, 0.95f * alpha)
-                             : D2D1::ColorF(1.0f, 0.62f, 0.28f, 0.96f * alpha),
-            &focusDot);
-        if (focusDot) {
-            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rect.left + 16.0f, cy), 4.2f, 4.2f), focusDot.Get());
-        }
-        int mm = m_focusRemainSec / 60;
-        int ss = m_focusRemainSec % 60;
-        wchar_t fbuf[32]{};
-        swprintf_s(fbuf, L"%s %02d:%02d", m_focusBreakMode ? L"休息" : L"专注", mm, ss);
-        if (m_smallBoldFormat && textBrush) {
-            dc->DrawTextW(fbuf, static_cast<UINT32>(wcslen(fbuf)), m_smallBoldFormat.Get(),
-                          D2D1::RectF(rect.left + 28.0f, rect.top, rightLimit, rect.bottom), textBrush.Get());
-        }
-        if (m_hasBattery) {
-            DrawBatteryBadge(dc, rect.right - 10.0f, cy, alpha);
-        }
-        return;
+    if (m_petEnabled) {
+        const float petX = (showClock || showBattery || m_focusRunning) ? (left + 21.0f) : cx;
+        DrawCompanionPet(dc, petX, cy, 9.0f, alpha);
     }
 
-    if (media.hasSession) {
-        // 迷你圆角封面 (22x22)
-        D2D1_RECT_F miniCover = D2D1::RectF(rect.left + 8.0f, cy - 11.0f, rect.left + 30.0f, cy + 11.0f);
-        D2D1_ROUNDED_RECT miniRR = D2D1::RoundedRect(miniCover, 6.0f, 6.0f);
-        if (media.coverBitmap) {
-            ComPtr<ID2D1RoundedRectangleGeometry> cg;
-            if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreateRoundedRectangleGeometry(miniRR, &cg))) {
-                ComPtr<ID2D1Layer> lyr;
-                if (SUCCEEDED(dc->CreateLayer(&lyr))) {
-                    dc->PushLayer(D2D1::LayerParameters(miniCover, cg.Get()), lyr.Get());
-                    dc->DrawBitmap(media.coverBitmap, miniCover, alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-                    dc->PopLayer();
+    // 专注钟运行时在胶囊上用苹果橙/绿实时显示倒计时
+    if (m_focusRunning && m_compactTextFmt) {
+        const D2D1_COLOR_F fc = m_focusBreakMode ? kIosGreen : kIosOrange;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> txtBr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(fc.r, fc.g, fc.b, 0.98f * alpha), &txtBr))) {
+            const std::wstring fStr = FormatTimeSec(static_cast<double>(m_focusRemainSec));
+            const float tLeft = m_petEnabled ? (left + 38.0f) : (left + 16.0f);
+            dc->DrawTextW(fStr.c_str(), static_cast<UINT32>(fStr.size()), m_compactTextFmt.Get(),
+                          D2D1::RectF(tLeft, cy - 10.0f, tLeft + 54.0f, cy + 10.0f), txtBr.Get());
+        }
+    } else if (showClock && m_compactTextFmt) {
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> txtBr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f * alpha), &txtBr))) {
+            const float timeLeft = m_petEnabled ? (left + 38.0f) : (left + 16.0f);
+            dc->DrawTextW(m_compactTimeText.c_str(), static_cast<UINT32>(m_compactTimeText.size()),
+                          m_compactTextFmt.Get(), D2D1::RectF(timeLeft, cy - 10.0f, timeLeft + 52.0f, cy + 10.0f), txtBr.Get());
+        }
+    }
+
+    if (showBattery) {
+        DrawBatteryBadge(dc, right - 12.0f, cy, alpha);
+    }
+
+    dc->SetTransform(prevXf);
+}
+
+void IslandWindow::DrawMusicBarContent(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float alpha, float scale) {
+    if (!dc || !m_ctx || alpha <= 0.005f) return;
+    using Microsoft::WRL::ComPtr;
+    const auto& ms = m_ctx->Media().State();
+
+    const float cx = (rect.left + rect.right) * 0.5f;
+    const float cy = (rect.top + rect.bottom) * 0.5f;
+
+    D2D1::Matrix3x2F prevXf;
+    dc->GetTransform(&prevXf);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale, D2D1::Point2F(cx, cy)) * prevXf);
+
+    const float barW = std::clamp(m_musicBarDesiredW, kMusicBarMinW, kMusicBarMaxW);
+    const float left = cx - barW * 0.5f;
+    const float right = cx + barW * 0.5f;
+
+    const float coverSize = 23.0f;
+    const D2D1_RECT_F coverRect = D2D1::RectF(left + 9.0f, cy - coverSize * 0.5f, left + 9.0f + coverSize, cy + coverSize * 0.5f);
+
+    ComPtr<ID2D1RoundedRectangleGeometry> cGeo;
+    ComPtr<ID2D1Layer> cLayer;
+    bool cClip = false;
+    if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreateRoundedRectangleGeometry(D2D1::RoundedRect(coverRect, 6.0f, 6.0f), &cGeo)) &&
+        SUCCEEDED(dc->CreateLayer(&cLayer))) {
+        dc->PushLayer(D2D1::LayerParameters1(coverRect, cGeo.Get()), cLayer.Get());
+        cClip = true;
+    }
+    if (ms.coverBitmap) {
+        dc->DrawBitmap(ms.coverBitmap, coverRect, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    } else {
+        ComPtr<ID2D1SolidColorBrush> phBr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.18f, 0.20f, 0.26f, alpha), &phBr))) {
+            dc->FillRectangle(coverRect, phBr.Get());
+        }
+    }
+    if (cClip) dc->PopLayer();
+
+    float textLeft = coverRect.right + 9.0f;
+    if (m_petEnabled) {
+        DrawCompanionPet(dc, coverRect.right + 15.0f, cy, 8.8f, alpha);
+        textLeft = coverRect.right + 29.0f;
+    }
+
+    const float vizX = right - 13.0f - 16.6f;
+    DrawAudioVisualizer(dc, vizX, cy, 14.0f, alpha, ms.coverAccent);
+
+    const D2D1_RECT_F lyricBox = D2D1::RectF(textLeft, cy - 11.0f, std::max(textLeft + 24.0f, vizX - 10.0f), cy + 11.0f);
+    const float boxW = lyricBox.right - lyricBox.left;
+    const float currW = MeasureTextWidthDip(m_currLyricLine, m_lyricBarFmt.Get());
+
+    float scrollPx = 0.0f;
+    if (currW > boxW + 2.0f) {
+        const float maxScroll = currW - boxW + 12.0f;
+        const float pauseStart = 0.9f, speed = 26.0f, travelSec = maxScroll / speed, pauseEnd = 1.1f;
+        const float cycle = pauseStart + travelSec + pauseEnd + 0.6f;
+        const float t = std::fmod(m_lyricMarqueePhase, cycle);
+        if (t > pauseStart && t < pauseStart + travelSec) scrollPx = (t - pauseStart) * speed;
+        else if (t >= pauseStart + travelSec && t < pauseStart + travelSec + pauseEnd) scrollPx = maxScroll;
+        else if (t >= pauseStart + travelSec + pauseEnd) scrollPx = maxScroll * (1.0f - EaseInOutCubic((t - (pauseStart + travelSec + pauseEnd)) / 0.6f));
+    }
+
+    const float tr = EaseOutCubic(m_lyricTransition);
+    if (!m_outgoingLyricLine.empty() && tr < 0.99f) {
+        DrawScrollingLyricSingleLine(dc, lyricBox, m_outgoingLyricLine, alpha * (1.0f - tr), -7.5f * tr, 0.0f);
+    }
+    DrawScrollingLyricSingleLine(dc, lyricBox, m_currLyricLine, alpha * tr, 7.5f * (1.0f - tr), scrollPx);
+
+    dc->SetTransform(prevXf);
+}
+
+D2D1_RECT_F IslandWindow::TabRect(const D2D1_RECT_F& cardRect, int index) const {
+    const float barLeft = cardRect.left + 16.0f;
+    const float barRight = cardRect.right - 46.0f;
+    const float tabW = (barRight - barLeft) / static_cast<float>(kTabCount);
+    return D2D1::RectF(
+        barLeft + tabW * static_cast<float>(index),
+        cardRect.top + 12.0f,
+        barLeft + tabW * static_cast<float>(index + 1),
+        cardRect.top + 36.0f);
+}
+
+D2D1_RECT_F IslandWindow::PinBtnRect(const D2D1_RECT_F& cardRect) const {
+    return D2D1::RectF(cardRect.right - 38.0f, cardRect.top + 12.0f, cardRect.right - 14.0f, cardRect.top + 36.0f);
+}
+
+D2D1_RECT_F IslandWindow::ContentBodyRect(const D2D1_RECT_F& cardRect) const {
+    return D2D1::RectF(cardRect.left + 16.0f, cardRect.top + 44.0f, cardRect.right - 16.0f, cardRect.bottom - 14.0f);
+}
+
+void IslandWindow::DrawTabBar(ID2D1DeviceContext* dc, const D2D1_RECT_F& cardRect, float alpha) {
+    using Microsoft::WRL::ComPtr;
+    const D2D1_RECT_F segBg = D2D1::RectF(cardRect.left + 14.0f, cardRect.top + 10.0f, cardRect.right - 44.0f, cardRect.top + 38.0f);
+
+    ComPtr<ID2D1SolidColorBrush> trackBr, pillBr, activeTxt, idleTxt;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.065f * alpha), &trackBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.17f * alpha), &pillBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f * alpha), &activeTxt);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.56f * alpha), &idleTxt);
+
+    if (m_tabLensReady && m_tabLensOutD2dBmp) {
+        // 先绘制底座轨道与经过 LiquidGlassLensEffect 折射后的液态玻璃滑块
+        if (trackBr) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(segBg, 14.0f, 14.0f), trackBr.Get());
+        }
+        constexpr float kStripLeft = 8.0f;
+        constexpr float kStripTop = 4.0f;
+        const float kStripW = kExpandedW - 48.0f;
+        constexpr float kStripH = 40.0f;
+        const D2D1_RECT_F stripDst = D2D1::RectF(
+            cardRect.left + kStripLeft,
+            cardRect.top + kStripTop,
+            cardRect.left + kStripLeft + kStripW,
+            cardRect.top + kStripTop + kStripH);
+        dc->DrawBitmap(m_tabLensOutD2dBmp.Get(), stripDst, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+
+        // 全部 6 个页签文字清晰叠绘，确保所有功能页签（总览/音乐/剪贴板/待办/AI/邮件）100% 清晰可见且可切换
+        const int highlightIdx = (m_hoveredTab >= 0 && m_hoveredTab < kTabCount)
+            ? m_hoveredTab : static_cast<int>(m_activeTab);
+        for (int i = 0; i < kTabCount; ++i) {
+            const D2D1_RECT_F tr = TabRect(cardRect, i);
+            const bool isHi = (i == highlightIdx || static_cast<int>(m_activeTab) == i);
+            if (m_tabFmt && (isHi ? activeTxt : idleTxt)) {
+                dc->DrawTextW(kTabNames[i], static_cast<UINT32>(wcslen(kTabNames[i])),
+                              m_tabFmt.Get(), tr, isHi ? activeTxt.Get() : idleTxt.Get());
+            }
+        }
+    } else {
+        if (trackBr) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(segBg, 14.0f, 14.0f), trackBr.Get());
+        }
+        const D2D1_RECT_F firstR = TabRect(cardRect, 0);
+        const float tabW = firstR.right - firstR.left;
+        const D2D1_RECT_F pillR = D2D1::RectF(
+            cardRect.left + m_tabPillX.value + 1.0f,
+            firstR.top + 1.0f,
+            cardRect.left + m_tabPillX.value + tabW - 1.0f,
+            firstR.bottom - 1.0f);
+        if (pillBr) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(pillR, 11.0f, 11.0f), pillBr.Get());
+        }
+        for (int i = 0; i < kTabCount; ++i) {
+            const D2D1_RECT_F tr = TabRect(cardRect, i);
+            const bool isActive = (static_cast<int>(m_activeTab) == i);
+            if (m_tabFmt && (isActive ? activeTxt : idleTxt)) {
+                dc->DrawTextW(kTabNames[i], static_cast<UINT32>(wcslen(kTabNames[i])),
+                              m_tabFmt.Get(), tr, isActive ? activeTxt.Get() : idleTxt.Get());
+            }
+        }
+    }
+
+    // 右上角矢量图钉按钮（未固定 42° 线框，固定后竖直暖橙填充 + 微光晕）
+    const D2D1_RECT_F pinR = PinBtnRect(cardRect);
+    DrawVectorPinIcon(dc, pinR, m_pinned, alpha);
+}
+
+void IslandWindow::DrawExpandedCard(ID2D1DeviceContext* dc, const D2D1_RECT_F& cardRect, float alpha) {
+    if (!dc || !m_ctx || alpha <= 0.005f) return;
+    DrawTabBar(dc, cardRect, alpha);
+    const D2D1_RECT_F body = ContentBodyRect(cardRect);
+    switch (m_activeTab) {
+    case Tab::Overview:  DrawOverviewTab(dc, body, alpha); break;
+    case Tab::Music:     DrawMusicTab(dc, body, alpha); break;
+    case Tab::Clipboard: DrawClipboardTab(dc, body, alpha); break;
+    case Tab::Notes:     DrawNotesTab(dc, body, alpha); break;
+    case Tab::AiQuota:   DrawAiQuotaTab(dc, body, alpha); break;
+    case Tab::Mail:      DrawMailTab(dc, body, alpha); break;
+    }
+}
+
+void IslandWindow::DrawOverviewTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& body, float alpha) {
+    using Microsoft::WRL::ComPtr;
+    const float gap = 8.0f;
+    const float midX = (body.left + body.right) * 0.5f;
+    const float midY = body.top + (body.bottom - body.top) * 0.50f;
+
+    const D2D1_RECT_F tl = D2D1::RectF(body.left, body.top, midX - gap * 0.5f, midY - gap * 0.5f);
+    const D2D1_RECT_F tr = D2D1::RectF(midX + gap * 0.5f, body.top, body.right, midY - gap * 0.5f);
+    const D2D1_RECT_F bl = D2D1::RectF(body.left, midY + gap * 0.5f, midX - gap * 0.5f, body.bottom);
+    const D2D1_RECT_F br = D2D1::RectF(midX + gap * 0.5f, midY + gap * 0.5f, body.right, body.bottom);
+
+    DrawBentoCard(dc, tl, 16.0f, alpha);
+    DrawBentoCard(dc, tr, 16.0f, alpha, false, D2D1::ColorF(0.37f, 0.36f, 0.90f, 0.065f));
+    DrawBentoCard(dc, bl, 16.0f, alpha, false, D2D1::ColorF(1.0f, 0.624f, 0.039f, 0.075f));
+    DrawBentoCard(dc, br, 16.0f, alpha, false, D2D1::ColorF(0.039f, 0.518f, 1.0f, 0.085f));
+
+    ComPtr<ID2D1SolidColorBrush> whiteBr, subBr, trackBr;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha), &whiteBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.557f, 0.557f, 0.576f, alpha), &subBr); // Apple #8E8E93
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f * alpha), &trackBr);
+
+    // 1. 左上：大时钟 + 日期 + 陪伴小人 + CapsLock/电量
+    if (whiteBr && m_bigClockFmt) {
+        dc->DrawTextW(m_compactTimeText.c_str(), static_cast<UINT32>(m_compactTimeText.size()),
+                      m_bigClockFmt.Get(), D2D1::RectF(tl.left + 12.0f, tl.top + 8.0f, tl.right - 46.0f, tl.top + 42.0f), whiteBr.Get());
+    }
+    if (subBr && m_subFmt) {
+        const bool capsOn = (GetKeyState(VK_CAPITAL) & 1) != 0;
+        std::wstring subLine = m_compactDateText + (capsOn ? L" · CAPS" : L"");
+        if (m_ctx) {
+            const auto st = m_ctx->ScreenTime().GetTodaySummary(1);
+            const uint64_t mins = st.totalSeconds / 60;
+            wchar_t stBuf[32]{};
+            if (mins >= 60) {
+                swprintf_s(stBuf, L" · %lluh%llum", mins / 60, mins % 60);
+            } else {
+                swprintf_s(stBuf, L" · %llum", mins);
+            }
+            subLine += stBuf;
+        }
+        dc->DrawTextW(subLine.c_str(), static_cast<UINT32>(subLine.size()),
+                      m_subFmt.Get(), D2D1::RectF(tl.left + 12.0f, tl.top + 44.0f, tl.right - 42.0f, tl.bottom - 8.0f), subBr.Get());
+    }
+    if (m_petEnabled) {
+        const float px = tl.right - 22.0f;
+        const float py = (tl.top + tl.bottom) * 0.5f;
+        DrawCompanionPet(dc, px, py, 12.5f, alpha);
+        const D2D1_RECT_F liveCap = CurrentCapsuleRectDip();
+        m_petCenterDipX = (liveCap.left + liveCap.right) * 0.5f - kExpandedW * 0.5f + px;
+        m_petCenterDipY = (liveCap.top + liveCap.bottom) * 0.5f - kExpandedH * 0.5f + py;
+    }
+
+    // 2. 右上：系统性能（6px 精致圆角渐变轨：CPU 苹果蓝青 #0A84FF->#5AC8FA；内存 柔和靛紫 #5E5CE6->#BF5AF2）
+    auto drawMetricBar = [&](float yTop, const std::wstring& label, const std::wstring& valStr, float pct,
+                             D2D1_COLOR_F colA, D2D1_COLOR_F colB) {
+        if (subBr && m_subFmt) {
+            dc->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), m_subFmt.Get(),
+                          D2D1::RectF(tr.left + 12.0f, yTop, tr.left + 64.0f, yTop + 15.0f), subBr.Get());
+        }
+        if (whiteBr && m_subFmt) {
+            m_subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            dc->DrawTextW(valStr.c_str(), static_cast<UINT32>(valStr.size()), m_subFmt.Get(),
+                          D2D1::RectF(tr.left + 60.0f, yTop, tr.right - 12.0f, yTop + 15.0f), whiteBr.Get());
+            m_subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+        const D2D1_RECT_F bar = D2D1::RectF(tr.left + 12.0f, yTop + 18.0f, tr.right - 12.0f, yTop + 24.0f);
+        if (trackBr) dc->FillRoundedRectangle(D2D1::RoundedRect(bar, 3.0f, 3.0f), trackBr.Get());
+        if (pct >= 85.0f) { colA = kIosRed; colB = D2D1::ColorF(1.0f, 0.42f, 0.36f, 1.0f); }
+        else if (pct >= 70.0f) { colA = kIosOrange; colB = D2D1::ColorF(1.0f, 0.78f, 0.26f, 1.0f); }
+        const float fw = std::max(6.0f, (bar.right - bar.left) * std::clamp(pct / 100.0f, 0.0f, 1.0f));
+        const D2D1_RECT_F fillR = D2D1::RectF(bar.left, bar.top, bar.left + fw, bar.bottom);
+        D2D1_GRADIENT_STOP stops[2]{
+            { 0.0f, D2D1::ColorF(colA.r, colA.g, colA.b, alpha) },
+            { 1.0f, D2D1::ColorF(colB.r, colB.g, colB.b, alpha) }
+        };
+        ComPtr<ID2D1GradientStopCollection> sc;
+        ComPtr<ID2D1LinearGradientBrush> gradBr;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &sc)) &&
+            SUCCEEDED(dc->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(fillR.left, fillR.top), D2D1::Point2F(fillR.right, fillR.top)),
+                sc.Get(), &gradBr))) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(fillR, 3.0f, 3.0f), gradBr.Get());
+        }
+    };
+    wchar_t cpuVal[24]{}, ramVal[32]{};
+    swprintf_s(cpuVal, L"%.0f%%", m_cpuPercent);
+    swprintf_s(ramVal, L"%.1f/%.0fG", m_ramUsedGb, m_ramTotalGb);
+    drawMetricBar(tr.top + 10.0f, L"CPU", cpuVal, m_cpuPercent,
+                  D2D1::ColorF(0.039f, 0.518f, 1.0f, 1.0f), D2D1::ColorF(0.353f, 0.784f, 0.980f, 1.0f));
+    drawMetricBar(tr.top + 42.0f, L"内存", ramVal, m_ramPercent,
+                  D2D1::ColorF(0.369f, 0.361f, 0.902f, 1.0f), D2D1::ColorF(0.749f, 0.353f, 0.949f, 1.0f));
+
+    // 3. 左下：番茄专注钟（纯白苹果胶囊「开始」+ 紧凑圆形矢量「↺」重置按钮）
+    if (subBr && m_subFmt) {
+        const std::wstring fl = m_focusBreakMode ? L"休息倒计时" : L"番茄专注";
+        dc->DrawTextW(fl.c_str(), static_cast<UINT32>(fl.size()), m_subFmt.Get(),
+                      D2D1::RectF(bl.left + 12.0f, bl.top + 8.0f, bl.right - 12.0f, bl.top + 22.0f), subBr.Get());
+    }
+    {
+        const D2D1_COLOR_F fc = m_focusRunning ? (m_focusBreakMode ? kIosGreen : kIosOrange) : D2D1::ColorF(1, 1, 1, 0.96f);
+        ComPtr<ID2D1SolidColorBrush> fBr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(fc.r, fc.g, fc.b, alpha), &fBr)) && m_bigClockFmt) {
+            const std::wstring ft = FormatTimeSec(static_cast<double>(m_focusRemainSec));
+            dc->DrawTextW(ft.c_str(), static_cast<UINT32>(ft.size()), m_bigClockFmt.Get(),
+                          D2D1::RectF(bl.left + 12.0f, bl.top + 24.0f, bl.left + 114.0f, bl.bottom - 10.0f), fBr.Get());
+        }
+    }
+    const D2D1_RECT_F focusToggleBtn = D2D1::RectF(bl.right - 88.0f, bl.bottom - 31.0f, bl.right - 40.0f, bl.bottom - 9.0f);
+    const D2D1_RECT_F focusResetBtn = D2D1::RectF(bl.right - 34.0f, bl.bottom - 31.0f, bl.right - 12.0f, bl.bottom - 9.0f);
+    DrawActionPill(dc, focusToggleBtn, m_focusRunning ? L"暂停" : L"开始", m_microFmt.Get(),
+                   m_focusRunning ? D2D1::ColorF(kIosOrange.r, kIosOrange.g, kIosOrange.b, 0.24f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f),
+                   m_focusRunning ? kIosOrange : D2D1::ColorF(0.039f, 0.039f, 0.047f, 1.0f), alpha);
+    DrawCircleIconButton(dc, focusResetBtn, alpha, false);
+
+    // 4. 右下：每日喝水打卡（清透海蓝水波渐变条 + 冰蓝玻璃胶囊 + 圆形矢量撤销按钮）
+    m_hydration.EnsureToday();
+    wchar_t hStr[32]{};
+    swprintf_s(hStr, L"%d / %d ml", m_hydration.CurrentMl(), m_hydration.GoalMl());
+    if (subBr && m_subFmt) {
+        dc->DrawTextW(L"今日喝水", 4, m_subFmt.Get(), D2D1::RectF(br.left + 12.0f, br.top + 8.0f, br.left + 80.0f, br.top + 22.0f), subBr.Get());
+    }
+    if (whiteBr && m_subFmt) {
+        m_subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        dc->DrawTextW(hStr, static_cast<UINT32>(wcslen(hStr)), m_subFmt.Get(),
+                      D2D1::RectF(br.left + 72.0f, br.top + 8.0f, br.right - 12.0f, br.top + 22.0f), whiteBr.Get());
+        m_subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+    const D2D1_RECT_F hBar = D2D1::RectF(br.left + 12.0f, br.top + 28.0f, br.right - 12.0f, br.top + 34.0f);
+    if (trackBr) dc->FillRoundedRectangle(D2D1::RoundedRect(hBar, 3.0f, 3.0f), trackBr.Get());
+    {
+        const float ratio = std::clamp(static_cast<float>(m_hydration.CurrentMl()) / static_cast<float>(m_hydration.GoalMl()), 0.0f, 1.0f);
+        if (ratio > 0.005f) {
+            const float fw = std::max(6.0f, (hBar.right - hBar.left) * ratio);
+            const D2D1_RECT_F fillR = D2D1::RectF(hBar.left, hBar.top, hBar.left + fw, hBar.bottom);
+            D2D1_GRADIENT_STOP wStops[3]{
+                { 0.0f, D2D1::ColorF(0.039f, 0.518f, 1.0f, alpha) },
+                { 0.55f, D2D1::ColorF(0.196f, 0.678f, 0.902f, alpha) },
+                { 1.0f, D2D1::ColorF(0.392f, 0.824f, 1.0f, alpha) }
+            };
+            ComPtr<ID2D1GradientStopCollection> wsc;
+            ComPtr<ID2D1LinearGradientBrush> wBr;
+            if (SUCCEEDED(dc->CreateGradientStopCollection(wStops, 3, &wsc)) &&
+                SUCCEEDED(dc->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(fillR.left, fillR.top), D2D1::Point2F(fillR.right, fillR.top)),
+                    wsc.Get(), &wBr))) {
+                dc->FillRoundedRectangle(D2D1::RoundedRect(fillR, 3.0f, 3.0f), wBr.Get());
+            }
+        }
+    }
+    const D2D1_RECT_F sipAddBtn = D2D1::RectF(br.left + 12.0f, br.bottom - 31.0f, br.left + 88.0f, br.bottom - 9.0f);
+    const D2D1_RECT_F sipUndoBtn = D2D1::RectF(br.right - 34.0f, br.bottom - 31.0f, br.right - 12.0f, br.bottom - 9.0f);
+    DrawActionPill(dc, sipAddBtn, L"+150 ml", m_microFmt.Get(),
+                   D2D1::ColorF(0.196f, 0.678f, 0.902f, 0.24f), D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f), alpha);
+    {
+        ComPtr<ID2D1SolidColorBrush> iceRim;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.392f, 0.824f, 1.0f, 0.42f * alpha), &iceRim))) {
+            const float rad = (sipAddBtn.bottom - sipAddBtn.top) * 0.5f;
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(sipAddBtn, rad, rad), iceRim.Get(), 0.9f);
+        }
+    }
+    DrawCircleIconButton(dc, sipUndoBtn, alpha, true);
+}
+
+D2D1_RECT_F IslandWindow::MusicSeekBarHitRect(const D2D1_RECT_F& body) const {
+    return D2D1::RectF(body.left + 4.0f, body.bottom - 52.0f, body.right - 4.0f, body.bottom - 34.0f);
+}
+D2D1_RECT_F IslandWindow::MusicPrevBtnRect(const D2D1_RECT_F& body) const {
+    const float cx = (body.left + body.right) * 0.5f;
+    const float cy = body.bottom - 18.0f;
+    return D2D1::RectF(cx - 64.0f - 16.0f, cy - 16.0f, cx - 64.0f + 16.0f, cy + 16.0f);
+}
+D2D1_RECT_F IslandWindow::MusicPlayBtnRect(const D2D1_RECT_F& body) const {
+    const float cx = (body.left + body.right) * 0.5f;
+    const float cy = body.bottom - 18.0f;
+    return D2D1::RectF(cx - 18.0f, cy - 18.0f, cx + 18.0f, cy + 18.0f);
+}
+D2D1_RECT_F IslandWindow::MusicNextBtnRect(const D2D1_RECT_F& body) const {
+    const float cx = (body.left + body.right) * 0.5f;
+    const float cy = body.bottom - 18.0f;
+    return D2D1::RectF(cx + 64.0f - 16.0f, cy - 16.0f, cx + 64.0f + 16.0f, cy + 16.0f);
+}
+
+void IslandWindow::DrawMusicTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& body, float alpha) {
+    using Microsoft::WRL::ComPtr;
+    const auto& media = m_ctx->Media();
+    const auto& ms = media.State();
+
+    const float coverSize = 56.0f;
+    const D2D1_RECT_F coverRect = D2D1::RectF(body.left + 4.0f, body.top + 4.0f, body.left + 4.0f + coverSize, body.top + 4.0f + coverSize);
+
+    if (ms.hasCoverAccent) {
+        ComPtr<ID2D1SolidColorBrush> glowBr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(ms.coverAccent.r, ms.coverAccent.g, ms.coverAccent.b, 0.24f * alpha), &glowBr))) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(coverRect.left - 3.0f, coverRect.top - 2.0f, coverRect.right + 3.0f, coverRect.bottom + 4.0f), 16.0f, 16.0f), glowBr.Get());
+        }
+    }
+    {
+        ComPtr<ID2D1RoundedRectangleGeometry> cGeo;
+        ComPtr<ID2D1Layer> cLayer;
+        bool cClip = false;
+        if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreateRoundedRectangleGeometry(D2D1::RoundedRect(coverRect, 14.0f, 14.0f), &cGeo)) &&
+            SUCCEEDED(dc->CreateLayer(&cLayer))) {
+            dc->PushLayer(D2D1::LayerParameters1(coverRect, cGeo.Get()), cLayer.Get());
+            cClip = true;
+        }
+        if (ms.coverBitmap) {
+            dc->DrawBitmap(ms.coverBitmap, coverRect, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        } else {
+            ComPtr<ID2D1SolidColorBrush> phBr;
+            if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.14f, 0.16f, 0.22f, alpha), &phBr))) {
+                dc->FillRectangle(coverRect, phBr.Get());
+            }
+        }
+        if (cClip) dc->PopLayer();
+    }
+
+    float rightEdge = body.right - 4.0f;
+    if (ms.hasSession) {
+        DrawAudioVisualizer(dc, rightEdge - 18.0f, coverRect.top + 20.0f, 18.0f, alpha, ms.coverAccent);
+        rightEdge -= 28.0f;
+    }
+
+    ComPtr<ID2D1SolidColorBrush> titleBr, artistBr;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f * alpha), &titleBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.60f * alpha), &artistBr);
+    const float metaLeft = coverRect.right + 14.0f;
+    if (titleBr && m_titleFmt) {
+        dc->DrawTextW(ms.title.c_str(), static_cast<UINT32>(ms.title.size()), m_titleFmt.Get(),
+                      D2D1::RectF(metaLeft, coverRect.top + 8.0f, rightEdge, coverRect.top + 30.0f), titleBr.Get());
+    }
+    if (artistBr && m_bodyFmt) {
+        dc->DrawTextW(ms.artist.c_str(), static_cast<UINT32>(ms.artist.size()), m_bodyFmt.Get(),
+                      D2D1::RectF(metaLeft, coverRect.top + 30.0f, rightEdge, coverRect.top + 50.0f), artistBr.Get());
+    }
+
+    // 中部 3 行高亮同步歌词（260ms 垂直轻推）
+    const D2D1_RECT_F lyricZone = D2D1::RectF(body.left + 4.0f, coverRect.bottom + 6.0f, body.right - 4.0f, body.bottom - 56.0f);
+    dc->PushAxisAlignedClip(lyricZone, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    const float lyrMidY = (lyricZone.top + lyricZone.bottom) * 0.5f;
+    const float tr = EaseOutCubic(m_lyricTransition);
+    const float slideShift = 8.5f * (1.0f - tr);
+
+    if (media.HasLyrics()) {
+        ComPtr<ID2D1SolidColorBrush> currBr, subBr;
+        dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f * alpha * (0.35f + 0.65f * tr)), &currBr);
+        dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.36f * alpha), &subBr);
+        if (!m_prevLyricLine.empty() && subBr && m_centerSubFmt) {
+            dc->DrawTextW(m_prevLyricLine.c_str(), static_cast<UINT32>(m_prevLyricLine.size()), m_centerSubFmt.Get(),
+                          D2D1::RectF(lyricZone.left, lyrMidY - 22.0f + slideShift * 0.6f, lyricZone.right, lyrMidY - 7.0f + slideShift * 0.6f), subBr.Get());
+        }
+        if (!m_currLyricLine.empty() && currBr && m_centerBoldFmt) {
+            dc->DrawTextW(m_currLyricLine.c_str(), static_cast<UINT32>(m_currLyricLine.size()), m_centerBoldFmt.Get(),
+                          D2D1::RectF(lyricZone.left, lyrMidY - 8.0f + slideShift, lyricZone.right, lyrMidY + 8.0f + slideShift), currBr.Get());
+        }
+        if (!m_nextLyricLine.empty() && subBr && m_centerSubFmt) {
+            dc->DrawTextW(m_nextLyricLine.c_str(), static_cast<UINT32>(m_nextLyricLine.size()), m_centerSubFmt.Get(),
+                          D2D1::RectF(lyricZone.left, lyrMidY + 7.0f + slideShift * 0.6f, lyricZone.right, lyrMidY + 22.0f + slideShift * 0.6f), subBr.Get());
+        }
+    } else if (artistBr && m_centerSubFmt) {
+        const std::wstring hint = ms.hasSession ? L"暂无同步歌词" : L"打开网易云 / QQ音乐 / 浏览器播放即可同步";
+        dc->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()), m_centerSubFmt.Get(), lyricZone, artistBr.Get());
+    }
+    dc->PopAxisAlignedClip();
+
+    // 粗胶囊可拖动进度条
+    const D2D1_RECT_F seekHit = MusicSeekBarHitRect(body);
+    const float trackLeft = seekHit.left + 36.0f;
+    const float trackRight = seekHit.right - 36.0f;
+    const float trackCy = (seekHit.top + seekHit.bottom) * 0.5f;
+    const float trackH = std::clamp(m_seekThickness.value, 4.5f, 7.5f);
+    const float trackR = trackH * 0.5f;
+
+    const double posSec = media.CurrentPositionSec();
+    const double durSec = ms.hasTimeline ? ms.durationSec : 0.0;
+    const float progress = (durSec > 0.1) ? std::clamp(static_cast<float>(posSec / durSec), 0.0f, 1.0f) : 0.0f;
+
+    ComPtr<ID2D1SolidColorBrush> trackBgBr, trackFillBr;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f * alpha), &trackBgBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f * alpha), &trackFillBr);
+    if (trackBgBr) dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(trackLeft, trackCy - trackR, trackRight, trackCy + trackR), trackR, trackR), trackBgBr.Get());
+    if (trackFillBr && progress > 0.001f) {
+        const float fr = std::min(trackRight, trackLeft + std::max(trackH, (trackRight - trackLeft) * progress));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(trackLeft, trackCy - trackR, fr, trackCy + trackR), trackR, trackR), trackFillBr.Get());
+    }
+    if (artistBr && m_subFmt) {
+        const std::wstring cStr = FormatTimeSec(posSec), dStr = FormatTimeSec(durSec);
+        dc->DrawTextW(cStr.c_str(), static_cast<UINT32>(cStr.size()), m_subFmt.Get(), D2D1::RectF(seekHit.left, trackCy - 8.0f, trackLeft - 4.0f, trackCy + 8.0f), artistBr.Get());
+        m_subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        dc->DrawTextW(dStr.c_str(), static_cast<UINT32>(dStr.size()), m_subFmt.Get(), D2D1::RectF(trackRight + 4.0f, trackCy - 8.0f, seekHit.right, trackCy + 8.0f), artistBr.Get());
+        m_subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+
+    // 播放控制按钮（上一首 / 播放暂停 / 下一首）
+    const D2D1_RECT_F btns[3] = { MusicPrevBtnRect(body), MusicPlayBtnRect(body), MusicNextBtnRect(body) };
+    for (int i = 0; i < 3; ++i) {
+        const D2D1_RECT_F& br = btns[i];
+        const float bcx = (br.left + br.right) * 0.5f, bcy = (br.top + br.bottom) * 0.5f;
+        D2D1::Matrix3x2F prev;
+        dc->GetTransform(&prev);
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(m_btnScale[i].value, m_btnScale[i].value, D2D1::Point2F(bcx, bcy)) * prev);
+
+        const float bgA = (i == 1) ? ((m_hoveredButton == 1) ? 0.24f : 0.14f) : ((m_hoveredButton == i) ? 0.14f : 0.0f);
+        if (bgA > 0.005f) {
+            ComPtr<ID2D1SolidColorBrush> pBr;
+            if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, bgA * alpha), &pBr))) {
+                const float r = (br.right - br.left) * 0.5f;
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bcx, bcy), r, r), pBr.Get());
+            }
+        }
+        if (titleBr) {
+            if (i == 0 || i == 2) {
+                const float dir = (i == 0) ? -1.0f : 1.0f;
+                for (int k = 0; k < 2; ++k) {
+                    const float ox = (k == 0) ? (-3.2f * dir) : (3.2f * dir);
+                    ComPtr<ID2D1PathGeometry> tri;
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreatePathGeometry(&tri)) && SUCCEEDED(tri->Open(&sink))) {
+                        sink->BeginFigure(D2D1::Point2F(bcx + ox + 4.0f * dir, bcy), D2D1_FIGURE_BEGIN_FILLED);
+                        sink->AddLine(D2D1::Point2F(bcx + ox - 3.2f * dir, bcy - 5.0f));
+                        sink->AddLine(D2D1::Point2F(bcx + ox - 3.2f * dir, bcy + 5.0f));
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        sink->Close();
+                        dc->FillGeometry(tri.Get(), titleBr.Get());
+                    }
+                }
+            } else if (ms.isPlaying) {
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bcx - 5.4f, bcy - 6.8f, bcx - 1.6f, bcy + 6.8f), 1.5f, 1.5f), titleBr.Get());
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bcx + 1.6f, bcy - 6.8f, bcx + 5.4f, bcy + 6.8f), 1.5f, 1.5f), titleBr.Get());
+            } else {
+                ComPtr<ID2D1PathGeometry> tri;
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreatePathGeometry(&tri)) && SUCCEEDED(tri->Open(&sink))) {
+                    sink->BeginFigure(D2D1::Point2F(bcx + 6.5f, bcy), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine(D2D1::Point2F(bcx - 4.8f, bcy - 6.8f));
+                    sink->AddLine(D2D1::Point2F(bcx - 4.8f, bcy + 6.8f));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink->Close();
+                    dc->FillGeometry(tri.Get(), titleBr.Get());
                 }
             }
-        } else {
-            ComPtr<ID2D1SolidColorBrush> dotBrush;
-            dc->CreateSolidColorBrush(D2D1::ColorF(0.45f, 0.78f, 1.0f, 0.85f * alpha), &dotBrush);
-            if (dotBrush) {
-                dc->FillRoundedRectangle(miniRR, dotBrush.Get());
-            }
         }
-
-        // 播放状态指示：若启用陪伴精灵则展示迷你视角跟随精灵，否则保留原绿/灰状态点
-        if (m_petEnabled) {
-            DrawCompanionPet(dc, rightLimit - 10.0f, cy, 8.5f, alpha);
-        } else {
-            ComPtr<ID2D1SolidColorBrush> statusBrush;
-            dc->CreateSolidColorBrush(
-                media.isPlaying ? D2D1::ColorF(0.32f, 0.90f, 0.56f, 0.95f * alpha)
-                                : D2D1::ColorF(0.80f, 0.84f, 0.90f, 0.55f * alpha),
-                &statusBrush);
-            if (statusBrush) {
-                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rightLimit - 4.0f, cy), 3.2f, 3.2f), statusBrush.Get());
-            }
-        }
-
-        if (m_smallBoldFormat && textBrush) {
-            D2D1_RECT_F titleRect = D2D1::RectF(rect.left + 38.0f, rect.top, rightLimit - (m_petEnabled ? 24.0f : 14.0f), rect.bottom - 2.0f);
-            // 收起态优先展示实时歌词（带平滑淡入），无歌词时优雅回退至歌名
-            const std::wstring& displayTxt = !m_currentLyric.empty() ? m_currentLyric : media.title;
-            ComPtr<ID2D1SolidColorBrush> lyricBrush;
-            dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha * std::clamp(m_lyricFade.value, 0.0f, 1.0f)), &lyricBrush);
-            dc->DrawTextW(displayTxt.c_str(), static_cast<UINT32>(displayTxt.size()),
-                          m_smallBoldFormat.Get(), titleRect, lyricBrush ? lyricBrush.Get() : textBrush.Get());
-        }
-
-        // 收起态底部极细 2px 进度微光条（仅在播放器上报时间线时展示）
-        if (media.hasTimeline && media.durationSec > 0.0) {
-            float progress = std::clamp(static_cast<float>(m_ctx->Media().CurrentPositionSec() / media.durationSec), 0.0f, 1.0f);
-            float barL = rect.left + 16.0f;
-            float barR = rect.right - 16.0f;
-            float barY = rect.bottom - 2.5f;
-            ComPtr<ID2D1SolidColorBrush> trackB, fillB;
-            dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f * alpha), &trackB);
-            dc->CreateSolidColorBrush(D2D1::ColorF(0.45f, 0.85f, 1.0f, 0.92f * alpha), &fillB);
-            if (trackB) {
-                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(barL, barY, barR, barY + 2.0f), 1.0f, 1.0f), trackB.Get());
-            }
-            if (fillB && progress > 0.002f) {
-                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(barL, barY, barL + (barR - barL) * progress, barY + 2.0f), 1.0f, 1.0f), fillB.Get());
-            }
-        }
-    } else {
-        // 极简态：左侧视角跟随虚拟陪伴精灵（替代原呼吸灯）+ 简洁时间
-        if (m_petEnabled) {
-            DrawCompanionPet(dc, rect.left + 19.0f, cy, 8.5f, alpha);
-        } else {
-            ComPtr<ID2D1SolidColorBrush> glowBrush;
-            dc->CreateSolidColorBrush(D2D1::ColorF(0.48f, 0.82f, 1.0f, 0.88f * alpha), &glowBrush);
-            if (glowBrush) {
-                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rect.left + 18.0f, cy), 3.6f, 3.6f), glowBrush.Get());
-            }
-        }
-        if (m_smallBoldFormat && textBrush) {
-            D2D1_RECT_F timeRect = D2D1::RectF(rect.left + (m_petEnabled ? 35.0f : 30.0f), rect.top, rightLimit, rect.bottom);
-            dc->DrawTextW(m_compactTimeText.c_str(), static_cast<UINT32>(m_compactTimeText.size()),
-                          m_smallBoldFormat.Get(), timeRect, textBrush.Get());
-        }
-    }
-
-    if (m_hasBattery) {
-        DrawBatteryBadge(dc, rect.right - 10.0f, cy, alpha);
+        dc->SetTransform(prev);
     }
 }
 
-void IslandWindow::DrawExpandedContent(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float alpha) {
+void IslandWindow::DrawClipboardTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& body, float alpha) {
     using Microsoft::WRL::ComPtr;
+    const D2D1_RECT_F pauseBtn = D2D1::RectF(body.right - 108.0f, body.top, body.right - 50.0f, body.top + 20.0f);
+    const D2D1_RECT_F clearBtn = D2D1::RectF(body.right - 44.0f, body.top, body.right, body.top + 20.0f);
+    DrawActionPill(dc, pauseBtn, m_clipboard.IsPaused() ? L"已暂停" : L"监听中", m_microFmt.Get(),
+                   m_clipboard.IsPaused() ? D2D1::ColorF(kIosOrange.r, kIosOrange.g, kIosOrange.b, 0.22f) : D2D1::ColorF(kIosGreen.r, kIosGreen.g, kIosGreen.b, 0.20f),
+                   m_clipboard.IsPaused() ? kIosOrange : kIosGreen, alpha);
+    DrawActionPill(dc, clearBtn, L"清空", m_microFmt.Get(), D2D1::ColorF(1, 1, 1, 0.10f), D2D1::ColorF(1, 1, 1, 0.72f), alpha);
 
-    // 展开态液态玻璃统一使用高对比度纯白文字，确保亮/暗壁纸均锐利清晰
-    D2D1_COLOR_F primary = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha);
-    D2D1_COLOR_F muted = D2D1::ColorF(0.88f, 0.93f, 1.0f, 0.76f * alpha);
-
-    ComPtr<ID2D1SolidColorBrush> primaryBrush;
-    ComPtr<ID2D1SolidColorBrush> mutedBrush;
-    ComPtr<ID2D1SolidColorBrush> activeTabBg;
-    ComPtr<ID2D1SolidColorBrush> subtleBg;
-    dc->CreateSolidColorBrush(primary, &primaryBrush);
-    dc->CreateSolidColorBrush(muted, &mutedBrush);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f * alpha), &activeTabBg);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f * alpha), &subtleBg);
-
-    // 顶部页签栏：iOS 26 风格液态滑动胶囊轨道（光标放上去即跟随滑动，停住 140ms 自动丝滑切换界面）
-    static constexpr const wchar_t* kTabNames[6] = { L"总览", L"音乐", L"剪贴板", L"随手记", L"AI", L"邮件" };
-    const float railLeft = rect.left + 10.0f;
-    const float railTop = rect.top + 10.0f;
-    const float railRight = railLeft + 6.0f * 62.0f - 2.0f;
-    const float railBottom = rect.top + 40.0f;
-    {
-        ComPtr<ID2D1SolidColorBrush> railBg, railRim;
-        dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f * alpha), &railBg);
-        dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f * alpha), &railRim);
-        D2D1_ROUNDED_RECT railRR = D2D1::RoundedRect(D2D1::RectF(railLeft, railTop, railRight, railBottom), 15.0f, 15.0f);
-        if (railBg) {
-            dc->FillRoundedRectangle(railRR, railBg.Get());
-        }
-        if (railRim) {
-            dc->DrawRoundedRectangle(railRR, railRim.Get(), 0.9f);
-        }
-
-        // 光标跟随的液态折射滑动胶囊（带速度弹性拉伸）
-        float stretch = std::clamp(std::abs(m_tabPillX.velocity) * 0.008f, 0.0f, 7.0f);
-        float pillL = rect.left + 12.0f + m_tabPillX.value - stretch * 0.5f;
-        float pillR = pillL + 56.0f + stretch;
-        pillL = std::max(pillL, railLeft + 2.0f);
-        pillR = std::min(pillR, railRight - 2.0f);
-        D2D1_RECT_F pillRect = D2D1::RectF(pillL, rect.top + 12.0f, pillR, rect.top + 38.0f);
-        D2D1_ROUNDED_RECT pillRR = D2D1::RoundedRect(pillRect, 13.0f, 13.0f);
-
-        D2D1_GRADIENT_STOP pillStops[2]{
-            { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.28f * alpha) },
-            { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f * alpha) }
-        };
-        ComPtr<ID2D1GradientStopCollection> pillCol;
-        if (SUCCEEDED(dc->CreateGradientStopCollection(pillStops, 2, &pillCol))) {
-            ComPtr<ID2D1LinearGradientBrush> pillBr;
-            if (SUCCEEDED(dc->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(pillRect.left, pillRect.top),
-                                                        D2D1::Point2F(pillRect.left, pillRect.bottom)),
-                    pillCol.Get(), &pillBr))) {
-                dc->FillRoundedRectangle(pillRR, pillBr.Get());
-            }
-        }
-        D2D1_GRADIENT_STOP rimStops[3]{
-            { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.62f * alpha) },
-            { 0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f * alpha) },
-            { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.36f * alpha) }
-        };
-        ComPtr<ID2D1GradientStopCollection> rimCol;
-        if (SUCCEEDED(dc->CreateGradientStopCollection(rimStops, 3, &rimCol))) {
-            ComPtr<ID2D1LinearGradientBrush> rimBr;
-            if (SUCCEEDED(dc->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(pillRect.left, pillRect.top),
-                                                        D2D1::Point2F(pillRect.left, pillRect.bottom)),
-                    rimCol.Get(), &rimBr))) {
-                dc->DrawRoundedRectangle(pillRR, rimBr.Get(), 1.0f);
-            }
-        }
-    }
-
-    const int highlightTab = (m_hoveredTab >= 0) ? m_hoveredTab : static_cast<int>(m_activeTab);
-    for (int i = 0; i < 6; ++i) {
-        D2D1_RECT_F tabR = D2D1::RectF(rect.left + 12.0f + i * 62.0f, rect.top + 12.0f,
-                                       rect.left + 12.0f + i * 62.0f + 56.0f, rect.top + 38.0f);
-        bool isActive = (highlightTab == i);
-        if (m_centerSmallFormat) {
-            dc->DrawTextW(kTabNames[i], static_cast<UINT32>(wcslen(kTabNames[i])),
-                          m_centerSmallFormat.Get(), tabR, isActive ? primaryBrush.Get() : mutedBrush.Get());
-        }
-    }
-
-    // 展开态顶部栏右侧放置陪伴精灵（位于页签与「固定」按钮之间）
-    if (m_petEnabled) {
-        DrawCompanionPet(dc, rect.right - 92.0f, rect.top + 25.0f, 10.5f, alpha);
-    }
-
-    // 固定开关按钮（右上角）
-    D2D1_RECT_F pinR = D2D1::RectF(rect.right - 68.0f, rect.top + 12.0f, rect.right - 16.0f, rect.top + 38.0f);
-    if (m_pinned && activeTabBg) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(pinR, 12.0f, 12.0f), activeTabBg.Get());
-    } else if (PtInRectF(pinR, m_mouseDipX, m_mouseDipY) && subtleBg) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(pinR, 12.0f, 12.0f), subtleBg.Get());
-    }
-    const wchar_t* pinLabel = m_pinned ? L"已固定" : L"固定";
-    if (m_centerSmallFormat) {
-        dc->DrawTextW(pinLabel, static_cast<UINT32>(wcslen(pinLabel)),
-                      m_centerSmallFormat.Get(), pinR, m_pinned ? primaryBrush.Get() : mutedBrush.Get());
-    }
-
-    // 分隔线
-    ComPtr<ID2D1SolidColorBrush> divBrush;
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, (m_isLightTheme ? 0.25f : 0.12f) * alpha), &divBrush);
-    if (divBrush) {
-        dc->DrawLine(D2D1::Point2F(rect.left + 16.0f, rect.top + 45.0f),
-                     D2D1::Point2F(rect.right - 16.0f, rect.top + 45.0f),
-                     divBrush.Get(), 0.8f);
-    }
-
-    D2D1_RECT_F contentRect = D2D1::RectF(rect.left + 16.0f, rect.top + 50.0f, rect.right - 16.0f, rect.bottom - 32.0f);
-    const float tabAlpha = alpha * std::clamp(m_tabContentAlpha.value, 0.0f, 1.0f);
-    switch (m_activeTab) {
-    case Tab::Overview:
-        DrawOverviewTab(dc, contentRect, tabAlpha);
-        break;
-    case Tab::Music:
-        DrawMusicTab(dc, contentRect, tabAlpha);
-        break;
-    case Tab::Clipboard:
-        DrawClipboardTab(dc, contentRect, tabAlpha);
-        break;
-    case Tab::Notes:
-        DrawNotesTab(dc, contentRect, tabAlpha);
-        break;
-    case Tab::AiQuota:
-        DrawAiQuotaTab(dc, contentRect, tabAlpha);
-        break;
-    case Tab::Mail:
-        DrawMailTab(dc, contentRect, tabAlpha);
-        break;
-    }
-
-    // 底部微状态栏：日期星期 + 一键打开「控制中心」/「设置」快捷胶囊
-    if (divBrush) {
-        dc->DrawLine(D2D1::Point2F(rect.left + 16.0f, rect.bottom - 28.0f),
-                     D2D1::Point2F(rect.right - 16.0f, rect.bottom - 28.0f),
-                     divBrush.Get(), 0.7f);
-    }
-    if (m_smallFormat && mutedBrush) {
-        dc->DrawTextW(m_compactDateText.c_str(), static_cast<UINT32>(m_compactDateText.size()), m_smallFormat.Get(),
-                      D2D1::RectF(rect.left + 18.0f, rect.bottom - 26.0f, rect.left + 180.0f, rect.bottom - 4.0f), mutedBrush.Get());
-    }
-    D2D1_RECT_F ccQuick = D2D1::RectF(rect.right - 134.0f, rect.bottom - 24.0f, rect.right - 72.0f, rect.bottom - 6.0f);
-    D2D1_RECT_F setQuick = D2D1::RectF(rect.right - 66.0f, rect.bottom - 24.0f, rect.right - 16.0f, rect.bottom - 6.0f);
-    if (subtleBg && activeTabBg) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(ccQuick, 9.0f, 9.0f),
-                                 PtInRectF(ccQuick, m_mouseDipX, m_mouseDipY) ? activeTabBg.Get() : subtleBg.Get());
-        dc->FillRoundedRectangle(D2D1::RoundedRect(setQuick, 9.0f, 9.0f),
-                                 PtInRectF(setQuick, m_mouseDipX, m_mouseDipY) ? activeTabBg.Get() : subtleBg.Get());
-    }
-    if (m_centerSmallFormat && mutedBrush) {
-        dc->DrawTextW(L"控制中心", 4, m_centerSmallFormat.Get(), ccQuick, mutedBrush.Get());
-        dc->DrawTextW(L"设置", 2, m_centerSmallFormat.Get(), setQuick, mutedBrush.Get());
-    }
-}
-
-void IslandWindow::DrawOverviewTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& contentRect, float alpha) {
-    using Microsoft::WRL::ComPtr;
-    if (!m_ctx) {
-        return;
-    }
-
-    const float gap = 10.0f;
-    const float halfW = (contentRect.right - contentRect.left - gap) * 0.5f;
-    const float halfH = (contentRect.bottom - contentRect.top - gap) * 0.5f;
-
-    D2D1_RECT_F cPerf = D2D1::RectF(contentRect.left, contentRect.top, contentRect.left + halfW, contentRect.top + halfH);
-    D2D1_RECT_F cFocus = D2D1::RectF(cPerf.right + gap, contentRect.top, contentRect.right, contentRect.top + halfH);
-    D2D1_RECT_F cHydr = D2D1::RectF(contentRect.left, cPerf.bottom + gap, contentRect.left + halfW, contentRect.bottom);
-    D2D1_RECT_F cMedia = D2D1::RectF(cPerf.right + gap, cPerf.bottom + gap, contentRect.right, contentRect.bottom);
-
-    ComPtr<ID2D1SolidColorBrush> cardBg, cardRim, fgB, mutedB, cyanB, mintB, amberB, trackB, btnBg, btnHov;
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f * alpha), &cardBg);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f * alpha), &cardRim);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha), &fgB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.84f, 0.90f, 1.0f, 0.68f * alpha), &mutedB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.32f, 0.78f, 1.0f, 0.95f * alpha), &cyanB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.32f, 0.90f, 0.56f, 0.95f * alpha), &mintB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.64f, 0.28f, 0.96f * alpha), &amberB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f * alpha), &trackB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f * alpha), &btnBg);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.25f * alpha), &btnHov);
-
-    auto drawCard = [&](const D2D1_RECT_F& r) {
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, 14.0f, 14.0f);
-        if (cardBg) dc->FillRoundedRectangle(rr, cardBg.Get());
-        if (cardRim) dc->DrawRoundedRectangle(rr, cardRim.Get(), 0.85f);
-    };
-    drawCard(cPerf);
-    drawCard(cFocus);
-    drawCard(cHydr);
-    drawCard(cMedia);
-
-    // 1. 左上卡：实时系统性能（CPU / 内存双圆弧仪表）
-    auto drawRingGauge = [&](float cx, float cy, float r, float pct, ID2D1SolidColorBrush* col, const wchar_t* label) {
-        if (trackB) {
-            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), trackB.Get(), 3.6f);
-        }
-        float ratio = std::clamp(pct / 100.0f, 0.02f, 0.995f);
-        constexpr float kPi = 3.14159265f;
-        float startAng = -kPi * 0.5f;
-        float endAng = startAng + ratio * 2.0f * kPi;
-        ComPtr<ID2D1PathGeometry> arcG;
-        if (col && SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreatePathGeometry(&arcG))) {
-            ComPtr<ID2D1GeometrySink> sink;
-            if (SUCCEEDED(arcG->Open(&sink))) {
-                sink->BeginFigure(D2D1::Point2F(cx + std::cos(startAng) * r, cy + std::sin(startAng) * r), D2D1_FIGURE_BEGIN_HOLLOW);
-                sink->AddArc(D2D1::ArcSegment(
-                    D2D1::Point2F(cx + std::cos(endAng) * r, cy + std::sin(endAng) * r),
-                    D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                    ratio > 0.5f ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
-                sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                sink->Close();
-                dc->DrawGeometry(arcG.Get(), col, 3.6f);
-            }
-        }
-        wchar_t pbuf[16]{};
-        swprintf_s(pbuf, L"%d%%", static_cast<int>(std::lround(pct)));
-        if (m_centerSmallFormat && fgB) {
-            dc->DrawTextW(pbuf, static_cast<UINT32>(wcslen(pbuf)), m_centerSmallFormat.Get(),
-                          D2D1::RectF(cx - r, cy - 9.0f, cx + r, cy + 9.0f), fgB.Get());
-        }
-        if (m_centerSmallFormat && mutedB) {
-            dc->DrawTextW(label, static_cast<UINT32>(wcslen(label)), m_centerSmallFormat.Get(),
-                          D2D1::RectF(cx - 28.0f, cy + r + 4.0f, cx + 28.0f, cy + r + 20.0f), mutedB.Get());
-        }
-    };
-
-    if (m_smallBoldFormat && mutedB) {
-        dc->DrawTextW(L"系统性能", 4, m_smallBoldFormat.Get(), D2D1::RectF(cPerf.left + 12.0f, cPerf.top + 6.0f, cPerf.right - 10.0f, cPerf.top + 22.0f), mutedB.Get());
-    }
-    drawRingGauge(cPerf.left + 52.0f, cPerf.top + 52.0f, 22.0f, m_cpuPercent, cyanB.Get(), L"CPU");
-    drawRingGauge(cPerf.left + 126.0f, cPerf.top + 52.0f, 22.0f, m_ramPercent, mintB.Get(), L"内存");
-    if (m_smallFormat && mutedB && m_ramTotalGb > 0.1f) {
-        wchar_t rbuf[32]{};
-        swprintf_s(rbuf, L"%.1f/%.0fG", m_ramUsedGb, m_ramTotalGb);
-        dc->DrawTextW(rbuf, static_cast<UINT32>(wcslen(rbuf)), m_smallFormat.Get(),
-                      D2D1::RectF(cPerf.left + 168.0f, cPerf.top + 42.0f, cPerf.right - 8.0f, cPerf.top + 64.0f), mutedB.Get());
-    }
-
-    // 2. 右上卡：快捷番茄专注钟（差异化功能）
-    if (m_smallBoldFormat && mutedB) {
-        const wchar_t* ftitle = m_focusBreakMode ? L"短休倒计时" : L"番茄专注钟";
-        dc->DrawTextW(ftitle, static_cast<UINT32>(wcslen(ftitle)), m_smallBoldFormat.Get(),
-                      D2D1::RectF(cFocus.left + 12.0f, cFocus.top + 6.0f, cFocus.right - 12.0f, cFocus.top + 22.0f),
-                      m_focusRunning ? (m_focusBreakMode ? mintB.Get() : amberB.Get()) : mutedB.Get());
-    }
-    int fm = m_focusRemainSec / 60;
-    int fs = m_focusRemainSec % 60;
-    wchar_t tbuf[16]{};
-    swprintf_s(tbuf, L"%02d:%02d", fm, fs);
-    if (m_titleFormat && fgB) {
-        dc->DrawTextW(tbuf, static_cast<UINT32>(wcslen(tbuf)), m_titleFormat.Get(),
-                      D2D1::RectF(cFocus.left + 14.0f, cFocus.top + 26.0f, cFocus.left + 110.0f, cFocus.top + 56.0f), fgB.Get());
-    }
-    D2D1_RECT_F fStart = D2D1::RectF(cFocus.left + 12.0f, cFocus.bottom - 32.0f, cFocus.left + 90.0f, cFocus.bottom - 8.0f);
-    D2D1_RECT_F fReset = D2D1::RectF(cFocus.left + 96.0f, cFocus.bottom - 32.0f, cFocus.left + 154.0f, cFocus.bottom - 8.0f);
-    D2D1_RECT_F fMode = D2D1::RectF(cFocus.left + 160.0f, cFocus.bottom - 32.0f, cFocus.right - 10.0f, cFocus.bottom - 8.0f);
-    auto drawMiniBtn = [&](const D2D1_RECT_F& r, const wchar_t* txt, bool active) {
-        ID2D1SolidColorBrush* bg = active ? (m_focusBreakMode ? mintB.Get() : amberB.Get())
-                                          : (PtInRectF(r, m_mouseDipX, m_mouseDipY) ? btnHov.Get() : btnBg.Get());
-        if (bg) dc->FillRoundedRectangle(D2D1::RoundedRect(r, 9.0f, 9.0f), bg);
-        if (m_centerSmallFormat && fgB) dc->DrawTextW(txt, static_cast<UINT32>(wcslen(txt)), m_centerSmallFormat.Get(), r, fgB.Get());
-    };
-    drawMiniBtn(fStart, m_focusRunning ? L"暂停" : L"开始专注", m_focusRunning);
-    drawMiniBtn(fReset, L"重置", false);
-    drawMiniBtn(fMode, m_focusBreakMode ? L"切专注" : L"切休息", false);
-
-    // 3. 左下卡：今日活跃时长 + 3L 饮水进度（一键补水）
-    if (m_smallBoldFormat && mutedB) {
-        dc->DrawTextW(L"今日饮水 & 活跃", 9, m_smallBoldFormat.Get(),
-                      D2D1::RectF(cHydr.left + 12.0f, cHydr.top + 6.0f, cHydr.right - 10.0f, cHydr.top + 22.0f), mutedB.Get());
-    }
-    const int ml = m_hydration.CurrentMl();
-    const float hRatio = std::clamp(static_cast<float>(ml) / 3000.0f, 0.0f, 1.0f);
-    wchar_t hbuf[48]{};
-    swprintf_s(hbuf, L"%d / 3000 ml", ml);
-    if (m_smallBoldFormat && fgB) {
-        dc->DrawTextW(hbuf, static_cast<UINT32>(wcslen(hbuf)), m_smallBoldFormat.Get(),
-                      D2D1::RectF(cHydr.left + 12.0f, cHydr.top + 26.0f, cHydr.right - 68.0f, cHydr.top + 46.0f), fgB.Get());
-    }
-    D2D1_RECT_F barR = D2D1::RectF(cHydr.left + 12.0f, cHydr.top + 52.0f, cHydr.right - 74.0f, cHydr.top + 60.0f);
-    if (trackB) dc->FillRoundedRectangle(D2D1::RoundedRect(barR, 4.0f, 4.0f), trackB.Get());
-    if (cyanB && hRatio > 0.01f) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(barR.left, barR.top, barR.left + (barR.right - barR.left) * hRatio, barR.bottom), 4.0f, 4.0f), cyanB.Get());
-    }
-    D2D1_RECT_F sipQuick = D2D1::RectF(cHydr.right - 66.0f, cHydr.top + 30.0f, cHydr.right - 10.0f, cHydr.top + 62.0f);
-    drawMiniBtn(sipQuick, L"+1 口", false);
-    if (m_smallFormat && mutedB) {
-        uint64_t totalSec = m_ctx->ScreenTime().GetTodaySummary(1).totalSeconds;
-        wchar_t sbuf[48]{};
-        swprintf_s(sbuf, L"今日屏幕活跃：%llu 小时 %llu 分钟", totalSec / 3600ULL, (totalSec % 3600ULL) / 60ULL);
-        dc->DrawTextW(sbuf, static_cast<UINT32>(wcslen(sbuf)), m_smallFormat.Get(),
-                      D2D1::RectF(cHydr.left + 12.0f, cHydr.bottom - 24.0f, cHydr.right - 10.0f, cHydr.bottom - 6.0f), mutedB.Get());
-    }
-
-    // 4. 右下卡：快捷媒体播控
-    const MediaState& media = m_ctx->Media().State();
-    if (m_smallBoldFormat && mutedB) {
-        dc->DrawTextW(media.hasSession ? L"正在播放" : L"媒体播控", 4, m_smallBoldFormat.Get(),
-                      D2D1::RectF(cMedia.left + 12.0f, cMedia.top + 6.0f, cMedia.right - 10.0f, cMedia.top + 22.0f), mutedB.Get());
-    }
-    D2D1_RECT_F mCover = D2D1::RectF(cMedia.left + 12.0f, cMedia.top + 28.0f, cMedia.left + 58.0f, cMedia.top + 74.0f);
-    if (media.coverBitmap) {
-        dc->DrawBitmap(media.coverBitmap, mCover, alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-    } else if (trackB) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(mCover, 10.0f, 10.0f), trackB.Get());
-    }
-    std::wstring mTitle = media.hasSession ? (media.title.empty() ? L"未知曲目" : media.title) : L"暂无音乐播放";
-    if (m_smallBoldFormat && fgB) {
-        dc->DrawTextW(mTitle.c_str(), static_cast<UINT32>(mTitle.size()), m_smallBoldFormat.Get(),
-                      D2D1::RectF(cMedia.left + 68.0f, cMedia.top + 28.0f, cMedia.right - 10.0f, cMedia.top + 48.0f), fgB.Get());
-    }
-    D2D1_RECT_F mPrev = D2D1::RectF(cMedia.left + 68.0f, cMedia.bottom - 34.0f, cMedia.left + 106.0f, cMedia.bottom - 10.0f);
-    D2D1_RECT_F mPlay = D2D1::RectF(cMedia.left + 112.0f, cMedia.bottom - 34.0f, cMedia.left + 160.0f, cMedia.bottom - 10.0f);
-    D2D1_RECT_F mNext = D2D1::RectF(cMedia.left + 166.0f, cMedia.bottom - 34.0f, cMedia.left + 204.0f, cMedia.bottom - 10.0f);
-    drawMiniBtn(mPrev, L"⏮", false);
-    drawMiniBtn(mPlay, media.isPlaying ? L"⏸" : L"▶", media.isPlaying);
-    drawMiniBtn(mNext, L"⏭", false);
-}
-
-void IslandWindow::DrawMusicTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& contentRect, float alpha) {
-    using Microsoft::WRL::ComPtr;
-    const MediaState& media = m_ctx->Media().State();
-
-    D2D1_RECT_F coverR = D2D1::RectF(contentRect.left + 4.0f, contentRect.top + 16.0f,
-                                     contentRect.left + 112.0f, contentRect.top + 124.0f);
-    D2D1_ROUNDED_RECT coverRR = D2D1::RoundedRect(coverR, 16.0f, 16.0f);
-
-    if (media.coverBitmap) {
-        ComPtr<ID2D1RoundedRectangleGeometry> cg;
-        if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreateRoundedRectangleGeometry(coverRR, &cg))) {
-            ComPtr<ID2D1Layer> lyr;
-            if (SUCCEEDED(dc->CreateLayer(&lyr))) {
-                dc->PushLayer(D2D1::LayerParameters(coverR, cg.Get()), lyr.Get());
-                dc->DrawBitmap(media.coverBitmap, coverR, alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-                dc->PopLayer();
-            }
-        }
-    } else {
-        ComPtr<ID2D1SolidColorBrush> ph;
-        dc->CreateSolidColorBrush(
-            m_isLightTheme ? D2D1::ColorF(0.15f, 0.20f, 0.30f, 0.12f * alpha) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f * alpha),
-            &ph);
-        if (ph) {
-            dc->FillRoundedRectangle(coverRR, ph.Get());
-        }
-    }
-
-    D2D1_COLOR_F titleCol = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha);
-    D2D1_COLOR_F subCol = D2D1::ColorF(0.88f, 0.93f, 1.0f, 0.78f * alpha);
-
-    ComPtr<ID2D1SolidColorBrush> titleBrush;
-    ComPtr<ID2D1SolidColorBrush> subBrush;
-    dc->CreateSolidColorBrush(titleCol, &titleBrush);
-    dc->CreateSolidColorBrush(subCol, &subBrush);
-
-    if (m_titleFormat && titleBrush) {
-        D2D1_RECT_F tr = D2D1::RectF(contentRect.left + 128.0f, contentRect.top + 22.0f, contentRect.right, contentRect.top + 48.0f);
-        dc->DrawTextW(media.title.c_str(), static_cast<UINT32>(media.title.size()), m_titleFormat.Get(), tr, titleBrush.Get());
-    }
-    if (m_smallFormat && subBrush) {
-        D2D1_RECT_F ar = D2D1::RectF(contentRect.left + 128.0f, contentRect.top + 46.0f, contentRect.right, contentRect.top + 66.0f);
-        dc->DrawTextW(media.artist.c_str(), static_cast<UINT32>(media.artist.size()), m_smallFormat.Get(), ar, subBrush.Get());
-    }
-    // 展开页实时歌词行
-    if (!m_currentLyric.empty() && m_smallBoldFormat) {
-        ComPtr<ID2D1SolidColorBrush> lyricB;
-        dc->CreateSolidColorBrush(D2D1::ColorF(0.62f, 0.90f, 1.0f, 0.94f * alpha * std::clamp(m_lyricFade.value, 0.0f, 1.0f)), &lyricB);
-        if (lyricB) {
-            D2D1_RECT_F lr = D2D1::RectF(contentRect.left + 128.0f, contentRect.top + 68.0f, contentRect.right, contentRect.top + 88.0f);
-            dc->DrawTextW(m_currentLyric.c_str(), static_cast<UINT32>(m_currentLyric.size()), m_smallBoldFormat.Get(), lr, lyricB.Get());
-        }
-    }
-
-    // 播放控制按钮
-    ComPtr<ID2D1SolidColorBrush> btnBg;
-    ComPtr<ID2D1SolidColorBrush> hoverBg;
-    dc->CreateSolidColorBrush(
-        m_isLightTheme ? D2D1::ColorF(0.10f, 0.15f, 0.25f, 0.14f * alpha) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f * alpha),
-        &btnBg);
-    dc->CreateSolidColorBrush(
-        m_isLightTheme ? D2D1::ColorF(0.10f, 0.15f, 0.25f, 0.22f * alpha) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.28f * alpha),
-        &hoverBg);
-
-    auto drawTri = [&](D2D1_POINT_2F p1, D2D1_POINT_2F p2, D2D1_POINT_2F p3) {
-        ComPtr<ID2D1PathGeometry> geo;
-        if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreatePathGeometry(&geo))) {
-            ComPtr<ID2D1GeometrySink> sink;
-            if (SUCCEEDED(geo->Open(&sink))) {
-                sink->BeginFigure(p1, D2D1_FIGURE_BEGIN_FILLED);
-                sink->AddLine(p2);
-                sink->AddLine(p3);
-                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink->Close();
-                dc->FillGeometry(geo.Get(), media.hasSession ? titleBrush.Get() : subBrush.Get());
-            }
-        }
-    };
-
-    float btnY = contentRect.top + 96.0f;
-    D2D1_RECT_F btns[3] = {
-        D2D1::RectF(contentRect.left + 132.0f, btnY, contentRect.left + 168.0f, btnY + 36.0f),
-        D2D1::RectF(contentRect.left + 186.0f, btnY, contentRect.left + 222.0f, btnY + 36.0f),
-        D2D1::RectF(contentRect.left + 240.0f, btnY, contentRect.left + 276.0f, btnY + 36.0f)
-    };
-
-    for (int i = 0; i < 3; ++i) {
-        float cx = (btns[i].left + btns[i].right) * 0.5f;
-        float cy = (btns[i].top + btns[i].bottom) * 0.5f;
-        bool hov = PtInRectF(btns[i], m_mouseDipX, m_mouseDipY);
-        if (i == 1 && btnBg) {
-            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 18.0f, 18.0f), hov ? hoverBg.Get() : btnBg.Get());
-        } else if (hov && hoverBg) {
-            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 17.0f, 17.0f), hoverBg.Get());
-        }
-
-        ID2D1Brush* fg = media.hasSession ? static_cast<ID2D1Brush*>(titleBrush.Get())
-                                          : static_cast<ID2D1Brush*>(subBrush.Get());
-        if (!fg) {
-            continue;
-        }
-        if (i == 0) {
-            dc->FillRectangle(D2D1::RectF(cx - 7.0f, cy - 5.5f, cx - 5.0f, cy + 5.5f), fg);
-            drawTri(D2D1::Point2F(cx - 4.0f, cy), D2D1::Point2F(cx + 6.5f, cy - 6.0f), D2D1::Point2F(cx + 6.5f, cy + 6.0f));
-        } else if (i == 2) {
-            dc->FillRectangle(D2D1::RectF(cx + 5.0f, cy - 5.5f, cx + 7.0f, cy + 5.5f), fg);
-            drawTri(D2D1::Point2F(cx + 4.0f, cy), D2D1::Point2F(cx - 6.5f, cy - 6.0f), D2D1::Point2F(cx - 6.5f, cy + 6.0f));
-        } else {
-            if (media.isPlaying) {
-                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.0f, cy - 6.5f, cx - 1.6f, cy + 6.5f), 1.2f, 1.2f), fg);
-                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx + 1.6f, cy - 6.5f, cx + 5.0f, cy + 6.5f), 1.2f, 1.2f), fg);
-            } else {
-                drawTri(D2D1::Point2F(cx - 4.0f, cy - 7.0f), D2D1::Point2F(cx + 7.0f, cy), D2D1::Point2F(cx - 4.0f, cy + 7.0f));
-            }
-        }
-    }
-
-    // 底部可拖拽进度条（若播放器未上报时间线则优雅隐藏）
-    if (media.hasTimeline && media.durationSec > 0.0) {
-        double curSec = m_ctx->Media().CurrentPositionSec();
-        float ratio = std::clamp(static_cast<float>(curSec / media.durationSec), 0.0f, 1.0f);
-        D2D1_RECT_F bar = MusicSeekBarRect();
-        float cy = (bar.top + bar.bottom) * 0.5f;
-        float trackL = bar.left + 38.0f;
-        float trackR = bar.right - 38.0f;
-
-        auto fmtTime = [](double sec, wchar_t* buf, size_t n) {
-            int total = std::max(0, static_cast<int>(sec));
-            swprintf_s(buf, n, L"%d:%02d", total / 60, total % 60);
-        };
-        wchar_t curBuf[16]{}, durBuf[16]{};
-        fmtTime(curSec, curBuf, ARRAYSIZE(curBuf));
-        fmtTime(media.durationSec, durBuf, ARRAYSIZE(durBuf));
-
-        if (m_smallFormat && subBrush) {
-            dc->DrawTextW(curBuf, static_cast<UINT32>(wcslen(curBuf)), m_smallFormat.Get(),
-                          D2D1::RectF(bar.left, bar.top, trackL - 4.0f, bar.bottom), subBrush.Get());
-            dc->DrawTextW(durBuf, static_cast<UINT32>(wcslen(durBuf)), m_smallFormat.Get(),
-                          D2D1::RectF(trackR + 6.0f, bar.top, bar.right, bar.bottom), subBrush.Get());
-        }
-
-        ComPtr<ID2D1SolidColorBrush> trackB, fillB;
-        dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f * alpha), &trackB);
-        dc->CreateSolidColorBrush(D2D1::ColorF(0.45f, 0.85f, 1.0f, 0.94f * alpha), &fillB);
-        if (trackB) {
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(trackL, cy - 2.5f, trackR, cy + 2.5f), 2.5f, 2.5f), trackB.Get());
-        }
-        float knobX = trackL + (trackR - trackL) * ratio;
-        if (fillB) {
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(trackL, cy - 2.5f, std::max(knobX, trackL + 4.0f), cy + 2.5f), 2.5f, 2.5f), fillB.Get());
-        }
-        if (titleBrush) {
-            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, cy), 5.0f, 5.0f), titleBrush.Get());
-        }
-    }
-}
-
-void IslandWindow::DrawClipboardTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& contentRect, float alpha) {
-    using Microsoft::WRL::ComPtr;
-
-    // 顶部页签、剪贴板、随手记高对比文字色
-    D2D1_COLOR_F fg = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha);
-    D2D1_COLOR_F muted = D2D1::ColorF(0.88f, 0.93f, 1.0f, 0.74f * alpha);
-
-    ComPtr<ID2D1SolidColorBrush> fgBrush;
-    ComPtr<ID2D1SolidColorBrush> mutedBrush;
-    ComPtr<ID2D1SolidColorBrush> pillBrush;
-    ComPtr<ID2D1SolidColorBrush> hoverRowBrush;
-    ComPtr<ID2D1SolidColorBrush> toastBrush;
-    dc->CreateSolidColorBrush(fg, &fgBrush);
-    dc->CreateSolidColorBrush(muted, &mutedBrush);
-    dc->CreateSolidColorBrush(
-        m_isLightTheme ? D2D1::ColorF(0.10f, 0.16f, 0.28f, 0.10f * alpha) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f * alpha),
-        &pillBrush);
-    dc->CreateSolidColorBrush(
-        m_isLightTheme ? D2D1::ColorF(0.10f, 0.16f, 0.28f, 0.15f * alpha) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f * alpha),
-        &hoverRowBrush);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.32f, 0.88f, 0.58f, 0.95f * alpha), &toastBrush);
-
-    // 顶部操作栏：暂停记录 + 清空 + Toast 提示
-    D2D1_RECT_F pauseR = D2D1::RectF(contentRect.left, contentRect.top, contentRect.left + 74.0f, contentRect.top + 24.0f);
-    D2D1_RECT_F clearR = D2D1::RectF(contentRect.left + 82.0f, contentRect.top, contentRect.left + 134.0f, contentRect.top + 24.0f);
-
-    if (pillBrush) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(pauseR, 8.0f, 8.0f), pillBrush.Get());
-        dc->FillRoundedRectangle(D2D1::RoundedRect(clearR, 8.0f, 8.0f), pillBrush.Get());
-    }
-    if (m_centerSmallFormat) {
-        const wchar_t* pTxt = m_clipboard.IsPaused() ? L"恢复记录" : L"暂停记录";
-        dc->DrawTextW(pTxt, static_cast<UINT32>(wcslen(pTxt)), m_centerSmallFormat.Get(), pauseR, fgBrush.Get());
-        dc->DrawTextW(L"清空", 2, m_centerSmallFormat.Get(), clearR, mutedBrush.Get());
-    }
-    if (!m_toastText.empty() && m_smallBoldFormat && toastBrush) {
-        D2D1_RECT_F tr = D2D1::RectF(contentRect.left + 146.0f, contentRect.top, contentRect.right, contentRect.top + 24.0f);
-        dc->DrawTextW(m_toastText.c_str(), static_cast<UINT32>(m_toastText.size()), m_smallBoldFormat.Get(), tr, toastBrush.Get());
-    }
+    ComPtr<ID2D1SolidColorBrush> whiteBr, subBr;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.94f * alpha), &whiteBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.52f * alpha), &subBr);
 
     const auto& items = m_clipboard.Items();
+    if (subBr && m_subFmt) {
+        wchar_t hdr[48]{};
+        swprintf_s(hdr, L"剪贴板历史（%zu 条 · 点击复制）", items.size());
+        dc->DrawTextW(hdr, static_cast<UINT32>(wcslen(hdr)), m_subFmt.Get(), D2D1::RectF(body.left + 2.0f, body.top, body.right - 114.0f, body.top + 20.0f), subBr.Get());
+    }
+
     if (items.empty()) {
-        if (m_centerSmallFormat && mutedBrush) {
-            D2D1_RECT_F emptyR = D2D1::RectF(contentRect.left, contentRect.top + 40.0f, contentRect.right, contentRect.bottom);
-            const wchar_t* emptyMsg = L"暂无剪贴板记录，复制任意文本即可自动收录";
-            dc->DrawTextW(emptyMsg, static_cast<UINT32>(wcslen(emptyMsg)), m_centerSmallFormat.Get(), emptyR, mutedBrush.Get());
+        if (subBr && m_centerSubFmt) {
+            dc->DrawTextW(L"暂无剪贴板记录，复制任意文本或验证码自动收录", 21, m_centerSubFmt.Get(),
+                          D2D1::RectF(body.left, body.top + 32.0f, body.right, body.bottom), subBr.Get());
         }
         return;
     }
 
     constexpr int kVisibleRows = 4;
-    constexpr float kRowH = 32.0f;
-    int maxScroll = std::max(0, static_cast<int>(items.size()) - kVisibleRows);
+    const int maxScroll = std::max(0, static_cast<int>(items.size()) - kVisibleRows);
     m_clipScroll = std::clamp(m_clipScroll, 0, maxScroll);
 
-    for (int row = 0; row < kVisibleRows; ++row) {
-        size_t idx = static_cast<size_t>(m_clipScroll + row);
-        if (idx >= items.size()) {
-            break;
-        }
-        float y = contentRect.top + 32.0f + row * (kRowH + 4.0f);
-        D2D1_RECT_F rowR = D2D1::RectF(contentRect.left, y, contentRect.right, y + kRowH);
-        D2D1_RECT_F delR = D2D1::RectF(rowR.right - 26.0f, y + 4.0f, rowR.right - 4.0f, y + kRowH - 4.0f);
+    const float rowH = 31.0f, gap = 5.0f;
+    float y = body.top + 26.0f;
+    for (int i = 0; i < kVisibleRows && (m_clipScroll + i) < static_cast<int>(items.size()); ++i) {
+        const size_t idx = static_cast<size_t>(m_clipScroll + i);
+        const D2D1_RECT_F rowR = D2D1::RectF(body.left, y, body.right, y + rowH);
+        const std::wstring otp = ExtractOtpCode(items[idx]);
+        DrawBentoCard(dc, rowR, 10.0f, alpha, !otp.empty());
 
-        bool hov = PtInRectF(rowR, m_mouseDipX, m_mouseDipY);
-        if (hov && hoverRowBrush) {
-            dc->FillRoundedRectangle(D2D1::RoundedRect(rowR, 8.0f, 8.0f), hoverRowBrush.Get());
-        } else if (pillBrush) {
-            dc->FillRoundedRectangle(D2D1::RoundedRect(rowR, 8.0f, 8.0f), pillBrush.Get());
+        float textLeft = rowR.left + 10.0f;
+        if (!otp.empty()) {
+            DrawActionPill(dc, D2D1::RectF(textLeft, y + 6.0f, textLeft + 38.0f, y + rowH - 6.0f),
+                           L"OTP", m_microFmt.Get(), D2D1::ColorF(kIosGreen.r, kIosGreen.g, kIosGreen.b, 0.24f), kIosGreen, alpha);
+            textLeft += 44.0f;
         }
-
-        std::wstring line = FlattenSingleLine(items[idx]);
-        if (m_smallFormat && fgBrush) {
-            D2D1_RECT_F textR = D2D1::RectF(rowR.left + 10.0f, rowR.top, delR.left - 4.0f, rowR.bottom);
-            dc->DrawTextW(line.c_str(), static_cast<UINT32>(line.size()), m_smallFormat.Get(), textR, fgBrush.Get());
+        const std::wstring line = FlattenOneLine(items[idx], 56);
+        if (whiteBr && m_bodyFmt) {
+            dc->DrawTextW(line.c_str(), static_cast<UINT32>(line.size()), m_bodyFmt.Get(),
+                          D2D1::RectF(textLeft, y, rowR.right - 34.0f, y + rowH), whiteBr.Get());
         }
-        if (m_centerSmallFormat && mutedBrush) {
-            dc->DrawTextW(L"×", 1, m_centerSmallFormat.Get(), delR,
-                          PtInRectF(delR, m_mouseDipX, m_mouseDipY) ? fgBrush.Get() : mutedBrush.Get());
-        }
+        DrawActionPill(dc, D2D1::RectF(rowR.right - 26.0f, y + 6.0f, rowR.right - 6.0f, y + rowH - 6.0f),
+                       L"×", m_microFmt.Get(), D2D1::ColorF(1, 1, 1, 0.08f), D2D1::ColorF(1, 1, 1, 0.65f), alpha);
+        y += rowH + gap;
     }
 }
 
-void IslandWindow::DrawNotesTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& contentRect, float alpha) {
+void IslandWindow::DrawNotesTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& body, float alpha) {
     using Microsoft::WRL::ComPtr;
+    const D2D1_RECT_F addFromClipBtn = D2D1::RectF(body.right - 116.0f, body.top, body.right, body.top + 20.0f);
+    DrawActionPill(dc, addFromClipBtn, L"+ 从剪贴板添加", m_microFmt.Get(),
+                   D2D1::ColorF(kIosBlue.r, kIosBlue.g, kIosBlue.b, 0.24f), kIosBlue, alpha);
 
-    D2D1_COLOR_F fg = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha);
-    D2D1_COLOR_F muted = D2D1::ColorF(0.88f, 0.93f, 1.0f, 0.72f * alpha);
-
-    ComPtr<ID2D1SolidColorBrush> fgBrush;
-    ComPtr<ID2D1SolidColorBrush> mutedBrush;
-    ComPtr<ID2D1SolidColorBrush> boxBrush;
-    ComPtr<ID2D1SolidColorBrush> borderBrush;
-    ComPtr<ID2D1SolidColorBrush> accentBrush;
-    dc->CreateSolidColorBrush(fg, &fgBrush);
-    dc->CreateSolidColorBrush(muted, &mutedBrush);
-    dc->CreateSolidColorBrush(
-        m_isLightTheme ? D2D1::ColorF(0.10f, 0.16f, 0.28f, 0.10f * alpha) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f * alpha),
-        &boxBrush);
-    dc->CreateSolidColorBrush(
-        m_inputFocused ? D2D1::ColorF(0.45f, 0.78f, 1.0f, 0.85f * alpha)
-                       : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f * alpha),
-        &borderBrush);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.35f, 0.86f, 0.58f, 0.92f * alpha), &accentBrush);
-
-    // 顶部输入框 + 添加按钮
-    D2D1_RECT_F inputR = D2D1::RectF(contentRect.left, contentRect.top, contentRect.right - 40.0f, contentRect.top + 30.0f);
-    D2D1_RECT_F addR = D2D1::RectF(contentRect.right - 34.0f, contentRect.top, contentRect.right, contentRect.top + 30.0f);
-
-    if (boxBrush) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(inputR, 9.0f, 9.0f), boxBrush.Get());
-        dc->FillRoundedRectangle(D2D1::RoundedRect(addR, 9.0f, 9.0f), boxBrush.Get());
-    }
-    if (borderBrush) {
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(inputR, 9.0f, 9.0f), borderBrush.Get(), m_inputFocused ? 1.3f : 0.8f);
-    }
-
-    if (m_smallFormat) {
-        D2D1_RECT_F textR = D2D1::RectF(inputR.left + 10.0f, inputR.top, inputR.right - 8.0f, inputR.bottom);
-        if (m_noteInput.empty() && !m_inputFocused) {
-            const wchar_t* ph = L"点击输入随手记 / 待办，按 Enter 添加...";
-            dc->DrawTextW(ph, static_cast<UINT32>(wcslen(ph)), m_smallFormat.Get(), textR, mutedBrush.Get());
-        } else {
-            std::wstring display = m_noteInput;
-            if (m_inputFocused) {
-                display.push_back(L'|');
-            }
-            dc->DrawTextW(display.c_str(), static_cast<UINT32>(display.size()), m_smallFormat.Get(), textR, fgBrush.Get());
-        }
-    }
-    if (m_centerSmallFormat && fgBrush) {
-        dc->DrawTextW(L"+", 1, m_centerSmallFormat.Get(), addR, fgBrush.Get());
-    }
+    ComPtr<ID2D1SolidColorBrush> whiteBr, subBr, doneBr;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.94f * alpha), &whiteBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.50f * alpha), &subBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(kIosGreen.r, kIosGreen.g, kIosGreen.b, alpha), &doneBr);
 
     const auto& items = m_notes.Items();
+    if (subBr && m_subFmt) {
+        wchar_t hdr[48]{};
+        swprintf_s(hdr, L"待办与随手记（%zu 项 · 点击勾选）", items.size());
+        dc->DrawTextW(hdr, static_cast<UINT32>(wcslen(hdr)), m_subFmt.Get(), D2D1::RectF(body.left + 2.0f, body.top, body.right - 122.0f, body.top + 20.0f), subBr.Get());
+    }
+
     if (items.empty()) {
-        if (m_centerSmallFormat && mutedBrush) {
-            D2D1_RECT_F emptyR = D2D1::RectF(contentRect.left, contentRect.top + 42.0f, contentRect.right, contentRect.bottom);
-            const wchar_t* emptyMsg = L"暂无便签条目";
-            dc->DrawTextW(emptyMsg, static_cast<UINT32>(wcslen(emptyMsg)), m_centerSmallFormat.Get(), emptyR, mutedBrush.Get());
+        if (subBr && m_centerSubFmt) {
+            dc->DrawTextW(L"暂无待办，复制一句话后点击右上角「+ 从剪贴板添加」", 26, m_centerSubFmt.Get(),
+                          D2D1::RectF(body.left, body.top + 32.0f, body.right, body.bottom), subBr.Get());
         }
         return;
     }
 
     constexpr int kVisibleRows = 4;
-    constexpr float kRowH = 30.0f;
-    int maxScroll = std::max(0, static_cast<int>(items.size()) - kVisibleRows);
+    const int maxScroll = std::max(0, static_cast<int>(items.size()) - kVisibleRows);
     m_noteScroll = std::clamp(m_noteScroll, 0, maxScroll);
 
-    for (int row = 0; row < kVisibleRows; ++row) {
-        size_t idx = static_cast<size_t>(m_noteScroll + row);
-        if (idx >= items.size()) {
-            break;
-        }
-        float y = contentRect.top + 38.0f + row * (kRowH + 4.0f);
-        D2D1_RECT_F rowR = D2D1::RectF(contentRect.left, y, contentRect.right, y + kRowH);
-        D2D1_RECT_F delR = D2D1::RectF(rowR.right - 26.0f, y + 3.0f, rowR.right - 4.0f, y + kRowH - 3.0f);
+    const float rowH = 31.0f, gap = 5.0f;
+    float y = body.top + 26.0f;
+    for (int i = 0; i < kVisibleRows && (m_noteScroll + i) < static_cast<int>(items.size()); ++i) {
+        const size_t idx = static_cast<size_t>(m_noteScroll + i);
+        const auto& n = items[idx];
+        const D2D1_RECT_F rowR = D2D1::RectF(body.left, y, body.right, y + rowH);
+        DrawBentoCard(dc, rowR, 10.0f, alpha);
 
-        if (boxBrush) {
-            dc->FillRoundedRectangle(D2D1::RoundedRect(rowR, 8.0f, 8.0f), boxBrush.Get());
-        }
-
-        // 勾选圆圈
-        float checkX = rowR.left + 15.0f;
-        float checkY = (rowR.top + rowR.bottom) * 0.5f;
-        if (items[idx].done && accentBrush) {
-            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(checkX, checkY), 6.0f, 6.0f), accentBrush.Get());
-        } else if (mutedBrush) {
-            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(checkX, checkY), 5.5f, 5.5f), mutedBrush.Get(), 1.2f);
+        const float cy = y + rowH * 0.5f;
+        if (n.done && doneBr) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rowR.left + 16.0f, cy), 6.0f, 6.0f), doneBr.Get());
+        } else if (subBr) {
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rowR.left + 16.0f, cy), 6.0f, 6.0f), subBr.Get(), 1.2f);
         }
 
-        if (m_smallFormat) {
-            D2D1_RECT_F textR = D2D1::RectF(rowR.left + 28.0f, rowR.top, delR.left - 4.0f, rowR.bottom);
-            dc->DrawTextW(items[idx].text.c_str(), static_cast<UINT32>(items[idx].text.size()),
-                          m_smallFormat.Get(), textR, items[idx].done ? mutedBrush.Get() : fgBrush.Get());
-            if (items[idx].done && mutedBrush) {
-                float strikeW = std::min(static_cast<float>(items[idx].text.size()) * 11.0f, textR.right - textR.left);
-                dc->DrawLine(D2D1::Point2F(textR.left, checkY), D2D1::Point2F(textR.left + strikeW, checkY), mutedBrush.Get(), 1.0f);
-            }
+        const std::wstring line = FlattenOneLine(n.text, 56);
+        if (m_bodyFmt && (n.done ? subBr : whiteBr)) {
+            dc->DrawTextW(line.c_str(), static_cast<UINT32>(line.size()), m_bodyFmt.Get(),
+                          D2D1::RectF(rowR.left + 30.0f, y, rowR.right - 34.0f, y + rowH), n.done ? subBr.Get() : whiteBr.Get());
         }
-        if (m_centerSmallFormat && mutedBrush) {
-            dc->DrawTextW(L"×", 1, m_centerSmallFormat.Get(), delR,
-                          PtInRectF(delR, m_mouseDipX, m_mouseDipY) ? fgBrush.Get() : mutedBrush.Get());
-        }
+        DrawActionPill(dc, D2D1::RectF(rowR.right - 26.0f, y + 6.0f, rowR.right - 6.0f, y + rowH - 6.0f),
+                       L"×", m_microFmt.Get(), D2D1::ColorF(1, 1, 1, 0.08f), D2D1::ColorF(1, 1, 1, 0.65f), alpha);
+        y += rowH + gap;
     }
 }
 
-void IslandWindow::DrawStatsAndHydrationTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& contentRect, float alpha) {
+void IslandWindow::DrawAiQuotaTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& body, float alpha) {
     using Microsoft::WRL::ComPtr;
-    if (!m_ctx) {
+    const D2D1_RECT_F addBtn = D2D1::RectF(body.right - 108.0f, body.top, body.right - 28.0f, body.top + 22.0f);
+    const D2D1_RECT_F refreshBtn = D2D1::RectF(body.right - 22.0f, body.top, body.right, body.top + 22.0f);
+    DrawActionPill(dc, addBtn, L"+ 添加账号", m_microFmt.Get(),
+                   D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f), D2D1::ColorF(0.039f, 0.039f, 0.047f, 1.0f), alpha);
+    DrawActionPill(dc, refreshBtn, m_iconFmt ? L"\uE72C" : L"↻", m_iconFmt ? m_iconFmt.Get() : m_microFmt.Get(),
+                   D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f), D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.85f), alpha);
+
+    ComPtr<ID2D1SolidColorBrush> whiteBr, subBr, dimBr, trackBr;
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.96f, 0.97f, alpha), &whiteBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.62f * alpha), &subBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.38f * alpha), &dimBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f * alpha), &trackBr);
+
+    const auto snaps = m_ctx->Quota().Snapshots();
+    if (subBr && m_subFmt) {
+        wchar_t hdr[48]{};
+        swprintf_s(hdr, L"AI 账号与额度（%zu 个）", snaps.size());
+        dc->DrawTextW(hdr, static_cast<UINT32>(wcslen(hdr)), m_subFmt.Get(),
+                      D2D1::RectF(body.left + 2.0f, body.top, body.right - 116.0f, body.top + 22.0f), subBr.Get());
+    }
+
+    if (snaps.empty()) {
+        if (subBr && m_centerSubFmt) {
+            dc->DrawTextW(L"支持 DeepSeek / OpenRouter / 硅基流动 / OneAPI 实时余额及订阅周期追踪", 42,
+                          m_centerSubFmt.Get(), D2D1::RectF(body.left, body.top + 38.0f, body.right, body.top + 68.0f), subBr.Get());
+        }
+        const D2D1_RECT_F emptyAddBtn = D2D1::RectF((body.left + body.right) * 0.5f - 66.0f, body.top + 80.0f,
+                                                    (body.left + body.right) * 0.5f + 66.0f, body.top + 108.0f);
+        DrawActionPill(dc, emptyAddBtn, L"+ 添加 AI 账号", m_microFmt.Get(),
+                       D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f), D2D1::ColorF(0.039f, 0.039f, 0.047f, 1.0f), alpha);
         return;
     }
 
-    ComPtr<ID2D1SolidColorBrush> fgB, mutedB, cardB, accentB, aquaB, aquaGlowB, okB;
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha), &fgB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.86f, 0.92f, 1.0f, 0.72f * alpha), &mutedB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f * alpha), &cardB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.38f, 0.76f, 1.0f, 0.88f * alpha), &accentB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.24f, 0.82f, 0.98f, 0.86f * alpha), &aquaB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.55f, 0.95f, 1.0f, 0.42f * alpha), &aquaGlowB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.32f, 0.92f, 0.58f, 0.95f * alpha), &okB);
-
-    float splitX = contentRect.left + (contentRect.right - contentRect.left) * 0.54f;
-
-    // ── 左栏：今日屏幕使用时间（零轮询事件驱动统计）──
-    auto fmtDur = [](uint64_t sec, wchar_t* buf, size_t n) {
-        uint64_t h = sec / 3600;
-        uint64_t m = (sec % 3600) / 60;
-        if (h > 0) {
-            swprintf_s(buf, n, L"%lluh %llum", static_cast<unsigned long long>(h), static_cast<unsigned long long>(m));
-        } else if (m > 0) {
-            swprintf_s(buf, n, L"%llum", static_cast<unsigned long long>(m));
-        } else {
-            swprintf_s(buf, n, L"%llus", static_cast<unsigned long long>(sec));
-        }
-    };
-
-    ScreenTimeSummary st = m_ctx->ScreenTime().GetTodaySummary(5);
-    wchar_t totalBuf[32]{};
-    fmtDur(st.totalSeconds, totalBuf, ARRAYSIZE(totalBuf));
-    std::wstring stHeader = L"今日屏幕  " + std::wstring(totalBuf);
-    if (m_smallBoldFormat && fgB) {
-        dc->DrawTextW(stHeader.c_str(), static_cast<UINT32>(stHeader.size()), m_smallBoldFormat.Get(),
-                      D2D1::RectF(contentRect.left, contentRect.top, splitX - 10.0f, contentRect.top + 22.0f), fgB.Get());
-    }
-
-    if (st.topApps.empty()) {
-        if (m_smallFormat && mutedB) {
-            const wchar_t* tip = L"切换应用后自动记录耗时";
-            dc->DrawTextW(tip, static_cast<UINT32>(wcslen(tip)), m_smallFormat.Get(),
-                          D2D1::RectF(contentRect.left, contentRect.top + 48.0f, splitX - 10.0f, contentRect.top + 72.0f), mutedB.Get());
-        }
-    } else {
-        uint64_t maxSec = std::max<uint64_t>(st.topApps[0].seconds, 1);
-        for (size_t i = 0; i < st.topApps.size() && i < 5; ++i) {
-            float y = contentRect.top + 28.0f + static_cast<float>(i) * 32.0f;
-            float rowR = splitX - 12.0f;
-            wchar_t durBuf[24]{};
-            fmtDur(st.topApps[i].seconds, durBuf, ARRAYSIZE(durBuf));
-
-            if (m_smallFormat && fgB && mutedB) {
-                dc->DrawTextW(st.topApps[i].appName.c_str(), static_cast<UINT32>(st.topApps[i].appName.size()),
-                              m_smallFormat.Get(), D2D1::RectF(contentRect.left, y, rowR - 46.0f, y + 18.0f), fgB.Get());
-                dc->DrawTextW(durBuf, static_cast<UINT32>(wcslen(durBuf)),
-                              m_smallFormat.Get(), D2D1::RectF(rowR - 44.0f, y, rowR, y + 18.0f), mutedB.Get());
-            }
-            // 横向液态胶囊进度条
-            D2D1_RECT_F track = D2D1::RectF(contentRect.left, y + 20.0f, rowR, y + 25.0f);
-            if (cardB) {
-                dc->FillRoundedRectangle(D2D1::RoundedRect(track, 2.5f, 2.5f), cardB.Get());
-            }
-            float ratio = std::clamp(static_cast<float>(st.topApps[i].seconds) / static_cast<float>(maxSec), 0.06f, 1.0f);
-            if (accentB) {
-                dc->FillRoundedRectangle(
-                    D2D1::RoundedRect(D2D1::RectF(track.left, track.top, track.left + (track.right - track.left) * ratio, track.bottom), 2.5f, 2.5f),
-                    accentB.Get());
-            }
-        }
-    }
-
-    // 中间微弱竖线分隔
-    if (cardB) {
-        dc->DrawLine(D2D1::Point2F(splitX, contentRect.top + 4.0f),
-                     D2D1::Point2F(splitX, contentRect.bottom - 4.0f), cardB.Get(), 0.8f);
-    }
-
-    // ── 右栏：每日 3L「喝大水」极简打卡（双液态玻璃水桶 + 阻尼弹簧液面）──
-    m_hydration.EnsureToday();
-    float rightL = splitX + 14.0f;
-    float rightR = contentRect.right;
-
-    wchar_t hydroBuf[48]{};
-    swprintf_s(hydroBuf, L"喝大水  %d / %d ml", m_hydration.CurrentMl(), HydrationStore::kDailyGoalMl);
-    if (m_smallBoldFormat && fgB) {
-        dc->DrawTextW(hydroBuf, static_cast<UINT32>(wcslen(hydroBuf)), m_smallBoldFormat.Get(),
-                      D2D1::RectF(rightL, contentRect.top, rightR, contentRect.top + 22.0f), fgB.Get());
-    }
-
-    // 绘制两只精致的液态玻璃水桶（桶1: 0~1500ml, 桶2: 1500~3000ml）
-    auto drawBucket = [&](float x, float fill01, const wchar_t* label) {
-        constexpr float bw = 64.0f;
-        constexpr float bh = 104.0f;
-        float topY = contentRect.top + 30.0f;
-        D2D1_RECT_F bRect = D2D1::RectF(x, topY, x + bw, topY + bh);
-        D2D1_ROUNDED_RECT bRR = D2D1::RoundedRect(bRect, 14.0f, 14.0f);
-
-        if (cardB) {
-            dc->FillRoundedRectangle(bRR, cardB.Get());
-        }
-
-        float f = std::clamp(fill01, 0.0f, 1.0f);
-        if (f > 0.01f && aquaB) {
-            ComPtr<ID2D1RoundedRectangleGeometry> cg;
-            if (SUCCEEDED(m_ctx->Graphics().D2DFactory()->CreateRoundedRectangleGeometry(bRR, &cg))) {
-                ComPtr<ID2D1Layer> lyr;
-                if (SUCCEEDED(dc->CreateLayer(&lyr))) {
-                    dc->PushLayer(D2D1::LayerParameters(bRect, cg.Get()), lyr.Get());
-                    float waterTop = bRect.bottom - bh * f;
-                    dc->FillRectangle(D2D1::RectF(bRect.left, waterTop, bRect.right, bRect.bottom), aquaB.Get());
-                    // 液面高光弧线
-                    if (aquaGlowB) {
-                        dc->FillRectangle(D2D1::RectF(bRect.left, waterTop, bRect.right, waterTop + 3.0f), aquaGlowB.Get());
-                    }
-                    dc->PopLayer();
-                }
-            }
-        }
-
-        // 桶身玻璃高光描边（满桶点亮微光绿边）
-        bool full = (f >= 0.995f);
-        ComPtr<ID2D1SolidColorBrush> rimB;
-        dc->CreateSolidColorBrush(
-            full ? D2D1::ColorF(0.35f, 0.95f, 0.65f, 0.85f * alpha)
-                 : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.35f * alpha),
-            &rimB);
-        if (rimB) {
-            dc->DrawRoundedRectangle(bRR, rimB.Get(), full ? 1.5f : 1.0f);
-        }
-
-        if (m_centerSmallFormat) {
-            const wchar_t* tag = full ? L"✓ 1.5L" : label;
-            dc->DrawTextW(tag, static_cast<UINT32>(wcslen(tag)), m_centerSmallFormat.Get(),
-                          D2D1::RectF(bRect.left, bRect.bottom - 26.0f, bRect.right, bRect.bottom - 4.0f),
-                          full ? okB.Get() : fgB.Get());
-        }
-    };
-
-    float bucketAreaW = rightR - rightL;
-    float gap = 14.0f;
-    float startX = rightL + std::max(0.0f, (bucketAreaW - (64.0f * 2.0f + gap)) * 0.5f);
-    drawBucket(startX, m_bucket1Fill.value, L"桶 1");
-    drawBucket(startX + 64.0f + gap, m_bucket2Fill.value, L"桶 2");
-
-    // 底部操作按钮：+150ml 喝一口 + -150 撤销
-    float btnTop = contentRect.bottom - 34.0f;
-    D2D1_RECT_F sipBtn = D2D1::RectF(rightL, btnTop, rightR - 50.0f, contentRect.bottom - 4.0f);
-    D2D1_RECT_F undoBtn = D2D1::RectF(rightR - 44.0f, btnTop, rightR, contentRect.bottom - 4.0f);
-
-    if (aquaB) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(sipBtn, 11.0f, 11.0f),
-                                 PtInRectF(sipBtn, m_mouseDipX, m_mouseDipY) ? aquaGlowB.Get() : aquaB.Get());
-    }
-    if (cardB) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(undoBtn, 11.0f, 11.0f), cardB.Get());
-    }
-    if (m_centerSmallFormat && fgB && mutedB) {
-        const wchar_t* sipTxt = L"+150ml 喝一口";
-        dc->DrawTextW(sipTxt, static_cast<UINT32>(wcslen(sipTxt)), m_centerSmallFormat.Get(), sipBtn, fgB.Get());
-        dc->DrawTextW(L"-150", 4, m_centerSmallFormat.Get(), undoBtn, mutedB.Get());
-    }
-}
-
-void IslandWindow::DrawAiQuotaTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& contentRect, float alpha) {
-    using Microsoft::WRL::ComPtr;
-    if (!m_ctx) {
-        return;
-    }
-
-    ComPtr<ID2D1SolidColorBrush> fgB, mutedB, cardB, accentB, warnB;
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha), &fgB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.86f, 0.92f, 1.0f, 0.72f * alpha), &mutedB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f * alpha), &cardB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.36f, 0.78f, 1.0f, 0.90f * alpha), &accentB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.98f, 0.56f, 0.34f, 0.94f * alpha), &warnB);
-
-    D2D1_RECT_F refreshBtn = D2D1::RectF(contentRect.left, contentRect.top, contentRect.left + 68.0f, contentRect.top + 24.0f);
-    D2D1_RECT_F manageBtn = D2D1::RectF(contentRect.left + 76.0f, contentRect.top, contentRect.left + 152.0f, contentRect.top + 24.0f);
-    if (cardB) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(refreshBtn, 8.0f, 8.0f), cardB.Get());
-        dc->FillRoundedRectangle(D2D1::RoundedRect(manageBtn, 8.0f, 8.0f), cardB.Get());
-    }
-    if (m_centerSmallFormat && fgB && mutedB) {
-        dc->DrawTextW(L"立即刷新", 4, m_centerSmallFormat.Get(), refreshBtn, fgB.Get());
-        dc->DrawTextW(L"添加账号", 4, m_centerSmallFormat.Get(), manageBtn, mutedB.Get());
-    }
-
-    auto list = m_ctx->Quota().Snapshots();
-    if (list.empty()) {
-        if (m_centerSmallFormat && mutedB) {
-            const wchar_t* msg = L"未配置 AI 账号（0 后台网络开销），点击「添加账号」或前往设置中心绑定";
-            dc->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), m_centerSmallFormat.Get(),
-                          D2D1::RectF(contentRect.left, contentRect.top + 54.0f, contentRect.right, contentRect.bottom), mutedB.Get());
-        }
-        return;
-    }
-
-    constexpr int kVis = 3;
-    constexpr float kCardH = 50.0f;
-    int maxScroll = std::max(0, static_cast<int>(list.size()) - kVis);
+    constexpr int kVisibleRows = 3;
+    const int maxScroll = std::max(0, static_cast<int>(snaps.size()) - kVisibleRows);
     m_aiScroll = std::clamp(m_aiScroll, 0, maxScroll);
 
-    for (int row = 0; row < kVis; ++row) {
-        size_t idx = static_cast<size_t>(m_aiScroll + row);
-        if (idx >= list.size()) {
-            break;
+    const float rowH = 44.0f, gap = 6.0f;
+    float y = body.top + 28.0f;
+    for (int i = 0; i < kVisibleRows && (m_aiScroll + i) < static_cast<int>(snaps.size()); ++i) {
+        const auto& s = snaps[static_cast<size_t>(m_aiScroll + i)];
+        const D2D1_RECT_F rowR = D2D1::RectF(body.left, y, body.right, y + rowH);
+        DrawBentoCard(dc, rowR, 14.0f, alpha, false, D2D1::ColorF(0.45f, 0.42f, 0.96f, 0.07f));
+
+        std::wstring leftTitle = s.name;
+        if (!s.maskedKey.empty()) {
+            leftTitle += L"  " + s.maskedKey;
+        } else if (!s.detailText.empty() && s.mode == 3) {
+            leftTitle += L" · " + s.detailText;
         }
-        const auto& st = list[idx];
-        float y = contentRect.top + 32.0f + row * (kCardH + 6.0f);
-        D2D1_RECT_F r = D2D1::RectF(contentRect.left, y, contentRect.right, y + kCardH);
-        if (cardB) {
-            dc->FillRoundedRectangle(D2D1::RoundedRect(r, 11.0f, 11.0f), cardB.Get());
+        if (whiteBr && m_bodyFmt) {
+            dc->DrawTextW(leftTitle.c_str(), static_cast<UINT32>(leftTitle.size()), m_bodyFmt.Get(),
+                          D2D1::RectF(rowR.left + 12.0f, y + 4.0f, rowR.left + 210.0f, y + 22.0f), whiteBr.Get());
         }
 
-        if (m_smallBoldFormat && fgB) {
-            dc->DrawTextW(st.name.c_str(), static_cast<UINT32>(st.name.size()), m_smallBoldFormat.Get(),
-                          D2D1::RectF(r.left + 12.0f, r.top + 4.0f, r.left + 170.0f, r.top + 24.0f), fgB.Get());
-        }
-
-        wchar_t valBuf[96]{};
-        if (st.ok) {
-            swprintf_s(valBuf, L"剩 %.2f%s / 共 %.2f%s  (%d%%)  %s",
-                       st.remaining, st.unit.c_str(), st.limit, st.unit.c_str(),
-                       static_cast<int>(std::lround(st.remainRatio * 100.0f)), st.updatedTimeText.c_str());
+        const bool isSub = (s.mode == 3);
+        const float rightBtnSpan = isSub ? 52.0f : 26.0f;
+        wchar_t valBuf[80]{};
+        if (s.ok) {
+            if (isSub) {
+                swprintf_s(valBuf, L"%ls · %.0f/%.0f", s.resetText.c_str(), s.used, s.limit);
+            } else {
+                swprintf_s(valBuf, L"%ls%.2f · %ls", s.unit.c_str(), s.remaining, s.updatedTimeText.c_str());
+            }
         } else {
-            swprintf_s(valBuf, L"%s  %s", st.errorText.c_str(), st.updatedTimeText.c_str());
+            swprintf_s(valBuf, L"%ls", s.errorText.empty() ? L"等待刷新" : s.errorText.c_str());
         }
-        if (m_smallFormat && mutedB) {
-            dc->DrawTextW(valBuf, static_cast<UINT32>(wcslen(valBuf)), m_smallFormat.Get(),
-                          D2D1::RectF(r.left + 172.0f, r.top + 4.0f, r.right - 10.0f, r.top + 24.0f), mutedB.Get());
+        if (whiteBr && m_subFmt) {
+            m_subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            dc->DrawTextW(valBuf, static_cast<UINT32>(wcslen(valBuf)), m_subFmt.Get(),
+                          D2D1::RectF(rowR.left + 170.0f, y + 4.0f, rowR.right - rightBtnSpan - 8.0f, y + 22.0f),
+                          s.ok ? whiteBr.Get() : subBr.Get());
+            m_subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
-        D2D1_RECT_F track = D2D1::RectF(r.left + 12.0f, r.bottom - 14.0f, r.right - 12.0f, r.bottom - 7.0f);
-        if (cardB) {
-            dc->FillRoundedRectangle(D2D1::RoundedRect(track, 3.5f, 3.5f), cardB.Get());
+        if (isSub) {
+            DrawActionPill(dc, D2D1::RectF(rowR.right - 52.0f, y + 4.0f, rowR.right - 28.0f, y + 22.0f),
+                           L"+1", m_microFmt.Get(), D2D1::ColorF(0.039f, 0.518f, 1.0f, 0.24f), kIosCyan, alpha);
         }
-        bool lowWarn = (st.ok && st.remainRatio < 0.15f);
-        ID2D1Brush* fillBrush = lowWarn ? static_cast<ID2D1Brush*>(warnB.Get()) : static_cast<ID2D1Brush*>(accentB.Get());
-        if (fillBrush && st.ok) {
-            float fw = std::max(6.0f, (track.right - track.left) * std::clamp(st.remainRatio, 0.0f, 1.0f));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track.left, track.top, track.left + fw, track.bottom), 3.5f, 3.5f), fillBrush);
+        DrawActionPill(dc, D2D1::RectF(rowR.right - 24.0f, y + 4.0f, rowR.right - 6.0f, y + 22.0f),
+                       m_iconFmt ? L"\uE74D" : L"×", m_iconFmt ? m_iconFmt.Get() : m_microFmt.Get(),
+                       D2D1::ColorF(1, 1, 1, 0.08f), D2D1::ColorF(1, 1, 1, 0.60f), alpha);
+
+        // 5px 柔滑渐变状态条（充裕冰蓝/翠绿、低余量琥珀、耗尽珊瑚红）
+        const D2D1_RECT_F bar = D2D1::RectF(rowR.left + 12.0f, y + 30.0f, rowR.right - 12.0f, y + 35.0f);
+        if (trackBr) dc->FillRoundedRectangle(D2D1::RoundedRect(bar, 2.5f, 2.5f), trackBr.Get());
+        D2D1_COLOR_F colA = D2D1::ColorF(0.039f, 0.518f, 1.0f, alpha);
+        D2D1_COLOR_F colB = D2D1::ColorF(0.188f, 0.820f, 0.345f, alpha);
+        if (s.remainRatio < 0.20f) {
+            colA = kIosRed; colB = D2D1::ColorF(1.0f, 0.45f, 0.38f, alpha);
+        } else if (s.remainRatio < 0.45f) {
+            colA = kIosOrange; colB = D2D1::ColorF(1.0f, 0.78f, 0.24f, alpha);
         }
+        const float fw = std::max(5.0f, (bar.right - bar.left) * std::clamp(s.remainRatio, 0.0f, 1.0f));
+        const D2D1_RECT_F fillR = D2D1::RectF(bar.left, bar.top, bar.left + fw, bar.bottom);
+        D2D1_GRADIENT_STOP gStops[2]{ { 0.0f, colA }, { 1.0f, colB } };
+        ComPtr<ID2D1GradientStopCollection> sc;
+        ComPtr<ID2D1LinearGradientBrush> gBr;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(gStops, 2, &sc)) &&
+            SUCCEEDED(dc->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(fillR.left, fillR.top), D2D1::Point2F(fillR.right, fillR.top)),
+                sc.Get(), &gBr))) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(fillR, 2.5f, 2.5f), gBr.Get());
+        }
+        y += rowH + gap;
     }
 }
 
-void IslandWindow::DrawMailTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& contentRect, float alpha) {
+void IslandWindow::DrawMailTab(ID2D1DeviceContext* dc, const D2D1_RECT_F& body, float alpha) {
     using Microsoft::WRL::ComPtr;
-    if (!m_ctx) {
-        return;
+    const D2D1_RECT_F addBtn = D2D1::RectF(body.right - 108.0f, body.top, body.right - 28.0f, body.top + 22.0f);
+    const D2D1_RECT_F refreshBtn = D2D1::RectF(body.right - 22.0f, body.top, body.right, body.top + 22.0f);
+    DrawActionPill(dc, addBtn, L"+ 绑定邮箱", m_microFmt.Get(),
+                   D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f), D2D1::ColorF(0.039f, 0.039f, 0.047f, 1.0f), alpha);
+    DrawActionPill(dc, refreshBtn, m_iconFmt ? L"\uE72C" : L"↻", m_iconFmt ? m_iconFmt.Get() : m_microFmt.Get(),
+                   D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f), D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.85f), alpha);
+
+    ComPtr<ID2D1SolidColorBrush> whiteBr, subBr, dotBr;
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.96f, 0.97f, alpha), &whiteBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.62f * alpha), &subBr);
+    dc->CreateSolidColorBrush(D2D1::ColorF(kIosBlue.r, kIosBlue.g, kIosBlue.b, alpha), &dotBr);
+
+    const auto mails = m_ctx->Mail().UnreadHeaders();
+    size_t unreadCnt = 0;
+    for (const auto& m : mails) { if (m.isUnread) ++unreadCnt; }
+    if (subBr && m_subFmt) {
+        wchar_t hdr[64]{};
+        swprintf_s(hdr, L"收件箱（%zu 封未读 / 共 %zu 封）", unreadCnt, mails.size());
+        dc->DrawTextW(hdr, static_cast<UINT32>(wcslen(hdr)), m_subFmt.Get(),
+                      D2D1::RectF(body.left + 2.0f, body.top, body.right - 116.0f, body.top + 22.0f), subBr.Get());
     }
 
-    ComPtr<ID2D1SolidColorBrush> fgB, mutedB, cardB, hoverB, accentB;
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * alpha), &fgB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.86f, 0.92f, 1.0f, 0.72f * alpha), &mutedB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f * alpha), &cardB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f * alpha), &hoverB);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.36f, 0.78f, 1.0f, 0.92f * alpha), &accentB);
-
-    D2D1_RECT_F refreshBtn = D2D1::RectF(contentRect.left, contentRect.top, contentRect.left + 68.0f, contentRect.top + 24.0f);
-    D2D1_RECT_F bindBtn = D2D1::RectF(contentRect.left + 76.0f, contentRect.top, contentRect.left + 152.0f, contentRect.top + 24.0f);
-    if (cardB) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(refreshBtn, 8.0f, 8.0f), cardB.Get());
-        dc->FillRoundedRectangle(D2D1::RoundedRect(bindBtn, 8.0f, 8.0f), cardB.Get());
-    }
-    if (m_centerSmallFormat && fgB && mutedB) {
-        dc->DrawTextW(L"检查新件", 4, m_centerSmallFormat.Get(), refreshBtn, fgB.Get());
-        dc->DrawTextW(L"绑定邮箱", 4, m_centerSmallFormat.Get(), bindBtn, mutedB.Get());
-    }
-
-    std::wstring err = m_ctx->Mail().LastError();
-    if (!err.empty() && m_smallFormat && mutedB) {
-        dc->DrawTextW(err.c_str(), static_cast<UINT32>(err.size()), m_smallFormat.Get(),
-                      D2D1::RectF(contentRect.left + 162.0f, contentRect.top, contentRect.right, contentRect.top + 24.0f), mutedB.Get());
-    }
-
-    auto mails = m_ctx->Mail().UnreadHeaders();
     if (mails.empty()) {
-        if (m_centerSmallFormat && mutedB) {
-            const wchar_t* msg = m_ctx->ConfigMgr().Config().mailAccounts.empty()
-                ? L"未绑定邮箱（0 后台网络开销），支持 QQ / Gmail / Outlook"
-                : L"收件箱暂无未读邮件";
-            dc->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), m_centerSmallFormat.Get(),
-                          D2D1::RectF(contentRect.left, contentRect.top + 54.0f, contentRect.right, contentRect.bottom), mutedB.Get());
+        const std::wstring err = m_ctx->Mail().LastError();
+        if (subBr && m_centerSubFmt) {
+            const std::wstring msg = err.empty()
+                ? L"支持 QQ / 163 / Gmail / Outlook / 自定义 IMAPS（DPAPI 加密）"
+                : (L"邮箱提示：" + err);
+            dc->DrawTextW(msg.c_str(), static_cast<UINT32>(msg.size()), m_centerSubFmt.Get(),
+                          D2D1::RectF(body.left, body.top + 38.0f, body.right, body.top + 68.0f), subBr.Get());
         }
+        const D2D1_RECT_F emptyBindBtn = D2D1::RectF((body.left + body.right) * 0.5f - 66.0f, body.top + 80.0f,
+                                                     (body.left + body.right) * 0.5f + 66.0f, body.top + 108.0f);
+        DrawActionPill(dc, emptyBindBtn, L"+ 绑定邮箱", m_microFmt.Get(),
+                       D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f), D2D1::ColorF(0.039f, 0.039f, 0.047f, 1.0f), alpha);
         return;
     }
 
-    constexpr int kVis = 4;
-    constexpr float kRowH = 38.0f;
-    int maxScroll = std::max(0, static_cast<int>(mails.size()) - kVis);
+    constexpr int kVisibleRows = 3;
+    const int maxScroll = std::max(0, static_cast<int>(mails.size()) - kVisibleRows);
     m_mailScroll = std::clamp(m_mailScroll, 0, maxScroll);
 
-    for (int row = 0; row < kVis; ++row) {
-        size_t idx = static_cast<size_t>(m_mailScroll + row);
-        if (idx >= mails.size()) {
-            break;
+    const float rowH = 44.0f, gap = 6.0f;
+    float y = body.top + 28.0f;
+    for (int i = 0; i < kVisibleRows && (m_mailScroll + i) < static_cast<int>(mails.size()); ++i) {
+        const auto& m = mails[static_cast<size_t>(m_mailScroll + i)];
+        const D2D1_RECT_F rowR = D2D1::RectF(body.left, y, body.right, y + rowH);
+        const std::wstring otp = ExtractOtpCode(m.subject);
+        DrawBentoCard(dc, rowR, 14.0f, alpha, !otp.empty(), D2D1::ColorF(0.039f, 0.518f, 1.0f, 0.07f));
+
+        float textLeft = rowR.left + 12.0f;
+        if (m.isUnread && dotBr) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rowR.left + 10.0f, y + 13.0f), 3.0f, 3.0f), dotBr.Get());
+            textLeft = rowR.left + 18.0f;
         }
-        const auto& m = mails[idx];
-        float y = contentRect.top + 32.0f + row * (kRowH + 4.0f);
-        D2D1_RECT_F r = D2D1::RectF(contentRect.left, y, contentRect.right, y + kRowH);
-        bool hov = PtInRectF(r, m_mouseDipX, m_mouseDipY);
-        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 9.0f, 9.0f), hov ? hoverB.Get() : cardB.Get());
-        if (accentB) {
-            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.left + 12.0f, (r.top + r.bottom) * 0.5f), 3.2f, 3.2f), accentB.Get());
+        const float rightLimit = !otp.empty() ? (rowR.right - 92.0f) : (m.isUnread ? (rowR.right - 56.0f) : (rowR.right - 12.0f));
+        if (whiteBr && m_bodyFmt) {
+            const std::wstring subj = FlattenOneLine(m.subject, 48);
+            dc->DrawTextW(subj.c_str(), static_cast<UINT32>(subj.size()), m_bodyFmt.Get(),
+                          D2D1::RectF(textLeft, y + 4.0f, rightLimit, y + 22.0f), m.isUnread ? whiteBr.Get() : subBr.Get());
         }
-        std::wstring otp = ExtractVerificationCode(m.subject);
-        float textRight = otp.empty() ? (r.right - 10.0f) : (r.right - 122.0f);
-        if (m_smallBoldFormat && fgB) {
-            dc->DrawTextW(m.subject.c_str(), static_cast<UINT32>(m.subject.size()), m_smallBoldFormat.Get(),
-                          D2D1::RectF(r.left + 22.0f, r.top + 2.0f, textRight, r.top + 20.0f), fgB.Get());
-        }
-        if (m_smallFormat && mutedB) {
-            std::wstring sub = m.from + L"  ·  " + m.accountLabel;
-            dc->DrawTextW(sub.c_str(), static_cast<UINT32>(sub.size()), m_smallFormat.Get(),
-                          D2D1::RectF(r.left + 22.0f, r.top + 19.0f, textRight, r.bottom - 2.0f), mutedB.Get());
+        if (subBr && m_subFmt) {
+            std::wstring meta = FlattenOneLine(m.from, 20);
+            if (!m.snippet.empty()) {
+                meta += L" · " + FlattenOneLine(m.snippet, 30);
+            } else {
+                meta += L" · " + m.accountLabel;
+            }
+            dc->DrawTextW(meta.c_str(), static_cast<UINT32>(meta.size()), m_subFmt.Get(),
+                          D2D1::RectF(textLeft, y + 23.0f, rightLimit, y + 40.0f), subBr.Get());
         }
         if (!otp.empty()) {
-            D2D1_RECT_F otpR = D2D1::RectF(r.right - 116.0f, r.top + 6.0f, r.right - 8.0f, r.bottom - 6.0f);
-            ComPtr<ID2D1SolidColorBrush> otpBg;
-            dc->CreateSolidColorBrush(D2D1::ColorF(0.24f, 0.82f, 0.56f, 0.28f * alpha), &otpBg);
-            if (otpBg) {
-                dc->FillRoundedRectangle(D2D1::RoundedRect(otpR, 8.0f, 8.0f), otpBg.Get());
-            }
-            if (m_centerSmallFormat && fgB) {
-                std::wstring tag = L"复制 " + otp;
-                dc->DrawTextW(tag.c_str(), static_cast<UINT32>(tag.size()), m_centerSmallFormat.Get(), otpR, fgB.Get());
-            }
+            DrawActionPill(dc, D2D1::RectF(rowR.right - 86.0f, y + 11.0f, rowR.right - 8.0f, y + rowH - 11.0f),
+                           L"复制 " + otp, m_microFmt.Get(),
+                           D2D1::ColorF(kIosGreen.r, kIosGreen.g, kIosGreen.b, 0.24f), kIosGreen, alpha);
+        } else if (m.isUnread) {
+            DrawActionPill(dc, D2D1::RectF(rowR.right - 50.0f, y + 11.0f, rowR.right - 8.0f, y + rowH - 11.0f),
+                           L"已读", m_microFmt.Get(),
+                           D2D1::ColorF(0.039f, 0.518f, 1.0f, 0.20f), kIosCyan, alpha);
         }
+        y += rowH + gap;
     }
+}
+
+void IslandWindow::HandleMusicSeekDrag(float dipX) {
+    if (!m_ctx) return;
+    const auto& ms = m_ctx->Media().State();
+    if (!ms.hasTimeline || ms.durationSec <= 0.1) return;
+    const D2D1_RECT_F body = ContentBodyRect(CurrentCapsuleRectDip());
+    const D2D1_RECT_F hit = MusicSeekBarHitRect(body);
+    const float trackLeft = hit.left + 36.0f;
+    const float trackRight = hit.right - 36.0f;
+    const float pct = std::clamp((dipX - trackLeft) / std::max(1.0f, trackRight - trackLeft), 0.0f, 1.0f);
+    m_ctx->Media().SeekToSeconds(static_cast<double>(pct) * ms.durationSec);
+    m_dirty = true;
+    m_ctx->RequestFrame();
+}
+
+void IslandWindow::HandleWheel(int delta) {
+    if (m_state != IslandState::Expanded) return;
+    const int step = (delta > 0) ? -1 : 1;
+    if (m_activeTab == Tab::Clipboard) m_clipScroll = std::max(0, m_clipScroll + step);
+    else if (m_activeTab == Tab::Notes) m_noteScroll = std::max(0, m_noteScroll + step);
+    else if (m_activeTab == Tab::AiQuota) m_aiScroll = std::max(0, m_aiScroll + step);
+    else if (m_activeTab == Tab::Mail) m_mailScroll = std::max(0, m_mailScroll + step);
+    m_dirty = true;
+    if (m_ctx) m_ctx->RequestFrame();
 }
 
 void IslandWindow::HandleClick(float dipX, float dipY) {
-D2D1_RECT_F cap = CurrentCapsuleRectDip();
-    if (!m_expanded) {
-        if (m_mailAlertActive) {
-            std::wstring otp = ExtractVerificationCode(m_mailAlertItem.subject);
-            std::wstring url = m_mailAlertItem.webmailUrl;
-            m_mailAlertActive = false;
-            KillTimer(m_overlayHwnd, kTimerMailAlert);
-            UpdateTargetSize();
-            if (m_ctx) {
-                m_ctx->RequestFrame();
-            }
-            if (!otp.empty()) {
-                CopyWideToSystemClipboard(m_overlayHwnd, otp);
-                ShowToast(L"已复制验证码: " + otp);
-            } else if (!url.empty()) {
-                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
-            return;
-        }
-        SetExpanded(true);
+    if (!m_ctx) return;
+    if (m_state != IslandState::Expanded) {
+        EnterExpandedState(true);
         return;
     }
 
-    // 顶部页签点击（6 个页签）
-    for (int i = 0; i < 6; ++i) {
-        D2D1_RECT_F tabR = D2D1::RectF(cap.left + 12.0f + i * 62.0f, cap.top + 12.0f,
-                                       cap.left + 12.0f + i * 62.0f + 56.0f, cap.top + 38.0f);
-        if (PtInRectF(tabR, dipX, dipY)) {
-            KillTimer(m_overlayHwnd, kTimerTabDwell);
-            m_dwellPendingTab = -1;
-            if (m_activeTab != static_cast<Tab>(i)) {
-                m_activeTab = static_cast<Tab>(i);
-                m_tabContentAlpha.Snap(0.18f);
-                m_tabContentAlpha.target = 1.0f;
-            }
-            m_tabPillX.target = static_cast<float>(i) * 62.0f;
-            m_inputFocused = false;
-            SyncSysPerfTimer();
-            if (m_activeTab == Tab::Overview) {
-                UpdateHydrationTargets(false);
-            }
-            m_dirty = true;
-            if (m_ctx) {
-                m_ctx->RequestFrame();
-            }
-            return;
-        }
-    }
+    const D2D1_RECT_F card = CurrentCapsuleRectDip();
 
-    // 底部快捷微按钮：控制中心 / 设置
-    D2D1_RECT_F ccQuick = D2D1::RectF(cap.right - 134.0f, cap.bottom - 24.0f, cap.right - 72.0f, cap.bottom - 6.0f);
-    D2D1_RECT_F setQuick = D2D1::RectF(cap.right - 66.0f, cap.bottom - 24.0f, cap.right - 16.0f, cap.bottom - 6.0f);
-    if (PtInRectF(ccQuick, dipX, dipY) && m_ctx) {
-        m_ctx->ToggleControlCenter();
-        return;
-    }
-    if (PtInRectF(setQuick, dipX, dipY) && m_ctx) {
-        m_ctx->ToggleSettings();
-        return;
-    }
-
-    // 固定按钮点击
-    D2D1_RECT_F pinR = D2D1::RectF(cap.right - 68.0f, cap.top + 12.0f, cap.right - 16.0f, cap.top + 38.0f);
-    if (PtInRectF(pinR, dipX, dipY)) {
+    // 1. 图钉锁定按钮
+    if (PtInRectF(PinBtnRect(card), dipX, dipY)) {
         m_pinned = !m_pinned;
-        if (m_ctx) {
-            m_ctx->ConfigMgr().Config().islandPinned = m_pinned;
-            m_ctx->ConfigMgr().Save();
-            m_ctx->RequestFrame();
-        }
+        m_ctx->ConfigMgr().Config().islandPinned = m_pinned;
+        m_ctx->ConfigMgr().Save();
+        m_dirty = true;
+        m_ctx->RequestFrame();
         return;
     }
 
-    D2D1_RECT_F contentRect = D2D1::RectF(cap.left + 16.0f, cap.top + 50.0f, cap.right - 16.0f, cap.bottom - 32.0f);
+    // 2. 顶部 Segmented Tab 切换
+    for (int i = 0; i < kTabCount; ++i) {
+        if (PtInRectF(TabRect(card, i), dipX, dipY)) {
+            SwitchTab(static_cast<Tab>(i));
+            return;
+        }
+    }
 
+    const D2D1_RECT_F body = ContentBodyRect(card);
+
+    // 3. 各标签页交互
     if (m_activeTab == Tab::Overview) {
-        const float gap = 10.0f;
-        const float halfW = (contentRect.right - contentRect.left - gap) * 0.5f;
-        const float halfH = (contentRect.bottom - contentRect.top - gap) * 0.5f;
-        D2D1_RECT_F cPerf = D2D1::RectF(contentRect.left, contentRect.top, contentRect.left + halfW, contentRect.top + halfH);
-        D2D1_RECT_F cFocus = D2D1::RectF(cPerf.right + gap, contentRect.top, contentRect.right, contentRect.top + halfH);
-        D2D1_RECT_F cHydr = D2D1::RectF(contentRect.left, cPerf.bottom + gap, contentRect.left + halfW, contentRect.bottom);
-        D2D1_RECT_F cMedia = D2D1::RectF(cPerf.right + gap, cPerf.bottom + gap, contentRect.right, contentRect.bottom);
+        const float gap = 8.0f;
+        const float midX = (body.left + body.right) * 0.5f;
+        const float midY = body.top + (body.bottom - body.top) * 0.50f;
+        const D2D1_RECT_F bl = D2D1::RectF(body.left, midY + gap * 0.5f, midX - gap * 0.5f, body.bottom);
+        const D2D1_RECT_F br = D2D1::RectF(midX + gap * 0.5f, midY + gap * 0.5f, body.right, body.bottom);
 
-        D2D1_RECT_F fStart = D2D1::RectF(cFocus.left + 12.0f, cFocus.bottom - 32.0f, cFocus.left + 90.0f, cFocus.bottom - 8.0f);
-        D2D1_RECT_F fReset = D2D1::RectF(cFocus.left + 96.0f, cFocus.bottom - 32.0f, cFocus.left + 154.0f, cFocus.bottom - 8.0f);
-        D2D1_RECT_F fMode = D2D1::RectF(cFocus.left + 160.0f, cFocus.bottom - 32.0f, cFocus.right - 10.0f, cFocus.bottom - 8.0f);
-        if (PtInRectF(fStart, dipX, dipY)) {
+        const D2D1_RECT_F focusToggleBtn = D2D1::RectF(bl.right - 88.0f, bl.bottom - 30.0f, bl.right - 44.0f, bl.bottom - 10.0f);
+        const D2D1_RECT_F focusResetBtn = D2D1::RectF(bl.right - 40.0f, bl.bottom - 30.0f, bl.right - 10.0f, bl.bottom - 10.0f);
+        if (PtInRectF(focusToggleBtn, dipX, dipY)) {
             m_focusRunning = !m_focusRunning;
-            if (m_focusRunning) {
-                if (m_focusRemainSec <= 0) m_focusRemainSec = m_focusBreakMode ? 5 * 60 : 25 * 60;
-                SetTimer(m_overlayHwnd, kTimerFocusTick, 1000, nullptr);
-            } else {
-                KillTimer(m_overlayHwnd, kTimerFocusTick);
-            }
+            if (m_focusRunning) SetTimer(m_renderHwnd, kTimerFocusTick, 1000, nullptr);
+            else KillTimer(m_renderHwnd, kTimerFocusTick);
             m_dirty = true;
-            if (m_ctx) m_ctx->RequestFrame();
-            return;
-        }
-        if (PtInRectF(fReset, dipX, dipY)) {
-            m_focusRunning = false;
-            KillTimer(m_overlayHwnd, kTimerFocusTick);
-            m_focusRemainSec = m_focusBreakMode ? 5 * 60 : 25 * 60;
-            m_dirty = true;
-            if (m_ctx) m_ctx->RequestFrame();
-            return;
-        }
-        if (PtInRectF(fMode, dipX, dipY)) {
-            m_focusRunning = false;
-            KillTimer(m_overlayHwnd, kTimerFocusTick);
-            m_focusBreakMode = !m_focusBreakMode;
-            m_focusRemainSec = m_focusBreakMode ? 5 * 60 : 25 * 60;
-            m_dirty = true;
-            if (m_ctx) m_ctx->RequestFrame();
-            return;
-        }
-
-        D2D1_RECT_F sipQuick = D2D1::RectF(cHydr.right - 66.0f, cHydr.top + 30.0f, cHydr.right - 10.0f, cHydr.top + 62.0f);
-        if (PtInRectF(sipQuick, dipX, dipY)) {
-            m_hydration.AddSip();
-            UpdateHydrationTargets(false);
-            m_dirty = true;
-            if (m_ctx) m_ctx->RequestFrame();
-            return;
-        }
-
-        D2D1_RECT_F mPrev = D2D1::RectF(cMedia.left + 68.0f, cMedia.bottom - 34.0f, cMedia.left + 106.0f, cMedia.bottom - 10.0f);
-        D2D1_RECT_F mPlay = D2D1::RectF(cMedia.left + 112.0f, cMedia.bottom - 34.0f, cMedia.left + 160.0f, cMedia.bottom - 10.0f);
-        D2D1_RECT_F mNext = D2D1::RectF(cMedia.left + 166.0f, cMedia.bottom - 34.0f, cMedia.left + 204.0f, cMedia.bottom - 10.0f);
-        if (PtInRectF(mPrev, dipX, dipY)) {
-            m_ctx->Media().TrySkipPrevious();
-        } else if (PtInRectF(mPlay, dipX, dipY)) {
-            m_ctx->Media().TryTogglePlayPause();
-        } else if (PtInRectF(mNext, dipX, dipY)) {
-            m_ctx->Media().TrySkipNext();
-        }
-        return;
-    } else if (m_activeTab == Tab::Music) {
-        float btnY = contentRect.top + 96.0f;
-        D2D1_RECT_F prevR = D2D1::RectF(contentRect.left + 132.0f, btnY, contentRect.left + 168.0f, btnY + 36.0f);
-        D2D1_RECT_F playR = D2D1::RectF(contentRect.left + 186.0f, btnY, contentRect.left + 222.0f, btnY + 36.0f);
-        D2D1_RECT_F nextR = D2D1::RectF(contentRect.left + 240.0f, btnY, contentRect.left + 276.0f, btnY + 36.0f);
-        if (PtInRectF(prevR, dipX, dipY)) {
-            m_ctx->Media().TrySkipPrevious();
-        } else if (PtInRectF(playR, dipX, dipY)) {
-            m_ctx->Media().TryTogglePlayPause();
-        } else if (PtInRectF(nextR, dipX, dipY)) {
-            m_ctx->Media().TrySkipNext();
-        }
-    } else if (m_activeTab == Tab::AiQuota) {
-        D2D1_RECT_F refreshBtn = D2D1::RectF(contentRect.left, contentRect.top, contentRect.left + 68.0f, contentRect.top + 24.0f);
-        D2D1_RECT_F manageBtn = D2D1::RectF(contentRect.left + 76.0f, contentRect.top, contentRect.left + 152.0f, contentRect.top + 24.0f);
-        if (PtInRectF(refreshBtn, dipX, dipY)) {
-            m_ctx->Quota().RefreshNow();
-        } else if (PtInRectF(manageBtn, dipX, dipY)) {
-            m_ctx->ToggleSettings();
-        }
-    } else if (m_activeTab == Tab::Mail) {
-        D2D1_RECT_F refreshBtn = D2D1::RectF(contentRect.left, contentRect.top, contentRect.left + 68.0f, contentRect.top + 24.0f);
-        D2D1_RECT_F bindBtn = D2D1::RectF(contentRect.left + 76.0f, contentRect.top, contentRect.left + 152.0f, contentRect.top + 24.0f);
-        if (PtInRectF(refreshBtn, dipX, dipY)) {
-            m_ctx->Mail().RefreshNow();
-            return;
-        }
-        if (PtInRectF(bindBtn, dipX, dipY)) {
-            m_ctx->ToggleSettings();
-            return;
-        }
-        auto mails = m_ctx->Mail().UnreadHeaders();
-        constexpr int kVis = 4;
-        constexpr float kRowH = 38.0f;
-        for (int row = 0; row < kVis; ++row) {
-            size_t idx = static_cast<size_t>(m_mailScroll + row);
-            if (idx >= mails.size()) {
-                break;
-            }
-            float y = contentRect.top + 32.0f + row * (kRowH + 4.0f);
-            D2D1_RECT_F r = D2D1::RectF(contentRect.left, y, contentRect.right, y + kRowH);
-            if (PtInRectF(r, dipX, dipY)) {
-                std::wstring otp = ExtractVerificationCode(mails[idx].subject);
-                D2D1_RECT_F otpR = D2D1::RectF(r.right - 116.0f, r.top + 6.0f, r.right - 8.0f, r.bottom - 6.0f);
-                if (!otp.empty() && PtInRectF(otpR, dipX, dipY)) {
-                    CopyWideToSystemClipboard(m_overlayHwnd, otp);
-                    ShowToast(L"已复制验证码: " + otp);
-                    return;
-                }
-                if (!mails[idx].webmailUrl.empty()) {
-                    ShellExecuteW(nullptr, L"open", mails[idx].webmailUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                }
-                return;
-            }
-        }
-    } else if (m_activeTab == Tab::Clipboard) {
-        D2D1_RECT_F pauseR = D2D1::RectF(contentRect.left, contentRect.top, contentRect.left + 74.0f, contentRect.top + 24.0f);
-        D2D1_RECT_F clearR = D2D1::RectF(contentRect.left + 82.0f, contentRect.top, contentRect.left + 134.0f, contentRect.top + 24.0f);
-        if (PtInRectF(pauseR, dipX, dipY)) {
-            m_clipboard.SetPaused(!m_clipboard.IsPaused());
-            m_clipboard.Save();
             m_ctx->RequestFrame();
             return;
         }
-        if (PtInRectF(clearR, dipX, dipY)) {
+        if (PtInRectF(focusResetBtn, dipX, dipY)) {
+            m_focusRunning = false;
+            m_focusBreakMode = false;
+            m_focusRemainSec = 25 * 60;
+            KillTimer(m_renderHwnd, kTimerFocusTick);
+            m_dirty = true;
+            m_ctx->RequestFrame();
+            return;
+        }
+
+        const D2D1_RECT_F sipAddBtn = D2D1::RectF(br.left + 12.0f, br.bottom - 30.0f, br.left + 86.0f, br.bottom - 10.0f);
+        const D2D1_RECT_F sipUndoBtn = D2D1::RectF(br.right - 46.0f, br.bottom - 30.0f, br.right - 12.0f, br.bottom - 10.0f);
+        if (PtInRectF(sipAddBtn, dipX, dipY)) {
+            m_hydration.AddSip();
+            m_dirty = true;
+            m_ctx->RequestFrame();
+            return;
+        }
+        if (PtInRectF(sipUndoBtn, dipX, dipY)) {
+            m_hydration.UndoSip();
+            m_dirty = true;
+            m_ctx->RequestFrame();
+            return;
+        }
+    } else if (m_activeTab == Tab::Music) {
+        if (PtInRectF(MusicPrevBtnRect(body), dipX, dipY)) { m_ctx->Media().TrySkipPrevious(); return; }
+        if (PtInRectF(MusicPlayBtnRect(body), dipX, dipY)) { m_ctx->Media().TryTogglePlayPause(); return; }
+        if (PtInRectF(MusicNextBtnRect(body), dipX, dipY)) { m_ctx->Media().TrySkipNext(); return; }
+        if (PtInRectF(MusicSeekBarHitRect(body), dipX, dipY)) { HandleMusicSeekDrag(dipX); return; }
+    } else if (m_activeTab == Tab::Clipboard) {
+        const D2D1_RECT_F pauseBtn = D2D1::RectF(body.right - 108.0f, body.top, body.right - 50.0f, body.top + 20.0f);
+        const D2D1_RECT_F clearBtn = D2D1::RectF(body.right - 44.0f, body.top, body.right, body.top + 20.0f);
+        if (PtInRectF(pauseBtn, dipX, dipY)) {
+            m_clipboard.SetPaused(!m_clipboard.IsPaused());
+            m_dirty = true;
+            m_ctx->RequestFrame();
+            return;
+        }
+        if (PtInRectF(clearBtn, dipX, dipY)) {
             m_clipboard.ClearAll();
             m_clipScroll = 0;
-            ShowToast(L"已清空记录");
+            m_dirty = true;
+            m_ctx->RequestFrame();
             return;
         }
-
-        constexpr int kVisibleRows = 4;
-        constexpr float kRowH = 32.0f;
         const auto& items = m_clipboard.Items();
-        for (int row = 0; row < kVisibleRows; ++row) {
-            size_t idx = static_cast<size_t>(m_clipScroll + row);
-            if (idx >= items.size()) {
-                break;
-            }
-            float y = contentRect.top + 32.0f + row * (kRowH + 4.0f);
-            D2D1_RECT_F rowR = D2D1::RectF(contentRect.left, y, contentRect.right, y + kRowH);
-            D2D1_RECT_F delR = D2D1::RectF(rowR.right - 26.0f, y + 4.0f, rowR.right - 4.0f, y + kRowH - 4.0f);
+        float y = body.top + 26.0f;
+        for (int i = 0; i < 4 && (m_clipScroll + i) < static_cast<int>(items.size()); ++i) {
+            const size_t idx = static_cast<size_t>(m_clipScroll + i);
+            const D2D1_RECT_F rowR = D2D1::RectF(body.left, y, body.right, y + 31.0f);
+            const D2D1_RECT_F delR = D2D1::RectF(rowR.right - 26.0f, y + 6.0f, rowR.right - 6.0f, y + 25.0f);
             if (PtInRectF(delR, dipX, dipY)) {
                 m_clipboard.DeleteItem(idx);
+                m_dirty = true;
                 m_ctx->RequestFrame();
                 return;
             }
             if (PtInRectF(rowR, dipX, dipY)) {
-                if (m_clipboard.CopyItemToSystem(idx)) {
+                const std::wstring otp = ExtractOtpCode(items[idx]);
+                if (!otp.empty()) {
+                    CopyTextToClipboard(m_renderHwnd, otp);
+                    ShowToast(L"验证码 " + otp + L" 已复制");
+                } else {
+                    m_clipboard.CopyItemToSystem(idx);
                     ShowToast(L"已复制到剪贴板");
                 }
                 return;
             }
+            y += 36.0f;
         }
     } else if (m_activeTab == Tab::Notes) {
-        D2D1_RECT_F inputR = D2D1::RectF(contentRect.left, contentRect.top, contentRect.right - 40.0f, contentRect.top + 30.0f);
-        D2D1_RECT_F addR = D2D1::RectF(contentRect.right - 34.0f, contentRect.top, contentRect.right, contentRect.top + 30.0f);
-
-        if (PtInRectF(inputR, dipX, dipY)) {
-            // 仅在点击随手记输入框时按需激活焦点以支持键盘与中文 IME 输入
-            m_inputFocused = true;
-            SetForegroundWindow(m_overlayHwnd);
-            SetFocus(m_overlayHwnd);
-            m_ctx->RequestFrame();
-            return;
-        }
-        if (PtInRectF(addR, dipX, dipY)) {
-            if (m_notes.AddNote(m_noteInput)) {
-                m_noteInput.clear();
+        const D2D1_RECT_F addBtn = D2D1::RectF(body.right - 116.0f, body.top, body.right, body.top + 20.0f);
+        if (PtInRectF(addBtn, dipX, dipY)) {
+            const std::wstring txt = FlattenOneLine(ReadClipboardText(m_renderHwnd), 80);
+            if (!txt.empty()) {
+                m_notes.AddNote(txt);
                 m_noteScroll = 0;
+                m_dirty = true;
+                m_ctx->RequestFrame();
             }
-            m_ctx->RequestFrame();
             return;
         }
-
-        m_inputFocused = false;
-        constexpr int kVisibleRows = 4;
-        constexpr float kRowH = 30.0f;
         const auto& items = m_notes.Items();
-        for (int row = 0; row < kVisibleRows; ++row) {
-            size_t idx = static_cast<size_t>(m_noteScroll + row);
-            if (idx >= items.size()) {
-                break;
-            }
-            float y = contentRect.top + 38.0f + row * (kRowH + 4.0f);
-            D2D1_RECT_F rowR = D2D1::RectF(contentRect.left, y, contentRect.right, y + kRowH);
-            D2D1_RECT_F delR = D2D1::RectF(rowR.right - 26.0f, y + 3.0f, rowR.right - 4.0f, y + kRowH - 3.0f);
+        float y = body.top + 26.0f;
+        for (int i = 0; i < 4 && (m_noteScroll + i) < static_cast<int>(items.size()); ++i) {
+            const size_t idx = static_cast<size_t>(m_noteScroll + i);
+            const D2D1_RECT_F rowR = D2D1::RectF(body.left, y, body.right, y + 31.0f);
+            const D2D1_RECT_F delR = D2D1::RectF(rowR.right - 26.0f, y + 6.0f, rowR.right - 6.0f, y + 25.0f);
             if (PtInRectF(delR, dipX, dipY)) {
                 m_notes.DeleteNote(idx);
+                m_dirty = true;
                 m_ctx->RequestFrame();
                 return;
             }
             if (PtInRectF(rowR, dipX, dipY)) {
                 m_notes.ToggleDone(idx);
+                m_dirty = true;
                 m_ctx->RequestFrame();
                 return;
             }
+            y += 36.0f;
+        }
+    } else if (m_activeTab == Tab::AiQuota) {
+        const D2D1_RECT_F addBtn = D2D1::RectF(body.right - 108.0f, body.top, body.right - 28.0f, body.top + 22.0f);
+        const D2D1_RECT_F refreshBtn = D2D1::RectF(body.right - 22.0f, body.top, body.right, body.top + 22.0f);
+        const auto snaps = m_ctx->Quota().Snapshots();
+        const D2D1_RECT_F emptyAddBtn = D2D1::RectF((body.left + body.right) * 0.5f - 66.0f, body.top + 80.0f,
+                                                    (body.left + body.right) * 0.5f + 66.0f, body.top + 108.0f);
+        if (PtInRectF(addBtn, dipX, dipY) || (snaps.empty() && PtInRectF(emptyAddBtn, dipX, dipY))) {
+            if (ShowAddAiAccountDialog(m_renderHwnd, *m_ctx)) {
+                m_dirty = true;
+                m_ctx->RequestFrame();
+            }
+            return;
+        }
+        if (PtInRectF(refreshBtn, dipX, dipY)) {
+            m_ctx->Quota().RefreshNow();
+            ShowToast(L"正在刷新 AI 额度");
+            return;
+        }
+        float y = body.top + 28.0f;
+        for (int i = 0; i < 3 && (m_aiScroll + i) < static_cast<int>(snaps.size()); ++i) {
+            const auto& s = snaps[static_cast<size_t>(m_aiScroll + i)];
+            const D2D1_RECT_F rowR = D2D1::RectF(body.left, y, body.right, y + 44.0f);
+            const D2D1_RECT_F delBtn = D2D1::RectF(rowR.right - 24.0f, y + 4.0f, rowR.right - 6.0f, y + 22.0f);
+            const D2D1_RECT_F incBtn = D2D1::RectF(rowR.right - 52.0f, y + 4.0f, rowR.right - 28.0f, y + 22.0f);
+            if (PtInRectF(delBtn, dipX, dipY)) {
+                auto& accs = m_ctx->ConfigMgr().Config().aiAccounts;
+                accs.erase(std::remove_if(accs.begin(), accs.end(), [&](const AiAccountConfig& a) { return a.id == s.accountId; }), accs.end());
+                m_ctx->Secrets().RemoveSecret(s.accountId);
+                m_ctx->Secrets().Save();
+                m_ctx->ConfigMgr().Save();
+                m_ctx->Quota().ReloadConfig();
+                m_dirty = true;
+                m_ctx->RequestFrame();
+                return;
+            }
+            if (s.mode == 3 && PtInRectF(incBtn, dipX, dipY)) {
+                for (auto& a : m_ctx->ConfigMgr().Config().aiAccounts) {
+                    if (a.id == s.accountId) {
+                        a.subUsedCount = std::min(a.subLimitCount, a.subUsedCount + 1);
+                        break;
+                    }
+                }
+                m_ctx->ConfigMgr().Save();
+                m_ctx->Quota().RefreshNow();
+                m_dirty = true;
+                m_ctx->RequestFrame();
+                return;
+            }
+            y += 50.0f;
+        }
+    } else if (m_activeTab == Tab::Mail) {
+        const D2D1_RECT_F addBtn = D2D1::RectF(body.right - 108.0f, body.top, body.right - 28.0f, body.top + 22.0f);
+        const D2D1_RECT_F refreshBtn = D2D1::RectF(body.right - 22.0f, body.top, body.right, body.top + 22.0f);
+        const auto mails = m_ctx->Mail().UnreadHeaders();
+        const D2D1_RECT_F emptyBindBtn = D2D1::RectF((body.left + body.right) * 0.5f - 66.0f, body.top + 80.0f,
+                                                     (body.left + body.right) * 0.5f + 66.0f, body.top + 108.0f);
+        if (PtInRectF(addBtn, dipX, dipY) || (mails.empty() && PtInRectF(emptyBindBtn, dipX, dipY))) {
+            if (ShowAddMailAccountDialog(m_renderHwnd, *m_ctx)) {
+                m_dirty = true;
+                m_ctx->RequestFrame();
+            }
+            return;
+        }
+        if (PtInRectF(refreshBtn, dipX, dipY)) {
+            m_ctx->Mail().RefreshNow();
+            ShowToast(L"正在检查新邮件");
+            return;
+        }
+        float y = body.top + 28.0f;
+        for (int i = 0; i < 3 && (m_mailScroll + i) < static_cast<int>(mails.size()); ++i) {
+            const auto& m = mails[static_cast<size_t>(m_mailScroll + i)];
+            const D2D1_RECT_F rowR = D2D1::RectF(body.left, y, body.right, y + 44.0f);
+            const std::wstring otp = ExtractOtpCode(m.subject);
+            const D2D1_RECT_F otpBtn = D2D1::RectF(rowR.right - 86.0f, y + 11.0f, rowR.right - 8.0f, y + 33.0f);
+            const D2D1_RECT_F readBtn = D2D1::RectF(rowR.right - 50.0f, y + 11.0f, rowR.right - 8.0f, y + 33.0f);
+            if (!otp.empty() && PtInRectF(otpBtn, dipX, dipY)) {
+                CopyTextToClipboard(m_renderHwnd, otp);
+                ShowToast(L"验证码 " + otp + L" 已复制");
+                return;
+            }
+            if (otp.empty() && m.isUnread && PtInRectF(readBtn, dipX, dipY)) {
+                m_ctx->Mail().MarkAsReadAsync(m.accountId, m.uid);
+                ShowToast(L"已标记为已读");
+                return;
+            }
+            if (PtInRectF(rowR, dipX, dipY) && !m.webmailUrl.empty()) {
+                std::wstring url = m.webmailUrl;
+                std::thread([u = std::move(url)]() {
+                    ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }).detach();
+                return;
+            }
+            y += 50.0f;
         }
     }
 }
 
-void IslandWindow::SetFullscreenHidden(bool hidden) {
-    m_fullscreenHidden = hidden;
-    if (!m_overlayHwnd) {
-        return;
-    }
-    if (hidden) {
-        RegisterMouseRawInput(false);
-        KillTimer(m_overlayHwnd, kTimerAutoCollapse);
-        KillTimer(m_overlayHwnd, kTimerHoverExpand);
-        KillTimer(m_overlayHwnd, kTimerMinuteClock);
-        KillTimer(m_overlayHwnd, kTimerPetBlink);
-        KillTimer(m_overlayHwnd, kTimerNextLyric);
-        KillTimer(m_overlayHwnd, kTimerPlaybackTick);
-        m_hoverExpandArmed = false;
-        m_inputFocused = false;
-        if (!m_pinned) {
-            m_expanded = false;
-            UpdateTargetSize();
-        }
-        ShowWindow(m_overlayHwnd, SW_HIDE);
-    } else {
-        RefreshPowerStatus();
-        RefreshCompactClockText();
-        ScheduleMinuteClockTimer();
-        if (m_petEnabled) {
-            RegisterMouseRawInput(true);
-            ScheduleNextPetBlink();
-        }
-        SyncLyricsAndPlaybackTimers();
-        ShowWindow(m_overlayHwnd, SW_SHOWNOACTIVATE);
-        EnsureTopmostOverDesktop();
-        if (m_ctx) {
-            m_ctx->RequestFrame();
-        }
-    }
-}
-
-void IslandWindow::EnsureTopmostOverDesktop() {
-    if (m_fullscreenHidden || !m_overlayHwnd) {
-        return;
-    }
-    m_allowElevate = true;
-    SetWindowPos(m_overlayHwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    m_allowElevate = false;
-}
-
-void IslandWindow::RefreshTheme(bool isLightTheme) {
-    m_isLightTheme = isLightTheme;
-    ApplyBackdropAcrylic(m_isLightTheme);
-    if (m_ctx) {
-        m_ctx->RequestFrame();
-    }
-}
-
-void IslandWindow::RefreshDisplayGeometry() {
-    if (!m_overlayHwnd) {
-        return;
-    }
-    HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (GetMonitorInfoW(hMon, &mi)) {
-        m_workArea = mi.rcWork;
-    }
-    m_dpiScale = static_cast<float>(GetDpiForWindow(m_overlayHwnd)) / 96.0f;
-    m_overlayW = static_cast<int>(std::ceil(kMaxOverlayW * m_dpiScale));
-    m_overlayH = static_cast<int>(std::ceil(kMaxOverlayH * m_dpiScale));
-    int workW = m_workArea.right - m_workArea.left;
-    m_overlayX = m_workArea.left + (workW - m_overlayW) / 2;
-    m_overlayY = m_workArea.top + static_cast<int>(std::lround(kTopMarginDip * m_dpiScale));
-    m_lastBackdropW = 0;
-    m_lastBackdropH = 0;
-    m_lastBackdropR = 0;
-
-    if (m_swapChain && m_d2dContext) {
-        m_d2dContext->SetTarget(nullptr);
-        m_targetBitmap.Reset();
-        m_swapChain->ResizeBuffers(2, static_cast<UINT>(m_overlayW), static_cast<UINT>(m_overlayH), DXGI_FORMAT_B8G8R8A8_UNORM, 0);
-        BindBackBuffer();
-    }
-    SyncWindowBounds();
-    if (m_ctx) {
-        m_ctx->RequestFrame();
-    }
-}
-
-void IslandWindow::OnDeviceLost() {
-    ReleaseRenderResources();
-}
-
-void IslandWindow::OnDeviceRestored() {
-    if (CreateRenderResources() && m_ctx) {
-        m_ctx->RequestFrame();
-    }
-}
-
-LRESULT CALLBACK IslandWindow::BackdropWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    return GlassBackdrop::HandleBackdropMessage(hwnd, msg, wParam, lParam);
-}
-
-LRESULT CALLBACK IslandWindow::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+LRESULT CALLBACK IslandWindow::RenderWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     IslandWindow* self = nullptr;
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
         self = static_cast<IslandWindow*>(cs->lpCreateParams);
-        if (self) {
-            self->m_overlayHwnd = hwnd;
-        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_renderHwnd = hwnd;
     } else {
         self = reinterpret_cast<IslandWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
-
-    if (self) {
-        return self->HandleOverlayMessage(msg, wParam, lParam);
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+    return self ? self->HandleRenderMessage(msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-LRESULT IslandWindow::HandleOverlayMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == WM_TIMER || msg == WM_LBUTTONUP || msg == WM_LBUTTONDOWN ||
-        msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_MOUSEWHEEL ||
-        msg == WM_MOUSELEAVE || msg == WM_CLIPBOARDUPDATE) {
-        m_dirty = true;
+LRESULT CALLBACK IslandWindow::HitWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    IslandWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<IslandWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_hitHwnd = hwnd;
+    } else {
+        self = reinterpret_cast<IslandWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
+    return self ? self->HandleHitMessage(msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT IslandWindow::HandleHitMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto clientToRenderDip = [&](LPARAM lp, float& outDipX, float& outDipY) {
+        POINT sp{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ClientToScreen(m_hitHwnd, &sp);
+        const float totalScale = m_dpiScale * EffectiveScale();
+        outDipX = (static_cast<float>(sp.x) - static_cast<float>(m_overlayX)) / totalScale;
+        outDipY = (static_cast<float>(sp.y) - static_cast<float>(m_overlayY)) / totalScale;
+    };
+
     switch (msg) {
-    case WM_MOUSEACTIVATE: {
-        // 默认绝不抢占前台窗口焦点；仅在点击随手记输入框时允许激活输入
-        POINT pt{};
-        GetCursorPos(&pt);
-        ScreenToClient(m_overlayHwnd, &pt);
-        float dipX = static_cast<float>(pt.x) / m_dpiScale;
-        float dipY = static_cast<float>(pt.y) / m_dpiScale;
-        if (IsPointInNotesInput(dipX, dipY)) {
-            return MA_ACTIVATE;
-        }
-        return MA_NOACTIVATE;
+    case WM_NCHITTEST:
+        return HTCLIENT;
+
+    case WM_ERASEBKGND: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        RECT rc{};
+        GetClientRect(m_hitHwnd, &rc);
+        FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        return 1;
     }
 
-    case WM_WINDOWPOSCHANGING: {
-        auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
-        if (wp && !m_allowElevate) {
-            wp->flags |= SWP_NOZORDER;
-        }
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(m_hitHwnd, &ps);
+        FillRect(hdc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        EndPaint(m_hitHwnd, &ps);
         return 0;
     }
 
-    case WM_NCHITTEST: {
-        POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        ScreenToClient(m_overlayHwnd, &pt);
-        float dipX = static_cast<float>(pt.x) / m_dpiScale;
-        float dipY = static_cast<float>(pt.y) / m_dpiScale;
-        return IsPointInCurrentCapsule(dipX, dipY) ? HTCLIENT : HTTRANSPARENT;
-    }
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
 
-    case WM_LBUTTONDOWN: {
-        float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
-        float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
-        if (m_expanded && m_activeTab == Tab::Music && m_ctx && m_ctx->Media().State().hasTimeline) {
-            if (PtInRectF(MusicSeekBarRect(), dipX, dipY)) {
-                m_draggingSeek = true;
-                SetCapture(m_overlayHwnd);
-                HandleMusicSeekDrag(dipX);
-                return 0;
-            }
-        }
+    case WM_MOUSEWHEEL: {
+        HandleWheel(GET_WHEEL_DELTA_WPARAM(wParam));
         return 0;
     }
 
     case WM_MOUSEMOVE: {
+        if (IsAltPassThroughActive()) {
+            m_altPassThrough = true;
+            m_altAlpha.target = 0.30f;
+            SetHitWindowPassThrough(true);
+            SetTimer(m_renderHwnd, kTimerAltPoll, 32, nullptr);
+            m_dirty = true;
+            if (m_ctx) m_ctx->RequestFrame();
+            return 0;
+        }
+
+        clientToRenderDip(lParam, m_mouseDipX, m_mouseDipY);
+        MarkCursorActivity();
+
         if (!m_trackingMouse) {
+            ClickAuditLog::Instance().Log("HIT", "IslandHit WM_MOUSEMOVE enter dip=(%.1f,%.1f) state=%d",
+                                          m_mouseDipX, m_mouseDipY, static_cast<int>(m_state));
             TRACKMOUSEEVENT tme{};
             tme.cbSize = sizeof(tme);
             tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = m_overlayHwnd;
+            tme.hwndTrack = m_hitHwnd;
             TrackMouseEvent(&tme);
             m_trackingMouse = true;
-            UpdateTargetSize();
-            m_dirty = true;
         }
-        KillTimer(m_overlayHwnd, kTimerAutoCollapse);
-        m_mouseDipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
-        m_mouseDipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
+
+        const bool inCap = IsPointInCurrentCapsule(m_mouseDipX, m_mouseDipY);
+        m_cursorInsideCapsule = inCap;
 
         if (m_draggingSeek) {
             HandleMusicSeekDrag(m_mouseDipX);
             return 0;
         }
 
-        // 鼠标移入收起态立即给予微弹性呼吸脉冲，经 75ms 丝滑展开（无需点击，且不抢焦点）
-        if (!m_expanded) {
-            if (!m_hoverExpandArmed) {
+        if (inCap) {
+            if (m_hoverOutGraceArmed) {
+                KillTimer(m_renderHwnd, kTimerHoverOutGrace);
+                m_hoverOutGraceArmed = false;
+            }
+            if (m_state != IslandState::Expanded && !m_hoverExpandArmed) {
+                SetTimer(m_renderHwnd, kTimerHoverExpand, kHoverExpandDelayMs, nullptr);
                 m_hoverExpandArmed = true;
-                m_width.velocity += 220.0f;
-                m_height.velocity += 45.0f;
-                m_dirty = true;
-                if (m_ctx) {
-                    m_ctx->RequestFrame();
-                }
-                SetTimer(m_overlayHwnd, kTimerHoverExpand, 75, nullptr);
             }
-        } else if (m_ctx) {
-            // 展开态页签轨道光标跟随 + 停驻 140ms 自动切换
-            D2D1_RECT_F cap = CurrentCapsuleRectDip();
-            const float railL = cap.left + 10.0f;
-            const float railR = railL + 6.0f * 62.0f - 2.0f;
-            if (m_mouseDipX >= railL && m_mouseDipX <= railR &&
-                m_mouseDipY >= cap.top + 8.0f && m_mouseDipY <= cap.top + 42.0f) {
-                int tabIdx = std::clamp(static_cast<int>((m_mouseDipX - (cap.left + 12.0f)) / 62.0f), 0, 5);
-                m_tabPillX.target = static_cast<float>(tabIdx) * 62.0f;
-                if (tabIdx != m_hoveredTab) {
-                    m_hoveredTab = tabIdx;
-                    if (tabIdx != static_cast<int>(m_activeTab)) {
-                        m_dwellPendingTab = tabIdx;
-                        SetTimer(m_overlayHwnd, kTimerTabDwell, 140, nullptr);
-                    } else {
-                        m_dwellPendingTab = -1;
-                        KillTimer(m_overlayHwnd, kTimerTabDwell);
-                    }
-                }
-            } else if (m_hoveredTab != -1) {
-                m_hoveredTab = -1;
-                m_dwellPendingTab = -1;
-                KillTimer(m_overlayHwnd, kTimerTabDwell);
-                m_tabPillX.target = static_cast<float>(static_cast<int>(m_activeTab)) * 62.0f;
+        } else {
+            if (m_hoverExpandArmed) {
+                KillTimer(m_renderHwnd, kTimerHoverExpand);
+                m_hoverExpandArmed = false;
             }
-            m_dirty = true;
-            m_ctx->RequestFrame();
+            if (m_state == IslandState::Expanded && !m_pinned && !m_hoverOutGraceArmed) {
+                SetTimer(m_renderHwnd, kTimerHoverOutGrace, kHoverOutGraceMs, nullptr);
+                m_hoverOutGraceArmed = true;
+            }
         }
+
+        if (m_state == IslandState::Expanded) {
+            const D2D1_RECT_F card = CurrentCapsuleRectDip();
+            int newHovTab = -1;
+            for (int i = 0; i < kTabCount; ++i) {
+                if (PtInRectF(TabRect(card, i), m_mouseDipX, m_mouseDipY)) {
+                    newHovTab = i;
+                    break;
+                }
+            }
+            if (newHovTab != m_hoveredTab) {
+                m_hoveredTab = newHovTab;
+                m_dirty = true;
+                if (m_ctx) m_ctx->RequestFrame();
+            }
+        }
+
+        if (m_state == IslandState::Expanded && m_activeTab == Tab::Music) {
+            const D2D1_RECT_F body = ContentBodyRect(CurrentCapsuleRectDip());
+            const bool seekHov = PtInRectF(MusicSeekBarHitRect(body), m_mouseDipX, m_mouseDipY);
+            if (seekHov != m_seekHovered) {
+                m_seekHovered = seekHov;
+                m_seekThickness.target = (seekHov || m_draggingSeek) ? 7.2f : 5.0f;
+            }
+            int newHovBtn = -1;
+            if (PtInRectF(MusicPrevBtnRect(body), m_mouseDipX, m_mouseDipY)) newHovBtn = 0;
+            else if (PtInRectF(MusicPlayBtnRect(body), m_mouseDipX, m_mouseDipY)) newHovBtn = 1;
+            else if (PtInRectF(MusicNextBtnRect(body), m_mouseDipX, m_mouseDipY)) newHovBtn = 2;
+            if (newHovBtn != m_hoveredButton) {
+                m_hoveredButton = newHovBtn;
+                for (int i = 0; i < 3; ++i) {
+                    m_btnScale[i].target = (m_pressedButton == i) ? 0.88f : ((m_hoveredButton == i) ? 1.07f : 1.0f);
+                }
+            }
+        }
+
+        UpdatePetGazeFromGlobalCursor();
+        m_dirty = true;
+        if (m_ctx) m_ctx->RequestFrame();
         return 0;
     }
 
-    case WM_MOUSELEAVE:
+    case WM_MOUSELEAVE: {
         m_trackingMouse = false;
-        m_hoverExpandArmed = false;
-        m_hoveredTab = -1;
-        m_dwellPendingTab = -1;
-        KillTimer(m_overlayHwnd, kTimerHoverExpand);
-        KillTimer(m_overlayHwnd, kTimerTabDwell);
-        m_tabPillX.target = static_cast<float>(static_cast<int>(m_activeTab)) * 62.0f;
-        m_mouseDipX = -1.0f;
-        m_mouseDipY = -1.0f;
-        if (m_expanded && !m_pinned && !m_inputFocused) {
-            SetTimer(m_overlayHwnd, kTimerAutoCollapse, 400, nullptr);
-        } else if (!m_expanded) {
-            UpdateTargetSize();
-            m_dirty = true;
-        }
-        if (m_ctx) {
-            m_ctx->RequestFrame();
-        }
-        return 0;
+        m_cursorInsideCapsule = false;
+        m_mouseDipX = -1000.0f;
+        m_mouseDipY = -1000.0f;
+        m_petHovered = false;
+        m_petSmile.target = 0.0f;
+        m_petTilt.target = 0.0f;
+        m_hoveredButton = -1;
+        m_seekHovered = false;
+        if (!m_draggingSeek) m_seekThickness.target = 5.0f;
+        for (int i = 0; i < 3; ++i) m_btnScale[i].target = 1.0f;
 
-    case WM_INPUT:
-        UpdatePetGazeFromGlobalCursor();
-        return 0;
-
-    case WM_LBUTTONUP: {
-        if (m_draggingSeek) {
-            m_draggingSeek = false;
-            ReleaseCapture();
-            return 0;
+        if (m_hoverExpandArmed) {
+            KillTimer(m_renderHwnd, kTimerHoverExpand);
+            m_hoverExpandArmed = false;
         }
-        float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
-        float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
+        if (m_state == IslandState::Expanded && !m_pinned && !m_draggingSeek && !m_hoverOutGraceArmed) {
+            SetTimer(m_renderHwnd, kTimerHoverOutGrace, kHoverOutGraceMs, nullptr);
+            m_hoverOutGraceArmed = true;
+        }
+        m_dirty = true;
+        if (m_ctx) m_ctx->RequestFrame();
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        float dipX = 0.0f, dipY = 0.0f;
+        clientToRenderDip(lParam, dipX, dipY);
+        ClickAuditLog::Instance().Log("HIT", "IslandHit WM_LBUTTONDOWN dip=(%.1f,%.1f) state=%d tab=%d cap=0x%p",
+                                      dipX, dipY, static_cast<int>(m_state), static_cast<int>(m_activeTab),
+                                      static_cast<void*>(GetCapture()));
+        MarkCursorActivity();
+
+        if (m_state == IslandState::Expanded) {
+            const D2D1_RECT_F card = CurrentCapsuleRectDip();
+            int newHovTab = -1;
+            for (int i = 0; i < kTabCount; ++i) {
+                if (PtInRectF(TabRect(card, i), m_mouseDipX, m_mouseDipY)) {
+                    newHovTab = i;
+                    break;
+                }
+            }
+            if (newHovTab != m_hoveredTab) {
+                m_hoveredTab = newHovTab;
+                m_dirty = true;
+                if (m_ctx) m_ctx->RequestFrame();
+            }
+        }
+
+        if (m_state == IslandState::Expanded && m_activeTab == Tab::Music) {
+            const D2D1_RECT_F body = ContentBodyRect(CurrentCapsuleRectDip());
+            if (PtInRectF(MusicSeekBarHitRect(body), dipX, dipY)) {
+                m_draggingSeek = true;
+                m_seekThickness.target = 7.5f;
+                SetCapture(m_hitHwnd);
+                HandleMusicSeekDrag(dipX);
+                return 0;
+            }
+            if (PtInRectF(MusicPrevBtnRect(body), dipX, dipY)) m_pressedButton = 0;
+            else if (PtInRectF(MusicPlayBtnRect(body), dipX, dipY)) m_pressedButton = 1;
+            else if (PtInRectF(MusicNextBtnRect(body), dipX, dipY)) m_pressedButton = 2;
+            if (m_pressedButton >= 0) {
+                m_btnScale[m_pressedButton].target = 0.88f;
+                m_dirty = true;
+                if (m_ctx) m_ctx->RequestFrame();
+                return 0;
+            }
+        }
         HandleClick(dipX, dipY);
         return 0;
     }
 
-    case WM_MOUSEWHEEL: {
-        if (m_expanded) {
-            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            int step = (delta > 0) ? -1 : 1;
-            if (m_activeTab == Tab::Clipboard) {
-                m_clipScroll = std::max(0, m_clipScroll + step);
-                if (m_ctx) {
-                    m_ctx->RequestFrame();
-                }
-            } else if (m_activeTab == Tab::Notes) {
-                m_noteScroll = std::max(0, m_noteScroll + step);
-                if (m_ctx) {
-                    m_ctx->RequestFrame();
-                }
-            } else if (m_activeTab == Tab::AiQuota) {
-                m_aiScroll = std::max(0, m_aiScroll + step);
-                if (m_ctx) {
-                    m_ctx->RequestFrame();
-                }
-            } else if (m_activeTab == Tab::Mail) {
-                m_mailScroll = std::max(0, m_mailScroll + step);
-                if (m_ctx) {
-                    m_ctx->RequestFrame();
-                }
+    case WM_LBUTTONUP: {
+        float dipX = 0.0f, dipY = 0.0f;
+        clientToRenderDip(lParam, dipX, dipY);
+        MarkCursorActivity();
+
+        if (GetCapture() == m_hitHwnd) {
+            ReleaseCapture();
+        }
+        if (m_draggingSeek) {
+            m_draggingSeek = false;
+            m_seekThickness.target = m_seekHovered ? 7.2f : 5.0f;
+            if (!IsPointInCurrentCapsule(dipX, dipY) && !m_pinned && !m_hoverOutGraceArmed) {
+                SetTimer(m_renderHwnd, kTimerHoverOutGrace, kHoverOutGraceMs, nullptr);
+                m_hoverOutGraceArmed = true;
             }
+            m_dirty = true;
+            if (m_ctx) m_ctx->RequestFrame();
+            return 0;
+        }
+        if (m_pressedButton >= 0) {
+            const int pressed = m_pressedButton;
+            m_pressedButton = -1;
+            m_btnScale[pressed].target = (m_hoveredButton == pressed) ? 1.07f : 1.0f;
+            HandleClick(dipX, dipY);
+            m_dirty = true;
+            if (m_ctx) m_ctx->RequestFrame();
+            return 0;
         }
         return 0;
     }
 
-    case WM_CHAR: {
-        if (m_inputFocused && m_expanded && m_activeTab == Tab::Notes) {
-            wchar_t ch = static_cast<wchar_t>(wParam);
-            if (ch == L'\r') {
-                if (m_notes.AddNote(m_noteInput)) {
-                    m_noteInput.clear();
-                    m_noteScroll = 0;
-                }
-            } else if (ch == L'\b') {
-                if (!m_noteInput.empty()) {
-                    m_noteInput.pop_back();
-                }
-            } else if (ch >= 0x20 && m_noteInput.size() < 80) {
-                m_noteInput.push_back(ch);
-            }
-            if (m_ctx) {
-                m_ctx->RequestFrame();
-            }
-            return 0;
-        }
-        break;
-    }
-
-    case WM_KEYDOWN: {
-        if (m_inputFocused && wParam == VK_ESCAPE) {
-            m_inputFocused = false;
-            if (m_ctx) {
-                m_ctx->RequestFrame();
-            }
-            return 0;
-        }
-        break;
-    }
-
+    case WM_RBUTTONUP:
+    case WM_CANCELMODE:
     case WM_KILLFOCUS:
-        if (m_inputFocused) {
-            m_inputFocused = false;
-            if (m_expanded && !m_pinned && !m_trackingMouse) {
-                SetTimer(m_overlayHwnd, kTimerAutoCollapse, 420, nullptr);
-            }
-            if (m_ctx) {
-                m_ctx->RequestFrame();
-            }
+    case WM_CAPTURECHANGED:
+        if (GetCapture() == m_hitHwnd) {
+            ReleaseCapture();
         }
-        return 0;
-
-    case WM_CLIPBOARDUPDATE:
-        if (m_clipboard.OnClipboardUpdate() && m_expanded && m_activeTab == Tab::Clipboard && m_ctx) {
-            m_ctx->RequestFrame();
-        }
-        return 0;
-
-    case WM_POWERBROADCAST:
-        if (wParam == PBT_APMPOWERSTATUSCHANGE) {
-            RefreshPowerStatus();
-            UpdateTargetSize();
-            if (m_ctx) {
-                m_ctx->RequestFrame();
-            }
-        }
-        return TRUE;
-
-    case WM_TIMER:
-        if (wParam == kTimerHoverExpand) {
-            KillTimer(m_overlayHwnd, kTimerHoverExpand);
-            m_hoverExpandArmed = false;
-            if (m_trackingMouse && !m_expanded) {
-                SetExpanded(true);
-            }
-        } else if (wParam == kTimerAutoCollapse) {
-            KillTimer(m_overlayHwnd, kTimerAutoCollapse);
-            if (!m_trackingMouse && !m_pinned && !m_inputFocused) {
-                SetExpanded(false);
-            }
-        } else if (wParam == kTimerPetBlink) {
-            KillTimer(m_overlayHwnd, kTimerPetBlink);
-            if (m_petEnabled && !m_fullscreenHidden) {
-                m_petBlinking = true;
-                m_petBlinkPhase = 0.0f;
-                ScheduleNextPetBlink();
-                if (m_ctx) {
-                    m_ctx->RequestFrame();
-                }
-            }
-        } else if (wParam == kTimerNextLyric) {
-            KillTimer(m_overlayHwnd, kTimerNextLyric);
-            SyncLyricsAndPlaybackTimers();
-            if (m_ctx) {
-                m_ctx->RequestFrame();
-            }
-        } else if (wParam == kTimerPlaybackTick) {
-            if (m_ctx && m_ctx->Media().State().isPlaying && !m_fullscreenHidden) {
-                m_ctx->RequestFrame();
-            } else {
-                KillTimer(m_overlayHwnd, kTimerPlaybackTick);
-            }
-        } else if (wParam == kTimerMailAlert) {
-            KillTimer(m_overlayHwnd, kTimerMailAlert);
-            m_mailAlertActive = false;
-            UpdateTargetSize();
-            if (m_ctx) {
-                m_ctx->RequestFrame();
-            }
-        } else if (wParam == kTimerMinuteClock) {
-            KillTimer(m_overlayHwnd, kTimerMinuteClock);
-            RefreshCompactClockText();
-            ScheduleMinuteClockTimer();
-            if (!m_expanded && m_ctx) {
-                m_ctx->RequestFrame();
-            }
-        } else if (wParam == kTimerTabDwell) {
-            KillTimer(m_overlayHwnd, kTimerTabDwell);
-            if (m_expanded && m_dwellPendingTab >= 0 && m_dwellPendingTab < 6 &&
-                m_dwellPendingTab != static_cast<int>(m_activeTab)) {
-                m_activeTab = static_cast<Tab>(m_dwellPendingTab);
-                m_tabPillX.target = static_cast<float>(m_dwellPendingTab) * 62.0f;
-                m_tabContentAlpha.Snap(0.18f);
-                m_tabContentAlpha.target = 1.0f;
-                m_inputFocused = false;
-                SyncSysPerfTimer();
-                if (m_activeTab == Tab::Overview) {
-                    UpdateHydrationTargets(false);
-                }
-                m_dirty = true;
-                if (m_ctx) {
-                    m_ctx->RequestFrame();
-                }
-            }
-            m_dwellPendingTab = -1;
-        } else if (wParam == kTimerSysPerf) {
-            if (m_expanded && m_activeTab == Tab::Overview && !m_fullscreenHidden) {
-                SampleSystemPerformance();
-                m_dirty = true;
-                if (m_ctx) {
-                    m_ctx->RequestFrame();
-                }
-            } else {
-                KillTimer(m_overlayHwnd, kTimerSysPerf);
-            }
-        } else if (wParam == kTimerFocusTick) {
-            if (m_focusRunning) {
-                if (m_focusRemainSec > 0) {
-                    --m_focusRemainSec;
-                }
-                if (m_focusRemainSec <= 0) {
-                    m_focusRunning = false;
-                    KillTimer(m_overlayHwnd, kTimerFocusTick);
-                    ShowToast(m_focusBreakMode ? L"休息结束，回到专注" : L"番茄专注完成！");
-                    m_focusBreakMode = !m_focusBreakMode;
-                    m_focusRemainSec = m_focusBreakMode ? 5 * 60 : 25 * 60;
-                }
-                m_dirty = true;
-                if (m_ctx) {
-                    m_ctx->RequestFrame();
-                }
-            } else {
-                KillTimer(m_overlayHwnd, kTimerFocusTick);
-            }
-        } else if (wParam == kTimerToastClear) {
-            KillTimer(m_overlayHwnd, kTimerToastClear);
-            m_toastText.clear();
-            if (m_ctx) {
-                m_ctx->RequestFrame();
-            }
-        }
-        return 0;
-
-    case WM_DPICHANGED:
-        RefreshDisplayGeometry();
+        m_draggingSeek = false;
+        m_pressedButton = -1;
         return 0;
 
     default:
         break;
     }
+    return DefWindowProcW(m_hitHwnd, msg, wParam, lParam);
+}
 
-    return DefWindowProcW(m_overlayHwnd, msg, wParam, lParam);
+LRESULT IslandWindow::HandleRenderMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+
+    case WM_CLIPBOARDUPDATE: {
+        // 严禁在 UI 主线程同步 OpenClipboard / 读大图 / 写盘：仅发 150ms 防抖信号交给后台线程
+        if (!m_clipboard.ShouldIgnoreUpdate() && m_renderHwnd) {
+            SetTimer(m_renderHwnd, kTimerClipboardDebounce, 150, nullptr);
+        }
+        return 0;
+    }
+
+    case kMsgClipboardTextReady: {
+        std::unique_ptr<std::wstring> txt(reinterpret_cast<std::wstring*>(lParam));
+        if (txt && m_clipboard.AddTextItemAsync(std::move(*txt))) {
+            const auto& items = m_clipboard.Items();
+            if (!items.empty()) {
+                const std::wstring otp = ExtractOtpCode(items.front());
+                if (!otp.empty()) {
+                    ShowToast(L"已识别验证码 " + otp, 3000);
+                }
+            }
+            m_dirty = true;
+            if (m_ctx) m_ctx->RequestFrame();
+        }
+        return 0;
+    }
+
+    case WM_INPUT: {
+        const bool altNow = IsAltPassThroughActive();
+        if (altNow != m_altPassThrough) {
+            m_altPassThrough = altNow;
+            m_altAlpha.target = altNow ? 0.30f : 1.0f;
+            SetHitWindowPassThrough(altNow);
+            if (altNow) SetTimer(m_renderHwnd, kTimerAltPoll, 32, nullptr);
+            else KillTimer(m_renderHwnd, kTimerAltPoll);
+            m_dirty = true;
+            if (m_ctx) m_ctx->RequestFrame();
+        }
+        if (m_petEnabled && !m_fullscreenHidden) {
+            MarkCursorActivity();
+            UpdatePetGazeFromGlobalCursor();
+            if (m_ctx && (!IsSpringSettled(m_petLookX) || !IsSpringSettled(m_petLookY))) {
+                m_ctx->RequestFrame();
+            }
+        }
+        return 0;
+    }
+
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMPOWERSTATUSCHANGE) {
+            RefreshPowerStatus();
+            UpdateTargetState();
+            m_dirty = true;
+            if (m_ctx) m_ctx->RequestFrame();
+        }
+        return TRUE;
+
+    case WM_TIMER: {
+        switch (wParam) {
+        case kTimerHoverExpand:
+            KillTimer(m_renderHwnd, kTimerHoverExpand);
+            m_hoverExpandArmed = false;
+            if (m_cursorInsideCapsule && !m_fullscreenHidden && !IsAltPassThroughActive()) {
+                EnterExpandedState(true);
+            }
+            return 0;
+
+        case kTimerHoverOutGrace:
+            KillTimer(m_renderHwnd, kTimerHoverOutGrace);
+            m_hoverOutGraceArmed = false;
+            if (!m_cursorInsideCapsule && !m_draggingSeek && !m_pinned) {
+                RequestCollapseState();
+            }
+            return 0;
+
+        case kTimerMinuteClock:
+            RefreshCompactClockText();
+            RefreshPowerStatus();
+            ScheduleMinuteClockTimer();
+            UpdateTargetState();
+            m_dirty = true;
+            if (m_ctx) m_ctx->RequestFrame();
+            return 0;
+
+        case kTimerPetBlink: {
+            KillTimer(m_renderHwnd, kTimerPetBlink);
+            if (m_petEnabled && !m_fullscreenHidden) {
+                static thread_local std::mt19937 rng{ std::random_device{}() };
+                std::uniform_int_distribution<int> dblDist(0, 99);
+                m_petBlinking = true;
+                m_petBlinkElapsed = 0.0f;
+                m_petDoubleBlinkPending = (dblDist(rng) < 20);
+                m_dirty = true;
+                if (m_ctx) m_ctx->RequestFrame();
+            }
+            return 0;
+        }
+
+        case kTimerDoubleBlink:
+            KillTimer(m_renderHwnd, kTimerDoubleBlink);
+            if (m_petEnabled && !m_fullscreenHidden) {
+                m_petBlinking = true;
+                m_petBlinkElapsed = 0.0f;
+                m_dirty = true;
+                if (m_ctx) m_ctx->RequestFrame();
+            }
+            return 0;
+
+        case kTimerIdleSuspend:
+            KillTimer(m_renderHwnd, kTimerIdleSuspend);
+            return 0;
+
+        case kTimerAltPoll:
+            if (!IsAltPassThroughActive()) {
+                KillTimer(m_renderHwnd, kTimerAltPoll);
+                m_altPassThrough = false;
+                m_altAlpha.target = 1.0f;
+                SetHitWindowPassThrough(false);
+                m_dirty = true;
+                if (m_ctx) m_ctx->RequestFrame();
+            }
+            return 0;
+
+        case kTimerSysPerf:
+            SampleSystemPerformance();
+            m_dirty = true;
+            if (m_ctx) m_ctx->RequestFrame();
+            return 0;
+
+        case kTimerFocusTick:
+            if (m_focusRunning) {
+                if (m_focusRemainSec > 0) {
+                    --m_focusRemainSec;
+                } else {
+                    m_focusBreakMode = !m_focusBreakMode;
+                    m_focusRemainSec = m_focusBreakMode ? (5 * 60) : (25 * 60);
+                    ShowToast(m_focusBreakMode ? L"专注完成，休息 5 分钟" : L"休息结束，开始新一轮专注", 3500);
+                }
+                m_dirty = true;
+                if (m_ctx) m_ctx->RequestFrame();
+            }
+            return 0;
+
+        case kTimerToastClear:
+            KillTimer(m_renderHwnd, kTimerToastClear);
+            m_toastText.clear();
+            UpdateTargetState();
+            m_dirty = true;
+            if (m_ctx) m_ctx->RequestFrame();
+            return 0;
+
+        case kTimerClipboardDebounce: {
+            KillTimer(m_renderHwnd, kTimerClipboardDebounce);
+            HWND targetHwnd = m_renderHwnd;
+            // 在后台线程检查并仅读取纯文本（自动忽略截图大图，0ms 阻塞 UI 线程）
+            std::thread([targetHwnd]() {
+                if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+                    return;
+                }
+                if (!OpenClipboard(nullptr)) {
+                    return;
+                }
+                std::wstring text;
+                HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+                if (hData) {
+                    const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(hData));
+                    if (ptr) {
+                        size_t len = wcsnlen(ptr, 4096);
+                        text.assign(ptr, len);
+                        GlobalUnlock(hData);
+                    }
+                }
+                CloseClipboard();
+                if (!text.empty() && targetHwnd && IsWindow(targetHwnd)) {
+                    auto* p = new std::wstring(std::move(text));
+                    if (!PostMessageW(targetHwnd, kMsgClipboardTextReady, 0, reinterpret_cast<LPARAM>(p))) {
+                        delete p;
+                    }
+                }
+            }).detach();
+            return 0;
+        }
+
+        case kTimerExpandGuard: {
+            if (m_state != IslandState::Expanded || m_fullscreenHidden) {
+                KillTimer(m_renderHwnd, kTimerExpandGuard);
+                m_expandOutsideSinceMs = 0;
+                return 0;
+            }
+            if (m_pinned || m_draggingSeek) {
+                m_expandOutsideSinceMs = 0;
+                return 0;
+            }
+            POINT pt{};
+            if (GetCursorPos(&pt)) {
+                const D2D1_RECT_F cap = CurrentCapsuleRectDip();
+                const float totalScale = m_dpiScale * EffectiveScale();
+                RECT capScreen{};
+                capScreen.left = m_overlayX + static_cast<LONG>(std::floor(cap.left * totalScale));
+                capScreen.top = m_overlayY + static_cast<LONG>(std::floor(cap.top * totalScale));
+                capScreen.right = m_overlayX + static_cast<LONG>(std::ceil(cap.right * totalScale));
+                capScreen.bottom = m_overlayY + static_cast<LONG>(std::ceil(cap.bottom * totalScale));
+                if (PtInRect(&capScreen, pt)) {
+                    m_expandOutsideSinceMs = 0;
+                } else {
+                    const ULONGLONG now = GetTickCount64();
+                    if (m_expandOutsideSinceMs == 0) {
+                        m_expandOutsideSinceMs = now;
+                    } else if (now - m_expandOutsideSinceMs >= 300) {
+                        ClickAuditLog::Instance().Log(
+                            "IslandGuard",
+                            "cursor outside >=300ms pt=(%ld,%ld) cap=(%ld,%ld,%ld,%ld) -> force collapse",
+                            pt.x, pt.y, capScreen.left, capScreen.top, capScreen.right, capScreen.bottom);
+                        RequestCollapseState();
+                    }
+                }
+            }
+            return 0;
+        }
+
+        default:
+            break;
+        }
+        return 0;
+    }
+
+    case WM_DPICHANGED:
+        RefreshDisplayGeometry();
+        if (m_ctx) m_ctx->RequestFrame();
+        return 0;
+
+    default:
+        break;
+    }
+    return DefWindowProcW(m_renderHwnd, msg, wParam, lParam);
 }
 
 } // namespace lg

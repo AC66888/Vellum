@@ -17,6 +17,8 @@ public:
     void DetachListener(HWND hwnd);
 
     bool OnClipboardUpdate();
+    bool AddTextItemAsync(std::wstring text);
+    bool ShouldIgnoreUpdate();
     bool CopyItemToSystem(size_t index);
     bool DeleteItem(size_t index);
     void ClearAll();

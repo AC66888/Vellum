@@ -53,6 +53,14 @@ if (Test-Path $TapDllPath) {
 }
 Copy-Item -Path (Join-Path $RootDir "README.md") -Destination (Join-Path $StageDir "README.md") -Force
 Copy-Item -Path (Join-Path $RootDir "LICENSE") -Destination (Join-Path $StageDir "LICENSE") -Force
+if (Test-Path (Join-Path $RootDir "glass_profile.json")) {
+    Copy-Item -Path (Join-Path $RootDir "glass_profile.json") -Destination (Join-Path $StageDir "glass_profile.json") -Force
+    Copy-Item -Path (Join-Path $RootDir "glass_profile.json") -Destination (Join-Path $BuildDir "Release\glass_profile.json") -Force
+}
+if (Test-Path (Join-Path $RootDir "shaders")) {
+    Copy-Item -Path (Join-Path $RootDir "shaders") -Destination (Join-Path $StageDir "shaders") -Recurse -Force
+    Copy-Item -Path (Join-Path $RootDir "shaders") -Destination (Join-Path $BuildDir "Release\shaders") -Recurse -Force
+}
 
 # 写入干净的默认配置（不含开发者本机临时记录）
 $DefaultConfig = @'

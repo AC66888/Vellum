@@ -279,6 +279,16 @@ bool IconCache::ResolveDroppedFile(const std::wstring& filePath, ResolvedAppInfo
                 }
             }
         }
+    } else if (ext == L".url") {
+        wchar_t iconFile[MAX_PATH]{};
+        GetPrivateProfileStringW(L"InternetShortcut", L"IconFile", L"", iconFile, MAX_PATH, filePath.c_str());
+        if (iconFile[0] != L'\0') {
+            wchar_t expandedIcon[MAX_PATH]{};
+            if (ExpandEnvironmentStringsW(iconFile, expandedIcon, MAX_PATH) > 0 && PathFileExistsW(expandedIcon)) {
+                outInfo.iconPath = expandedIcon;
+                outInfo.iconIndex = static_cast<int>(GetPrivateProfileIntW(L"InternetShortcut", L"IconIndex", 0, filePath.c_str()));
+            }
+        }
     }
 
     return true;
@@ -371,6 +381,24 @@ ComPtr<ID2D1Bitmap1> IconCache::GetIconBitmap(
 
 void IconCache::Evict(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex) {
     m_cache.erase(MakeCacheKey(appPath, iconPath, iconIndex));
+}
+
+ComPtr<ID2D1Bitmap1> IconCache::GetCachedByAppKey(const std::wstring& appKey) const {
+    if (appKey.empty()) return nullptr;
+    auto it = m_cache.find(L"appkey:" + appKey);
+    return (it != m_cache.end()) ? it->second : nullptr;
+}
+
+void IconCache::PutCachedByAppKey(const std::wstring& appKey, ComPtr<ID2D1Bitmap1> bmp) {
+    if (!appKey.empty() && bmp) {
+        m_cache[L"appkey:" + appKey] = std::move(bmp);
+    }
+}
+
+void IconCache::EvictByAppKey(const std::wstring& appKey) {
+    if (!appKey.empty()) {
+        m_cache.erase(L"appkey:" + appKey);
+    }
 }
 
 void IconCache::Clear() {

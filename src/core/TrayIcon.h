@@ -12,8 +12,6 @@ public:
         std::function<void()> onOpenSettings;
         std::function<void()> onOpenControlCenter;
         std::function<void()> onOpenLauncher;
-        std::function<bool()> isIslandEnabled;
-        std::function<void()> onToggleIsland;
         std::function<bool()> isStatusBarEnabled;
         std::function<void()> onToggleStatusBar;
         std::function<bool()> isClockWidgetEnabled;

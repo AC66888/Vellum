@@ -4,10 +4,12 @@
 
 #include <wincodec.h>
 #include <winhttp.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -22,6 +24,87 @@ namespace wmc = winrt::Windows::Media::Control;
 namespace wss = winrt::Windows::Storage::Streams;
 
 namespace {
+
+std::wstring ToLowerWide(std::wstring s) {
+    for (wchar_t& c : s) {
+        if (c >= L'A' && c <= L'Z') {
+            c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+    }
+    return s;
+}
+
+std::wstring GetExeStemFromHwnd(HWND hwnd) {
+    if (!hwnd) return {};
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return {};
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return {};
+    wchar_t buf[MAX_PATH]{};
+    DWORD sz = MAX_PATH;
+    std::wstring out;
+    if (QueryFullProcessImageNameW(hProc, 0, buf, &sz)) {
+        out = ToLowerWide(std::filesystem::path(buf).stem().wstring());
+    }
+    CloseHandle(hProc);
+    return out;
+}
+
+bool AppIdMatchesExeStem(const std::wstring& appId, const std::wstring& exeStem) {
+    if (appId.empty() || exeStem.empty()) {
+        return false;
+    }
+    const std::wstring appLow = ToLowerWide(appId);
+    // 去掉可能的 .exe 后缀
+    std::wstring appStem = appLow;
+    if (appStem.size() > 4 && appStem.compare(appStem.size() - 4, 4, L".exe") == 0) {
+        appStem.resize(appStem.size() - 4);
+    }
+    if (appStem == exeStem) {
+        return true;
+    }
+    if (appStem.find(exeStem) != std::wstring::npos || exeStem.find(appStem) != std::wstring::npos) {
+        return true;
+    }
+    return false;
+}
+
+MediaService* g_activeMediaService = nullptr;
+
+std::wstring FriendlyAppName(const std::wstring& appId) {
+    const std::wstring low = ToLowerWide(appId);
+    if (low.find(L"cloudmusic") != std::wstring::npos) return L"网易云音乐";
+    if (low.find(L"qqmusic") != std::wstring::npos) return L"QQ音乐";
+    if (low.find(L"kugou") != std::wstring::npos) return L"酷狗音乐";
+    if (low.find(L"kuwo") != std::wstring::npos) return L"酷我音乐";
+    if (low.find(L"spotify") != std::wstring::npos) return L"Spotify";
+    if (low.find(L"applemusic") != std::wstring::npos) return L"Apple Music";
+    if (low.find(L"msedge") != std::wstring::npos) return L"Edge";
+    if (low.find(L"chrome") != std::wstring::npos) return L"Chrome";
+    if (low.find(L"firefox") != std::wstring::npos) return L"Firefox";
+    return appId;
+}
+
+std::wstring StripTitleBrackets(const std::wstring& s) {
+    // 去掉中文/英文括号里的版本后缀，如 "南方姑娘（弹唱版）" -> "南方姑娘"
+    std::wstring out;
+    out.reserve(s.size());
+    int depth = 0;
+    for (wchar_t ch : s) {
+        if (ch == L'(' || ch == L'（' || ch == L'[' || ch == L'【') {
+            ++depth;
+        } else if (ch == L')' || ch == L'）' || ch == L']' || ch == L'】') {
+            if (depth > 0) --depth;
+        } else if (depth == 0) {
+            out.push_back(ch);
+        }
+    }
+    while (!out.empty() && (out.back() == L' ' || out.back() == L'\t' || out.back() == L'-')) {
+        out.pop_back();
+    }
+    return out.empty() ? s : out;
+}
 
 std::string UrlEncodeUtf8(const std::string& s) {
     static constexpr char kHex[] = "0123456789ABCDEF";
@@ -40,45 +123,54 @@ std::string UrlEncodeUtf8(const std::string& s) {
     return out;
 }
 
-std::string HttpGetHttps(const wchar_t* host, const std::wstring& pathAndQuery) {
-    std::string body;
-    HINTERNET hSession = WinHttpOpen(L"LiquidGlass/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
-    if (!hSession) {
-        return body;
-    }
-    WinHttpSetTimeouts(hSession, 4000, 4000, 4000, 4000);
-    HINTERNET hConnect = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (hConnect) {
-        HINTERNET hRequest = WinHttpOpenRequest(
-            hConnect, L"GET", pathAndQuery.c_str(), nullptr,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (hRequest) {
-            if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(hRequest, nullptr)) {
-                DWORD statusCode = 0;
-                DWORD statusSize = sizeof(statusCode);
-                WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-                if (statusCode == 200) {
-                    DWORD avail = 0;
-                    while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && body.size() < 262144) {
-                        size_t oldSize = body.size();
-                        body.resize(oldSize + avail);
-                        DWORD read = 0;
-                        if (!WinHttpReadData(hRequest, body.data() + oldSize, avail, &read) || read == 0) {
-                            body.resize(oldSize);
-                            break;
+std::string HttpGetHttps(const wchar_t* host, const std::wstring& pathAndQuery, const wchar_t* extraHeaders = nullptr) {
+    auto tryWith = [&](DWORD accessType) -> std::string {
+        std::string body;
+        HINTERNET hSession = WinHttpOpen(L"LiquidGlass/1.0", accessType, nullptr, nullptr, 0);
+        if (!hSession) {
+            return body;
+        }
+        WinHttpSetTimeouts(hSession, 6000, 6000, 6000, 6000);
+        HINTERNET hConnect = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (hConnect) {
+            HINTERNET hRequest = WinHttpOpenRequest(
+                hConnect, L"GET", pathAndQuery.c_str(), nullptr,
+                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+            if (hRequest) {
+                LPCWSTR hdrs = extraHeaders ? extraHeaders : WINHTTP_NO_ADDITIONAL_HEADERS;
+                DWORD hdrLen = extraHeaders ? static_cast<DWORD>(-1) : 0;
+                if (WinHttpSendRequest(hRequest, hdrs, hdrLen, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(hRequest, nullptr)) {
+                    DWORD statusCode = 0;
+                    DWORD statusSize = sizeof(statusCode);
+                    WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+                    if (statusCode == 200) {
+                        DWORD avail = 0;
+                        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && body.size() < 262144) {
+                            size_t oldSize = body.size();
+                            body.resize(oldSize + avail);
+                            DWORD read = 0;
+                            if (!WinHttpReadData(hRequest, body.data() + oldSize, avail, &read) || read == 0) {
+                                body.resize(oldSize);
+                                break;
+                            }
+                            body.resize(oldSize + read);
                         }
-                        body.resize(oldSize + read);
                     }
                 }
+                WinHttpCloseHandle(hRequest);
             }
-            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
         }
-        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return body;
+    };
+    std::string res = tryWith(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);
+    if (res.empty()) {
+        res = tryWith(WINHTTP_ACCESS_TYPE_DEFAULT_PROXY);
     }
-    WinHttpCloseHandle(hSession);
-    return body;
+    return res;
 }
 
 std::wstring MakeLyricsCacheFilePath(const std::wstring& trackKey) {
@@ -90,7 +182,7 @@ std::wstring MakeLyricsCacheFilePath(const std::wstring& trackKey) {
 
     size_t h = std::hash<std::wstring>{}(trackKey);
     wchar_t name[32]{};
-    swprintf_s(name, L"%016llx.lrc", static_cast<unsigned long long>(h));
+    swprintf_s(name, L"v2_%016llx.lrc", static_cast<unsigned long long>(h));
     return (dir / name).wstring();
 }
 
@@ -104,15 +196,26 @@ struct MediaService::Bridge {
     std::wstring title;
     std::wstring artist;
     bool isPlaying = false;
+    bool playbackDirty = false;
     bool hasSession = false;
     bool coverDirty = false;
-    std::vector<uint8_t> coverBytes;
+    std::vector<uint8_t> coverBgra;
+    UINT coverW = 0;
+    UINT coverH = 0;
+    D2D1_COLOR_F coverAccent = D2D1::ColorF(0.45f, 0.72f, 1.0f, 1.0f);
+    bool coverHasAccent = false;
     bool sessionReattachNeeded = false;
     bool timelineDirty = false;
+    bool cdpProgressDirty = false;
+    double cdpPosSec = 0.0;
+    double cdpDurSec = 0.0;
+    bool cdpIsPlaying = false;
+    bool cdpHasPlaying = false;
 
     bool lyricsDirty = false;
     std::wstring lyricsTrackKey;
     std::vector<LyricLine> lyrics;
+    double lyricsDurationSec = 0.0;
 };
 
 MediaService::~MediaService() {
@@ -133,17 +236,275 @@ bool MediaService::Initialize(GraphicsDevice& graphics, HWND hostHwnd, bool onli
 
     m_bridge = std::make_shared<Bridge>();
     m_bridge->notifyHwnd = m_hostHwnd;
+    g_activeMediaService = this;
+    m_fgHook = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        nullptr,
+        &MediaService::ForegroundWinEventProc,
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     InitSmtcAsync();
+    StartNcmCdpSyncThread();
     return true;
 }
 
+void MediaService::StartNcmCdpSyncThread() {
+    auto bridge = m_bridge;
+    if (!bridge) {
+        return;
+    }
+
+    // 后台低开销 CDP 毫秒级进度同步线程：
+    // 若网易云以 --remote-debugging-port=9222 启动，则通过原生 WinHTTP WebSocket 实时读取
+    // 网易云页面精确播放时间（每 120ms 校准一次），拖动网易云进度条零延迟同步；未开启时每 4s 静默探测一次，零开销。
+    std::thread([bridge]() {
+        while (bridge->alive.load(std::memory_order_acquire)) {
+            // 1. 探测 http://127.0.0.1:9222/json
+            std::string targetsJson;
+            HINTERNET hSess = WinHttpOpen(L"LiquidGlassCDP/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+            if (hSess) {
+                WinHttpSetTimeouts(hSess, 600, 600, 600, 600);
+                HINTERNET hConn = WinHttpConnect(hSess, L"127.0.0.1", 9222, 0);
+                if (hConn) {
+                    HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", L"/json", nullptr,
+                                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+                    if (hReq) {
+                        if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                            WinHttpReceiveResponse(hReq, nullptr)) {
+                            DWORD avail = 0;
+                            while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && targetsJson.size() < 65536) {
+                                size_t oldSz = targetsJson.size();
+                                targetsJson.resize(oldSz + avail);
+                                DWORD rd = 0;
+                                if (!WinHttpReadData(hReq, targetsJson.data() + oldSz, avail, &rd) || rd == 0) {
+                                    targetsJson.resize(oldSz);
+                                    break;
+                                }
+                                targetsJson.resize(oldSz + rd);
+                            }
+                        }
+                        WinHttpCloseHandle(hReq);
+                    }
+                    WinHttpCloseHandle(hConn);
+                }
+                WinHttpCloseHandle(hSess);
+            }
+
+            std::string wsPath;
+            if (!targetsJson.empty()) {
+                try {
+                    auto arr = nlohmann::json::parse(targetsJson);
+                    if (arr.is_array()) {
+                        for (const auto& item : arr) {
+                            if (item.value("type", "") != "page") continue;
+                            std::string wsUrl = item.value("webSocketDebuggerUrl", "");
+                            auto pos = wsUrl.find("/devtools/");
+                            if (pos != std::string::npos) {
+                                wsPath = wsUrl.substr(pos);
+                                // 优先选网易云主页面
+                                std::string url = item.value("url", "");
+                                if (url.find("orpheus") != std::string::npos || url.find("music") != std::string::npos) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } catch (...) {
+                }
+            }
+
+            if (wsPath.empty()) {
+                // 未开启 9222 调试端口，静默休眠 4 秒后重试
+                for (int k = 0; k < 40 && bridge->alive.load(std::memory_order_acquire); ++k) {
+                    Sleep(100);
+                }
+                continue;
+            }
+
+            // 2. 建立原生 WinHTTP WebSocket 连接，持续每 120ms 采样真实播放秒数
+            HINTERNET hWsSess = WinHttpOpen(L"LiquidGlassCDP/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+            if (!hWsSess) {
+                Sleep(1000);
+                continue;
+            }
+            WinHttpSetTimeouts(hWsSess, 1500, 1500, 1500, 1500);
+            HINTERNET hWsConn = WinHttpConnect(hWsSess, L"127.0.0.1", 9222, 0);
+            HINTERNET hWsReq = hWsConn
+                ? WinHttpOpenRequest(hWsConn, L"GET", ConfigManager::Utf8ToWide(wsPath).c_str(), nullptr,
+                                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0)
+                : nullptr;
+            HINTERNET hWs = nullptr;
+            if (hWsReq) {
+                WinHttpSetOption(hWsReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0);
+                if (WinHttpSendRequest(hWsReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(hWsReq, nullptr)) {
+                    hWs = WinHttpWebSocketCompleteUpgrade(hWsReq, 0);
+                }
+                WinHttpCloseHandle(hWsReq);
+            }
+
+            if (hWs) {
+                // 纯只读 DOM / 进度滑块零侵入同步：
+                // 严禁调用 legacyNativeCmder.appendRegisterCall('PlayProgress'/'Load', ...)，
+                // 网易云 3.1+ 的 registerCallMap 为空时会直接覆写 window.channel.registerCall，
+                // 导致网易云自身进度条回调被顶掉而彻底卡在 00:00 不动！
+                static constexpr char kEvalExpr[] =
+                    "(() => {"
+                    "  var parseT = function(s) {"
+                    "    var p = s.split(':').map(Number);"
+                    "    if (p.length === 2 && isFinite(p[0]) && isFinite(p[1])) return p[0] * 60 + p[1];"
+                    "    if (p.length === 3 && isFinite(p[0]) && isFinite(p[1]) && isFinite(p[2])) return p[0] * 3600 + p[1] * 60 + p[2];"
+                    "    return -1;"
+                    "  };"
+                    "  var st = window.__lgNcmDomSync || (window.__lgNcmDomSync = { lastCur: -1, lastTs: 0, moving: false });"
+                    "  var cur = -1, dur = 0;"
+                    "  var bestDiff = -1, bestMax = -1;"
+                    "  var nodes = document.querySelectorAll('.curtime-thumb, [class*=\"TimeWarpper\"], [class*=\"curtime\"], [class*=\"time\"]');"
+                    "  for (var i = 0; i < nodes.length; ++i) {"
+                    "    var txt = (nodes[i].textContent || '').trim();"
+                    "    var m = txt.match(/(\\d{1,2}:\\d{2}(?::\\d{2})?)\\s*\\/\\s*(\\d{1,2}:\\d{2}(?::\\d{2})?)/);"
+                    "    if (m) {"
+                    "      var c = parseT(m[1]), d = parseT(m[2]);"
+                    "      if (c >= 0 && d > 1) {"
+                    "        if (st.lastCur >= 0 && c !== st.lastCur && Math.abs(c - st.lastCur) <= 5) {"
+                    "          cur = c; dur = d; break;"
+                    "        }"
+                    "        if (c > bestMax || (c === bestMax && d > dur)) {"
+                    "          bestMax = c; cur = c; dur = d;"
+                    "        }"
+                    "      }"
+                    "    }"
+                    "  }"
+                    "  if (cur < 0) {"
+                    "    var aud = document.querySelector('audio');"
+                    "    if (aud && isFinite(aud.currentTime)) {"
+                    "      cur = aud.currentTime;"
+                    "      dur = isFinite(aud.duration) && aud.duration > 1 ? aud.duration : 0;"
+                    "      return JSON.stringify({ p: cur, d: dur, pl: !aud.paused });"
+                    "    }"
+                    "    return '';"
+                    "  }"
+                    "  var finePos = -1;"
+                    "  var sl = document.querySelector('[role=\"slider\"][aria-valuenow], input[type=\"range\"]');"
+                    "  if (sl) {"
+                    "    var vn = parseFloat(sl.getAttribute('aria-valuenow') || sl.value || '');"
+                    "    var vm = parseFloat(sl.getAttribute('aria-valuemax') || sl.max || '');"
+                    "    if (isFinite(vn) && isFinite(vm) && vm > 0) {"
+                    "      var est = (vm <= 1.01) ? (vn * dur) : ((vm <= 100.1 && dur > 105) ? (vn / 100 * dur) : (vn / vm * dur));"
+                    "      if (isFinite(est) && Math.abs(est - cur) <= 2.5) finePos = est;"
+                    "    }"
+                    "  }"
+                    "  var now = performance.now();"
+                    "  if (cur !== st.lastCur) {"
+                    "    st.moving = (st.lastCur >= 0 && cur > st.lastCur && (cur - st.lastCur) <= 3);"
+                    "    st.lastCur = cur;"
+                    "    st.lastTs = now;"
+                    "  } else if (now - st.lastTs > 1600) {"
+                    "    st.moving = false;"
+                    "  }"
+                    "  var pos = (finePos >= 0) ? finePos : (cur + (st.moving ? Math.min(Math.max((now - st.lastTs) / 1000, 0), 0.95) : 0));"
+                    "  return JSON.stringify({ p: pos, d: dur });"
+                    "})()";
+
+                int reqId = 1;
+                double lastSentPos = -10.0;
+                while (bridge->alive.load(std::memory_order_acquire)) {
+                    nlohmann::json cmd = {
+                        { "id", reqId++ },
+                        { "method", "Runtime.evaluate" },
+                        { "params", { { "expression", kEvalExpr }, { "returnByValue", true } } }
+                    };
+                    std::string payload = cmd.dump();
+                    if (WinHttpWebSocketSend(
+                            hWs, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                            payload.data(), static_cast<DWORD>(payload.size())) != NO_ERROR) {
+                        break;
+                    }
+
+                    std::string resp;
+                    char buf[4096];
+                    WINHTTP_WEB_SOCKET_BUFFER_TYPE bufType = WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE;
+                    bool recvOk = true;
+                    while (true) {
+                        DWORD rd = 0;
+                        if (WinHttpWebSocketReceive(hWs, buf, sizeof(buf), &rd, &bufType) != NO_ERROR) {
+                            recvOk = false;
+                            break;
+                        }
+                        if (bufType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+                            recvOk = false;
+                            break;
+                        }
+                        resp.append(buf, rd);
+                        if (bufType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE || resp.size() > 65536) {
+                            break;
+                        }
+                    }
+                    if (!recvOk) {
+                        break;
+                    }
+
+                    try {
+                        auto j = nlohmann::json::parse(resp);
+                        if (j.contains("result") && j["result"].contains("result") &&
+                            j["result"]["result"].contains("value") && j["result"]["result"]["value"].is_string()) {
+                            std::string valStr = j["result"]["result"]["value"].get<std::string>();
+                            if (!valStr.empty()) {
+                                auto vj = nlohmann::json::parse(valStr);
+                                double p = vj.value("p", -1.0);
+                                double d = vj.value("d", 0.0);
+                                if (p >= 0.0) {
+                                    bool hasPl = vj.contains("pl") && vj["pl"].is_boolean();
+                                    bool pl = hasPl ? vj["pl"].get<bool>() : false;
+                                    if (std::abs(p - lastSentPos) > 0.03) {
+                                        lastSentPos = p;
+                                        {
+                                            std::lock_guard<std::mutex> lock(bridge->mtx);
+                                            bridge->cdpPosSec = p;
+                                            bridge->cdpDurSec = d;
+                                            bridge->cdpHasPlaying = hasPl;
+                                            bridge->cdpIsPlaying = pl;
+                                            bridge->cdpProgressDirty = true;
+                                        }
+                                        if (bridge->notifyHwnd && bridge->alive.load(std::memory_order_acquire)) {
+                                            PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 0, 0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (...) {
+                    }
+
+                    Sleep(80);
+                }
+                WinHttpWebSocketClose(hWs, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
+                WinHttpCloseHandle(hWs);
+            }
+            if (hWsConn) WinHttpCloseHandle(hWsConn);
+            WinHttpCloseHandle(hWsSess);
+            Sleep(1000);
+        }
+    }).detach();
+}
+
 void MediaService::Shutdown() {
+    if (m_fgHook) {
+        UnhookWinEvent(m_fgHook);
+        m_fgHook = nullptr;
+    }
+    if (g_activeMediaService == this) {
+        g_activeMediaService = nullptr;
+    }
     if (m_bridge) {
         m_bridge->alive.store(false, std::memory_order_release);
     }
     m_timelineRevoker.revoke();
     m_mediaPropsRevoker.revoke();
     m_playbackInfoRevoker.revoke();
+    m_sessionsChangedRevoker.revoke();
     m_sessionChangedRevoker.revoke();
     m_currentSession = nullptr;
     m_sessionManager = nullptr;
@@ -151,10 +512,19 @@ void MediaService::Shutdown() {
 
     m_coverBitmap.Reset();
     m_decodeContext.Reset();
-    m_lastCoverBytes.clear();
+    m_lastCoverBgra.clear();
+    m_lastCoverW = 0;
+    m_lastCoverH = 0;
+    m_lastCoverHasAccent = false;
     m_lyrics.clear();
     m_lastLyricTrackKey.clear();
     m_state = {};
+    m_syntheticTimeline = false;
+    m_lastSmtcPlaying = false;
+    m_hasLastSmtcPlaying = false;
+    m_lastSmtcPosTicks = -1;
+    m_lastCdpPosSec = -1.0;
+    m_lastUserToggleMs = 0;
     m_listeners.clear();
     m_graphics = nullptr;
     m_hostHwnd = nullptr;
@@ -162,13 +532,13 @@ void MediaService::Shutdown() {
 
 void MediaService::SetOnlineLyricsEnabled(bool enabled) {
     m_onlineLyricsEnabled = enabled;
-    if (!enabled) {
+    if (m_state.hasSession && !m_state.title.empty()) {
+        m_lastLyricTrackKey.clear();
+        FetchLyricsAsync(m_state.title, m_state.artist);
+    } else if (!enabled) {
         m_lyrics.clear();
         m_lastLyricTrackKey.clear();
         NotifyListeners();
-    } else if (m_state.hasSession && !m_state.title.empty()) {
-        m_lastLyricTrackKey.clear();
-        FetchLyricsAsync(m_state.title, m_state.artist);
     }
 }
 
@@ -182,8 +552,8 @@ void MediaService::OnDeviceRestored() {
     if (!m_graphics) {
         return;
     }
-    if (m_graphics->CreateD2DDeviceContext(m_decodeContext) && !m_lastCoverBytes.empty()) {
-        DecodeCoverBitmap(m_lastCoverBytes);
+    if (m_graphics->CreateD2DDeviceContext(m_decodeContext) && !m_lastCoverBgra.empty() && m_lastCoverW > 0 && m_lastCoverH > 0) {
+        UploadDecodedCover(m_lastCoverBgra, m_lastCoverW, m_lastCoverH, m_lastCoverAccent, m_lastCoverHasAccent);
     }
     NotifyListeners();
 }
@@ -247,6 +617,139 @@ bool MediaService::GetCurrentLyric(double posSec, std::wstring& outText, double&
     return !outText.empty();
 }
 
+bool MediaService::GetLyricWindow(
+    double posSec,
+    std::wstring& outPrev,
+    std::wstring& outCurr,
+    std::wstring& outNext,
+    int& outCurrIndex,
+    double& outSecondsToNext) const
+{
+    outPrev.clear();
+    outCurr.clear();
+    outNext.clear();
+    outCurrIndex = -1;
+    outSecondsToNext = -1.0;
+    if (m_lyrics.empty()) {
+        return false;
+    }
+
+    auto it = std::upper_bound(m_lyrics.begin(), m_lyrics.end(), posSec, [](double t, const LyricLine& line) {
+        return t < line.timeSec;
+    });
+
+    if (it != m_lyrics.end()) {
+        outSecondsToNext = std::max(0.05, it->timeSec - posSec);
+    }
+    if (it == m_lyrics.begin()) {
+        // 尚未到第一句歌词，预展示下一句作为预览
+        outNext = m_lyrics[0].text;
+        return false;
+    }
+    --it;
+    const ptrdiff_t idx = std::distance(m_lyrics.begin(), it);
+    outCurrIndex = static_cast<int>(idx);
+    outCurr = it->text;
+    if (idx > 0) {
+        outPrev = m_lyrics[static_cast<size_t>(idx - 1)].text;
+    }
+    if (static_cast<size_t>(idx + 1) < m_lyrics.size()) {
+        outNext = m_lyrics[static_cast<size_t>(idx + 1)].text;
+    }
+    return !outCurr.empty();
+}
+
+bool MediaService::GetLyricTiming(
+    double posSec,
+    std::wstring& outCurr,
+    std::wstring& outNext,
+    int& outCurrIndex,
+    double& outLineProgress) const
+{
+    outCurr.clear();
+    outNext.clear();
+    outCurrIndex = -1;
+    outLineProgress = 0.0;
+    if (m_lyrics.empty()) {
+        return false;
+    }
+
+    auto it = std::upper_bound(m_lyrics.begin(), m_lyrics.end(), posSec, [](double t, const LyricLine& line) {
+        return t < line.timeSec;
+    });
+
+    if (it == m_lyrics.begin()) {
+        outNext = m_lyrics[0].text;
+        return false;
+    }
+
+    --it;
+    const size_t idx = static_cast<size_t>(std::distance(m_lyrics.begin(), it));
+    outCurrIndex = static_cast<int>(idx);
+    outCurr = it->text;
+
+    const double startSec = it->timeSec;
+    double endSec = startSec + 4.5;
+    if (idx + 1 < m_lyrics.size()) {
+        outNext = m_lyrics[idx + 1].text;
+        endSec = m_lyrics[idx + 1].timeSec;
+    } else if (m_state.durationSec > startSec + 0.5) {
+        endSec = m_state.durationSec;
+    }
+    const double span = std::max(0.4, endSec - startSec);
+    outLineProgress = std::clamp((posSec - startSec) / span, 0.0, 1.0);
+    return !outCurr.empty();
+}
+
+bool MediaService::GetLyricStage5(
+    double posSec,
+    std::wstring outLines[5],
+    int& outCurrIndex,
+    double& outLineProgress) const
+{
+    for (int i = 0; i < 5; ++i) {
+        outLines[i].clear();
+    }
+    outCurrIndex = -1;
+    outLineProgress = 0.0;
+    if (m_lyrics.empty()) {
+        return false;
+    }
+
+    auto it = std::upper_bound(m_lyrics.begin(), m_lyrics.end(), posSec, [](double t, const LyricLine& line) {
+        return t < line.timeSec;
+    });
+
+    if (it == m_lyrics.begin()) {
+        // 前奏期：将首两句放在预告位
+        if (m_lyrics.size() >= 1) outLines[3] = m_lyrics[0].text;
+        if (m_lyrics.size() >= 2) outLines[4] = m_lyrics[1].text;
+        return false;
+    }
+
+    --it;
+    const ptrdiff_t idx = std::distance(m_lyrics.begin(), it);
+    outCurrIndex = static_cast<int>(idx);
+
+    for (int offset = -2; offset <= 2; ++offset) {
+        const ptrdiff_t k = idx + offset;
+        if (k >= 0 && static_cast<size_t>(k) < m_lyrics.size()) {
+            outLines[offset + 2] = m_lyrics[static_cast<size_t>(k)].text;
+        }
+    }
+
+    const double startSec = it->timeSec;
+    double endSec = startSec + 4.5;
+    if (static_cast<size_t>(idx + 1) < m_lyrics.size()) {
+        endSec = m_lyrics[static_cast<size_t>(idx + 1)].timeSec;
+    } else if (m_state.durationSec > startSec + 0.5) {
+        endSec = m_state.durationSec;
+    }
+    const double span = std::max(0.4, endSec - startSec);
+    outLineProgress = std::clamp((posSec - startSec) / span, 0.0, 1.0);
+    return !outLines[2].empty();
+}
+
 void MediaService::InitSmtcAsync() {
     auto bridge = m_bridge;
     if (!bridge) {
@@ -280,6 +783,20 @@ void MediaService::InitSmtcAsync() {
                             PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 1, 0);
                         }
                     });
+                m_sessionsChangedRevoker = m_sessionManager.SessionsChanged(
+                    winrt::auto_revoke,
+                    [bridge](auto const&, auto const&) {
+                        if (!bridge->alive.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(bridge->mtx);
+                            bridge->sessionReattachNeeded = true;
+                        }
+                        if (bridge->notifyHwnd) {
+                            PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 1, 0);
+                        }
+                    });
 
                 {
                     std::lock_guard<std::mutex> lock(bridge->mtx);
@@ -295,26 +812,110 @@ void MediaService::InitSmtcAsync() {
     }
 }
 
-void MediaService::AttachCurrentSession() {
-    m_timelineRevoker.revoke();
-    m_mediaPropsRevoker.revoke();
-    m_playbackInfoRevoker.revoke();
-    m_currentSession = nullptr;
+void CALLBACK MediaService::ForegroundWinEventProc(
+    HWINEVENTHOOK /*hWinEventHook*/, DWORD event, HWND hwnd,
+    LONG /*idObject*/, LONG /*idChild*/, DWORD /*dwEventThread*/, DWORD /*dwmsEventTime*/)
+{
+    if (event == EVENT_SYSTEM_FOREGROUND && g_activeMediaService && hwnd) {
+        g_activeMediaService->OnForegroundWindowChanged(hwnd);
+    }
+}
 
+void MediaService::OnForegroundWindowChanged(HWND hwnd) {
+    if (!m_sessionManager || !hwnd) {
+        return;
+    }
+    const std::wstring fgStem = GetExeStemFromHwnd(hwnd);
+    if (fgStem.empty()) {
+        return;
+    }
+    try {
+        std::wstring curAppId = m_currentSession ? std::wstring(m_currentSession.SourceAppUserModelId().c_str()) : L"";
+        if (!curAppId.empty() && AppIdMatchesExeStem(curAppId, fgStem)) {
+            return;
+        }
+        auto sessions = m_sessionManager.GetSessions();
+        for (uint32_t i = 0; i < sessions.Size(); ++i) {
+            auto s = sessions.GetAt(i);
+            if (!s) continue;
+            std::wstring appId(s.SourceAppUserModelId().c_str());
+            if (AppIdMatchesExeStem(appId, fgStem)) {
+                // 用户切到了该媒体软件，立即无延迟同步过去
+                m_pinnedAppId.clear();
+                AttachSession(s);
+                return;
+            }
+        }
+    } catch (...) {
+    }
+}
+
+void MediaService::AttachCurrentSession() {
     if (!m_sessionManager || !m_bridge) {
         return;
     }
 
+    // 优先策略：
+    // 1. 当前前台正在使用的媒体软件最高优先（切到哪个软件就同步哪个软件）
+    // 2. 否则选正在 Playing 的会话
+    // 3. 最后回退系统 CurrentSession
+    wmc::GlobalSystemMediaTransportControlsSession best{ nullptr };
     try {
-        m_currentSession = m_sessionManager.GetCurrentSession();
+        const std::wstring fgStem = GetExeStemFromHwnd(GetForegroundWindow());
+        auto sessions = m_sessionManager.GetSessions();
+
+        // 1. 匹配当前前台窗口
+        if (!fgStem.empty()) {
+            for (uint32_t i = 0; i < sessions.Size(); ++i) {
+                auto s = sessions.GetAt(i);
+                if (!s) continue;
+                if (AppIdMatchesExeStem(s.SourceAppUserModelId().c_str(), fgStem)) {
+                    best = s;
+                    break;
+                }
+            }
+        }
+        // 2. 否则选正在 Playing 的会话
+        if (!best) {
+            for (uint32_t i = 0; i < sessions.Size(); ++i) {
+                auto s = sessions.GetAt(i);
+                if (!s) continue;
+                if (auto pi = s.GetPlaybackInfo()) {
+                    if (pi.PlaybackStatus() == wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
+                        best = s;
+                        break;
+                    }
+                }
+            }
+        }
+        // 3. 回退默认 CurrentSession
+        if (!best) {
+            best = m_sessionManager.GetCurrentSession();
+        }
     } catch (...) {
-        m_currentSession = nullptr;
+        best = nullptr;
     }
+
+    AttachSession(best);
+}
+
+void MediaService::AttachSession(wmc::GlobalSystemMediaTransportControlsSession const& targetSession) {
+    m_timelineRevoker.revoke();
+    m_mediaPropsRevoker.revoke();
+    m_playbackInfoRevoker.revoke();
+    m_currentSession = targetSession;
+    m_lastSmtcPlaying = false;
+    m_hasLastSmtcPlaying = false;
+    m_lastSmtcPosTicks = -1;
 
     if (!m_currentSession) {
         m_state = {};
+        m_syntheticTimeline = false;
         m_coverBitmap.Reset();
-        m_lastCoverBytes.clear();
+        m_lastCoverBgra.clear();
+        m_lastCoverW = 0;
+        m_lastCoverH = 0;
+        m_lastCoverHasAccent = false;
         m_lyrics.clear();
         m_lastLyricTrackKey.clear();
         NotifyListeners();
@@ -346,6 +947,7 @@ void MediaService::AttachCurrentSession() {
                         std::lock_guard<std::mutex> lock(bridge->mtx);
                         bridge->hasSession = true;
                         bridge->isPlaying = playing;
+                        bridge->playbackDirty = true;
                         bridge->timelineDirty = true;
                     }
                     if (bridge->notifyHwnd) {
@@ -394,14 +996,32 @@ void MediaService::RefreshTimelineFromSession() {
         int64_t posTicks = tl.Position().count();
         double dur = static_cast<double>(endTicks - startTicks) / 10000000.0;
         if (dur > 1.0) {
+            m_syntheticTimeline = false;
             m_state.hasTimeline = true;
             m_state.startTimeTicks = startTicks;
             m_state.durationSec = dur;
-            m_state.anchorPosSec = std::clamp(static_cast<double>(posTicks - startTicks) / 10000000.0, 0.0, dur);
+            double basePosSec = static_cast<double>(posTicks - startTicks) / 10000000.0;
+
+            // 结合 SMTC LastUpdatedTime 补偿上报延迟，确保 120Hz/240Hz 本地插值与真实播放毫秒级对齐
+            if (m_state.isPlaying) {
+                try {
+                    const auto lastUpdated = tl.LastUpdatedTime();
+                    const auto nowTime = winrt::clock::now();
+                    if (lastUpdated.time_since_epoch().count() > 0 && nowTime > lastUpdated) {
+                        const double ageSec = std::chrono::duration<double>(nowTime - lastUpdated).count();
+                        if (ageSec > 0.0 && ageSec < 300.0) {
+                            basePosSec += ageSec;
+                        }
+                    }
+                } catch (...) {
+                }
+            }
+
+            m_state.anchorPosSec = std::clamp(basePosSec, 0.0, dur);
             LARGE_INTEGER now{};
             QueryPerformanceCounter(&now);
             m_state.anchorQpc = now.QuadPart;
-        } else {
+        } else if (!m_syntheticTimeline) {
             m_state.hasTimeline = false;
             m_state.durationSec = 0.0;
             m_state.anchorPosSec = 0.0;
@@ -451,9 +1071,13 @@ void MediaService::QuerySessionMediaAsync() {
                         std::lock_guard<std::mutex> lock(bridge->mtx);
                         bridge->hasSession = true;
                         bridge->isPlaying = playing;
+                        bridge->playbackDirty = true;
                         bridge->title = std::move(title);
                         bridge->artist = std::move(artist);
-                        bridge->coverBytes.clear();
+                        bridge->coverBgra.clear();
+                        bridge->coverW = 0;
+                        bridge->coverH = 0;
+                        bridge->coverHasAccent = false;
                         bridge->coverDirty = true;
                         bridge->timelineDirty = true;
                     }
@@ -467,6 +1091,7 @@ void MediaService::QuerySessionMediaAsync() {
                     std::lock_guard<std::mutex> lock(bridge->mtx);
                     bridge->hasSession = true;
                     bridge->isPlaying = playing;
+                    bridge->playbackDirty = true;
                     bridge->title = std::move(title);
                     bridge->artist = std::move(artist);
                     bridge->timelineDirty = true;
@@ -505,14 +1130,34 @@ void MediaService::QuerySessionMediaAsync() {
                                 }
                                 std::vector<uint8_t> bytes(loaded);
                                 reader.ReadBytes(bytes);
-                                {
-                                    std::lock_guard<std::mutex> lock(bridge->mtx);
-                                    bridge->coverBytes = std::move(bytes);
-                                    bridge->coverDirty = true;
-                                }
-                                if (bridge->notifyHwnd) {
-                                    PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 0, 0);
-                                }
+
+                                // 后台线程完成 WIC 解码（限制最大 128x128）与封面主色提取，UI 线程零阻塞
+                                std::thread([bridge, rawBytes = std::move(bytes)]() {
+                                    if (!bridge->alive.load(std::memory_order_acquire)) {
+                                        return;
+                                    }
+                                    std::vector<uint8_t> bgra;
+                                    UINT w = 0;
+                                    UINT h = 0;
+                                    D2D1_COLOR_F accent = D2D1::ColorF(0.45f, 0.72f, 1.0f, 1.0f);
+                                    bool hasAccent = false;
+                                    DecodeCoverOnWorker(rawBytes, bgra, w, h, accent, hasAccent);
+                                    if (!bridge->alive.load(std::memory_order_acquire)) {
+                                        return;
+                                    }
+                                    {
+                                        std::lock_guard<std::mutex> lock(bridge->mtx);
+                                        bridge->coverBgra = std::move(bgra);
+                                        bridge->coverW = w;
+                                        bridge->coverH = h;
+                                        bridge->coverAccent = accent;
+                                        bridge->coverHasAccent = hasAccent;
+                                        bridge->coverDirty = true;
+                                    }
+                                    if (bridge->notifyHwnd) {
+                                        PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 0, 0);
+                                    }
+                                }).detach();
                             } catch (...) {
                             }
                         });
@@ -572,8 +1217,49 @@ std::vector<LyricLine> MediaService::ParseLrc(const std::string& lrcUtf8) {
     return out;
 }
 
+bool MediaService::IsLyricsEligibleSession() const {
+    if (!m_currentSession) {
+        return false;
+    }
+    std::wstring appId;
+    try {
+        appId = ToLowerWide(m_currentSession.SourceAppUserModelId().c_str());
+    } catch (...) {
+        return false;
+    }
+    if (appId.empty()) {
+        return false;
+    }
+    // 排除浏览器与短视频/影视客户端，防止刷抖音/B站/看网页视频时误搜歌词并铺满桌面
+    static const wchar_t* kNonMusicApps[] = {
+        L"chrome", L"msedge", L"firefox", L"brave", L"opera", L"vivaldi", L"arc",
+        L"360se", L"360chrome", L"qqbrowser", L"quark", L"ucbrowser", L"sogouexplorer",
+        L"douyin", L"tiktok", L"bilibili", L"iqiyi", L"qiyi", L"youku", L"qqlive",
+        L"tencentvideo", L"vlc", L"mpv", L"potplayer", L"kodi", L"movies", L"video"
+    };
+    for (const wchar_t* kw : kNonMusicApps) {
+        if (appId.find(kw) != std::wstring::npos) {
+            return false;
+        }
+    }
+    // 同时兜底过滤标题本身就是短视频/视频平台页的会话
+    const std::wstring titleLow = ToLowerWide(m_state.title);
+    if (titleLow.find(L"抖音") != std::wstring::npos ||
+        titleLow.find(L"bilibili") != std::wstring::npos ||
+        titleLow.find(L"哔哩哔哩") != std::wstring::npos ||
+        titleLow.find(L"youtube") != std::wstring::npos) {
+        return false;
+    }
+    return true;
+}
+
 void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstring& artist) {
-    if (!m_onlineLyricsEnabled || !m_bridge || title.empty() || title == L"未在播放媒体") {
+    if (!m_bridge || title.empty() || title == L"未在播放媒体") {
+        return;
+    }
+    if (!IsLyricsEligibleSession()) {
+        m_lyrics.clear();
+        m_lastLyricTrackKey.clear();
         return;
     }
 
@@ -585,11 +1271,12 @@ void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstrin
     m_lyrics.clear();
 
     auto bridge = m_bridge;
-    std::thread([bridge, trackKey, title, artist]() {
+    const bool allowOnline = m_onlineLyricsEnabled;
+    std::thread([bridge, trackKey, title, artist, allowOnline]() {
         std::wstring cacheFile = MakeLyricsCacheFilePath(trackKey);
         std::string syncedLrc;
 
-        // 1. 优先读取本地歌词缓存（0 网络开销）
+        // 1. 优先读取本地歌词缓存（0 网络开销，即使关闭在线歌词也能命中已缓存 .lrc）
         {
             std::ifstream ifs(std::filesystem::path(cacheFile), std::ios::binary);
             if (ifs.is_open()) {
@@ -599,37 +1286,106 @@ void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstrin
             }
         }
 
-        // 2. 缓存未命中时通过 WinHTTP 异步查询公开 LRCLIB 接口并写入本地缓存
-        if (syncedLrc.empty()) {
+        // 2. 缓存未命中且设置中开启在线歌词时：
+        //    优先使用网易云官方公共歌词接口（与网易云 PC 版 100% 同源时间轴 + 毫秒级真实时长），失败再回退 LRCLIB
+        double fetchedDurationSec = 0.0;
+        if (syncedLrc.empty() && allowOnline) {
             std::string qTrack = UrlEncodeUtf8(ConfigManager::WideToUtf8(title));
             std::string qArtist = UrlEncodeUtf8(ConfigManager::WideToUtf8(artist));
-            std::wstring pathGet = ConfigManager::Utf8ToWide("/api/get?track_name=" + qTrack + "&artist_name=" + qArtist);
-            std::string resp = HttpGetHttps(L"lrclib.net", pathGet);
 
-            if (!resp.empty()) {
+            // 2a. 网易云官方同源接口（遍历前 5 首候选，避开单首版权空词；同时兼容去掉括号后缀的歌名）
+            auto tryNcmSearch = [&](const std::wstring& searchTitle) {
+                std::string qt = UrlEncodeUtf8(ConfigManager::WideToUtf8(searchTitle));
+                std::wstring ncmSearchPath = ConfigManager::Utf8ToWide(
+                    "/api/search/get?s=" + qt + "%20" + qArtist + "&type=1&limit=5");
+                std::string ncmResp = HttpGetHttps(L"music.163.com", ncmSearchPath, L"Referer: https://music.163.com/\r\n");
+                if (ncmResp.empty()) return;
                 try {
-                    auto j = nlohmann::json::parse(resp);
-                    if (j.contains("syncedLyrics") && j["syncedLyrics"].is_string()) {
-                        syncedLrc = j["syncedLyrics"].get<std::string>();
+                    auto j = nlohmann::json::parse(ncmResp);
+                    if (j.contains("result") && j["result"].contains("songs") && j["result"]["songs"].is_array()) {
+                        for (const auto& song : j["result"]["songs"]) {
+                            int64_t songId = song.value("id", int64_t{ 0 });
+                            double durMs = song.value("duration", 0.0);
+                            if (fetchedDurationSec <= 15.0 && durMs > 15000.0) {
+                                fetchedDurationSec = durMs / 1000.0;
+                            }
+                            if (songId > 0 && syncedLrc.empty()) {
+                                std::wstring lrcPath = L"/api/song/lyric?id=" + std::to_wstring(songId) + L"&lv=1";
+                                std::string lrcResp = HttpGetHttps(L"music.163.com", lrcPath, L"Referer: https://music.163.com/\r\n");
+                                if (!lrcResp.empty()) {
+                                    auto lj = nlohmann::json::parse(lrcResp);
+                                    if (lj.contains("lrc") && lj["lrc"].contains("lyric") && lj["lrc"]["lyric"].is_string()) {
+                                        std::string cand = lj["lrc"]["lyric"].get<std::string>();
+                                        if (cand.size() > 20) {
+                                            syncedLrc = std::move(cand);
+                                            if (durMs > 15000.0) fetchedDurationSec = durMs / 1000.0;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 } catch (...) {
                 }
+            };
+
+            tryNcmSearch(title);
+            const std::wstring cleanTitle = StripTitleBrackets(title);
+            if (syncedLrc.empty() && cleanTitle != title) {
+                tryNcmSearch(cleanTitle);
             }
 
-            if (syncedLrc.empty()) {
-                std::wstring pathSearch = ConfigManager::Utf8ToWide("/api/search?q=" + qTrack + "%20" + qArtist);
+            // 2b. 兜底回退 LRCLIB（优先干净歌名）
+            std::string qCleanTrack = UrlEncodeUtf8(ConfigManager::WideToUtf8(cleanTitle));
+            if (syncedLrc.empty() || fetchedDurationSec <= 15.0) {
+                std::wstring pathGet = ConfigManager::Utf8ToWide("/api/get?track_name=" + qCleanTrack + "&artist_name=" + qArtist);
+                std::string resp = HttpGetHttps(L"lrclib.net", pathGet);
+                if (!resp.empty()) {
+                    try {
+                        auto j = nlohmann::json::parse(resp);
+                        if (fetchedDurationSec <= 15.0 && j.contains("duration") && j["duration"].is_number()) {
+                            double d = j["duration"].get<double>();
+                            if (d > 15.0) fetchedDurationSec = d;
+                        }
+                        if (syncedLrc.empty() && j.contains("syncedLyrics") && j["syncedLyrics"].is_string()) {
+                            syncedLrc = j["syncedLyrics"].get<std::string>();
+                        }
+                    } catch (...) {
+                    }
+                }
+            }
+
+            if (syncedLrc.empty() || fetchedDurationSec <= 15.0) {
+                std::wstring pathSearch = ConfigManager::Utf8ToWide("/api/search?q=" + qCleanTrack + "%20" + qArtist);
                 std::string sResp = HttpGetHttps(L"lrclib.net", pathSearch);
                 if (!sResp.empty()) {
                     try {
                         auto arr = nlohmann::json::parse(sResp);
                         if (arr.is_array()) {
+                            std::string targetTitleUtf8 = ConfigManager::WideToUtf8(title);
+                            int bestScore = -1;
                             for (const auto& item : arr) {
-                                if (item.contains("syncedLyrics") && item["syncedLyrics"].is_string()) {
-                                    std::string cand = item["syncedLyrics"].get<std::string>();
-                                    if (!cand.empty()) {
-                                        syncedLrc = std::move(cand);
-                                        break;
-                                    }
+                                std::string itemTrack = item.value("trackName", "");
+                                double itemDur = (item.contains("duration") && item["duration"].is_number())
+                                    ? item["duration"].get<double>() : 0.0;
+                                std::string itemLrc = (item.contains("syncedLyrics") && item["syncedLyrics"].is_string())
+                                    ? item["syncedLyrics"].get<std::string>() : "";
+                                if (itemDur <= 15.0 && itemLrc.empty()) continue;
+
+                                int score = 0;
+                                if (!itemLrc.empty()) score += 10;
+                                if (itemDur > 15.0) score += 5;
+                                if (itemTrack == targetTitleUtf8) score += 20;
+                                if (itemTrack.find("Live") == std::string::npos &&
+                                    itemTrack.find("Remix") == std::string::npos &&
+                                    itemTrack.find("伴奏") == std::string::npos) {
+                                    score += 8;
+                                }
+                                if (score > bestScore) {
+                                    bestScore = score;
+                                    if (syncedLrc.empty() && !itemLrc.empty()) syncedLrc = itemLrc;
+                                    if (fetchedDurationSec <= 15.0 && itemDur > 15.0) fetchedDurationSec = itemDur;
                                 }
                             }
                         }
@@ -651,10 +1407,14 @@ void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstrin
         }
 
         auto parsed = syncedLrc.empty() ? std::vector<LyricLine>{} : ParseLrc(syncedLrc);
+        if (fetchedDurationSec <= 15.0 && !parsed.empty()) {
+            fetchedDurationSec = parsed.back().timeSec + 12.0;
+        }
         {
             std::lock_guard<std::mutex> lock(bridge->mtx);
             bridge->lyricsTrackKey = trackKey;
             bridge->lyrics = std::move(parsed);
+            bridge->lyricsDurationSec = fetchedDurationSec;
             bridge->lyricsDirty = true;
         }
         if (bridge->notifyHwnd) {
@@ -672,10 +1432,20 @@ void MediaService::OnHostMessage() {
     bool coverDirty = false;
     bool timelineDirty = false;
     bool lyricsDirty = false;
+    bool cdpProgressDirty = false;
+    double cdpPosSec = 0.0;
+    double cdpDurSec = 0.0;
+    bool cdpHasPlaying = false;
+    bool cdpIsPlaying = false;
     bool trackChanged = false;
-    std::vector<uint8_t> coverBytes;
+    std::vector<uint8_t> coverBgra;
+    UINT coverW = 0;
+    UINT coverH = 0;
+    D2D1_COLOR_F coverAccent = D2D1::ColorF(0.45f, 0.72f, 1.0f, 1.0f);
+    bool coverHasAccent = false;
     std::wstring lyricsKey;
     std::vector<LyricLine> newLyrics;
+    double lyricsDurationSec = 0.0;
 
     {
         std::lock_guard<std::mutex> lock(m_bridge->mtx);
@@ -685,7 +1455,29 @@ void MediaService::OnHostMessage() {
         if (!reattach) {
             if (m_bridge->hasSession) {
                 m_state.hasSession = true;
-                m_state.isPlaying = m_bridge->isPlaying;
+            }
+            if (m_bridge->playbackDirty) {
+                const bool reportedPlaying = m_bridge->isPlaying;
+                m_bridge->playbackDirty = false;
+                const uint64_t nowMs = GetTickCount64();
+                const bool withinGrace = (nowMs - m_lastUserToggleMs) < 1200;
+                const bool smtcFlipped = (!m_hasLastSmtcPlaying || reportedPlaying != m_lastSmtcPlaying);
+                if (smtcFlipped || !withinGrace) {
+                    if (reportedPlaying != m_state.isPlaying) {
+                        // 关键修复：暂停时精确冻结当前秒数，恢复播放时重置 QPC 锚点，杜绝暂停后歌词漂移
+                        if (!reportedPlaying && m_state.hasTimeline) {
+                            m_state.anchorPosSec = CurrentPositionSec();
+                        }
+                        m_state.isPlaying = reportedPlaying;
+                        if (reportedPlaying) {
+                            LARGE_INTEGER nowQ{};
+                            QueryPerformanceCounter(&nowQ);
+                            m_state.anchorQpc = nowQ.QuadPart;
+                        }
+                    }
+                    m_lastSmtcPlaying = reportedPlaying;
+                    m_hasLastSmtcPlaying = true;
+                }
             }
             if (!m_bridge->title.empty() &&
                 (m_bridge->title != m_state.title || m_bridge->artist != m_state.artist)) {
@@ -695,16 +1487,30 @@ void MediaService::OnHostMessage() {
             }
             coverDirty = m_bridge->coverDirty;
             if (coverDirty) {
-                coverBytes = std::move(m_bridge->coverBytes);
+                coverBgra = std::move(m_bridge->coverBgra);
+                coverW = m_bridge->coverW;
+                coverH = m_bridge->coverH;
+                coverAccent = m_bridge->coverAccent;
+                coverHasAccent = m_bridge->coverHasAccent;
                 m_bridge->coverDirty = false;
             }
             timelineDirty = m_bridge->timelineDirty;
             m_bridge->timelineDirty = false;
 
+            cdpProgressDirty = m_bridge->cdpProgressDirty;
+            if (cdpProgressDirty) {
+                cdpPosSec = m_bridge->cdpPosSec;
+                cdpDurSec = m_bridge->cdpDurSec;
+                cdpHasPlaying = m_bridge->cdpHasPlaying;
+                cdpIsPlaying = m_bridge->cdpIsPlaying;
+                m_bridge->cdpProgressDirty = false;
+            }
+
             lyricsDirty = m_bridge->lyricsDirty;
             if (lyricsDirty) {
                 lyricsKey = std::move(m_bridge->lyricsTrackKey);
                 newLyrics = std::move(m_bridge->lyrics);
+                lyricsDurationSec = m_bridge->lyricsDurationSec;
                 m_bridge->lyricsDirty = false;
             }
         }
@@ -718,73 +1524,241 @@ void MediaService::OnHostMessage() {
     if (timelineDirty) {
         RefreshTimelineFromSession();
     }
+    if (cdpProgressDirty && m_currentSession) {
+        std::wstring curApp = ToLowerWide(m_currentSession.SourceAppUserModelId().c_str());
+        if (curApp.find(L"cloudmusic") != std::wstring::npos) {
+            if (cdpDurSec > 1.0) {
+                m_state.durationSec = cdpDurSec;
+            }
+            if (m_state.durationSec > 1.0) {
+                // 若 CDP 秒数真实向前推进，即使 Windows SMTC 漏报/延迟 Playing 事件，也立刻恢复播放态！
+                const bool cdpAdvancing = (m_lastCdpPosSec >= 0.0) &&
+                                          (cdpPosSec > m_lastCdpPosSec + 0.025) &&
+                                          (cdpPosSec < m_lastCdpPosSec + 2.5);
+                m_lastCdpPosSec = cdpPosSec;
+                if (cdpAdvancing && !m_state.isPlaying && (GetTickCount64() - m_lastUserToggleMs) > 600) {
+                    m_state.isPlaying = true;
+                    m_lastSmtcPlaying = true;
+                    m_hasLastSmtcPlaying = true;
+                }
+                m_syntheticTimeline = true;
+                m_state.hasTimeline = true;
+                m_state.anchorPosSec = std::clamp(cdpPosSec, 0.0, m_state.durationSec);
+                LARGE_INTEGER nowQ{};
+                QueryPerformanceCounter(&nowQ);
+                m_state.anchorQpc = nowQ.QuadPart;
+            }
+        }
+    }
     if (coverDirty) {
-        m_lastCoverBytes = coverBytes;
-        DecodeCoverBitmap(coverBytes);
+        m_lastCoverBgra = coverBgra;
+        m_lastCoverW = coverW;
+        m_lastCoverH = coverH;
+        m_lastCoverAccent = coverAccent;
+        m_lastCoverHasAccent = coverHasAccent;
+        UploadDecodedCover(coverBgra, coverW, coverH, coverAccent, coverHasAccent);
     }
     if (trackChanged && m_state.hasSession) {
+        m_lastCdpPosSec = -1.0;
+        // 切歌时重置合成时间线锚点（若 SMTC 没报总时长，将在歌词/时长返回后自动点亮进度条）
+        if (m_syntheticTimeline || !m_state.hasTimeline) {
+            m_syntheticTimeline = false;
+            m_state.hasTimeline = false;
+            m_state.durationSec = 0.0;
+            m_state.anchorPosSec = 0.0;
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            m_state.anchorQpc = now.QuadPart;
+        }
         FetchLyricsAsync(m_state.title, m_state.artist);
     }
     if (lyricsDirty && lyricsKey == m_lastLyricTrackKey) {
         m_lyrics = std::move(newLyrics);
+        // 兼容网易云音乐等 SMTC 不上报 Timeline 的播放器：用 LRCLIB 真实歌曲总时长合成高精度本地进度条
+        if (!m_state.hasTimeline && lyricsDurationSec > 15.0) {
+            m_syntheticTimeline = true;
+            m_state.hasTimeline = true;
+            m_state.durationSec = lyricsDurationSec;
+            // 保留从切歌瞬间开始累计的 QPC 锚点，确保播放进度无缝衔接
+            if (m_state.anchorQpc == 0) {
+                LARGE_INTEGER now{};
+                QueryPerformanceCounter(&now);
+                m_state.anchorQpc = now.QuadPart;
+            }
+        }
     }
 
     NotifyListeners();
 }
 
-void MediaService::DecodeCoverBitmap(const std::vector<uint8_t>& bytes) {
-    m_coverBitmap.Reset();
-    m_state.coverBitmap = nullptr;
+bool MediaService::DecodeCoverOnWorker(
+    const std::vector<uint8_t>& encodedBytes,
+    std::vector<uint8_t>& outBgra,
+    UINT& outW,
+    UINT& outH,
+    D2D1_COLOR_F& outAccent,
+    bool& outHasAccent)
+{
+    outBgra.clear();
+    outW = 0;
+    outH = 0;
+    outAccent = D2D1::ColorF(0.45f, 0.72f, 1.0f, 1.0f);
+    outHasAccent = false;
 
-    if (bytes.empty() || !m_graphics || !m_decodeContext) {
-        return;
+    if (encodedBytes.empty()) {
+        return false;
     }
 
-    IWICImagingFactory* wic = m_graphics->WICFactory();
-    if (!wic) {
-        return;
+    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool didInit = SUCCEEDED(hrInit);
+    struct ComGuard {
+        bool active;
+        ~ComGuard() { if (active) CoUninitialize(); }
+    } comGuard{ didInit };
+
+    Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
+            return false;
+        }
     }
 
     Microsoft::WRL::ComPtr<IWICStream> stream;
-    if (FAILED(wic->CreateStream(&stream))) {
-        return;
-    }
-    if (FAILED(stream->InitializeFromMemory(
-            const_cast<BYTE*>(bytes.data()),
-            static_cast<DWORD>(bytes.size())))) {
-        return;
+    if (FAILED(wic->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromMemory(
+            const_cast<BYTE*>(encodedBytes.data()),
+            static_cast<DWORD>(encodedBytes.size())))) {
+        return false;
     }
 
     Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
     if (FAILED(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder))) {
-        return;
+        return false;
     }
 
     Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder->GetFrame(0, &frame))) {
-        return;
+        return false;
     }
 
-    constexpr UINT kCoverPx = 112u;
-    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
-    if (FAILED(wic->CreateBitmapScaler(&scaler))) {
-        return;
+    UINT srcW = 0, srcH = 0;
+    if (FAILED(frame->GetSize(&srcW, &srcH)) || srcW == 0 || srcH == 0) {
+        return false;
     }
-    if (FAILED(scaler->Initialize(frame.Get(), kCoverPx, kCoverPx, WICBitmapInterpolationModeFant))) {
-        return;
+
+    // 统一限制最大 128x128，保持原图比例
+    constexpr UINT kMaxCoverPx = 128u;
+    UINT dstW = srcW;
+    UINT dstH = srcH;
+    if (dstW > kMaxCoverPx || dstH > kMaxCoverPx) {
+        const double scale = std::min(
+            static_cast<double>(kMaxCoverPx) / static_cast<double>(srcW),
+            static_cast<double>(kMaxCoverPx) / static_cast<double>(srcH));
+        dstW = std::max(1u, static_cast<UINT>(std::lround(srcW * scale)));
+        dstH = std::max(1u, static_cast<UINT>(std::lround(srcH * scale)));
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(wic->CreateBitmapScaler(&scaler)) ||
+        FAILED(scaler->Initialize(frame.Get(), dstW, dstH, WICBitmapInterpolationModeFant))) {
+        return false;
     }
 
     Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
-    if (FAILED(wic->CreateFormatConverter(&converter))) {
-        return;
-    }
-    if (FAILED(converter->Initialize(
+    if (FAILED(wic->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(
             scaler.Get(),
             GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone,
             nullptr,
             0.0,
             WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    const UINT stride = dstW * 4u;
+    outBgra.resize(static_cast<size_t>(stride) * dstH);
+    if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(outBgra.size()), outBgra.data()))) {
+        outBgra.clear();
+        return false;
+    }
+    outW = dstW;
+    outH = dstH;
+
+    // 饱和度加权提取封面主色（用于顶岛极淡内晕光与律动柱着色）
+    double sumR = 0.0, sumG = 0.0, sumB = 0.0, sumW = 0.0;
+    double fallbackR = 0.0, fallbackG = 0.0, fallbackB = 0.0, fallbackW = 0.0;
+    for (UINT y = 0; y < dstH; y += 2) {
+        const uint8_t* row = outBgra.data() + static_cast<size_t>(y) * stride;
+        for (UINT x = 0; x < dstW; x += 2) {
+            const uint8_t a = row[x * 4 + 3];
+            if (a < 180) {
+                continue;
+            }
+            const float invA = 255.0f / static_cast<float>(a);
+            const float b = std::clamp(static_cast<float>(row[x * 4 + 0]) * invA / 255.0f, 0.0f, 1.0f);
+            const float g = std::clamp(static_cast<float>(row[x * 4 + 1]) * invA / 255.0f, 0.0f, 1.0f);
+            const float r = std::clamp(static_cast<float>(row[x * 4 + 2]) * invA / 255.0f, 0.0f, 1.0f);
+            const float maxC = std::max({ r, g, b });
+            const float minC = std::min({ r, g, b });
+            const float sat = (maxC > 0.01f) ? ((maxC - minC) / maxC) : 0.0f;
+            const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+
+            fallbackR += r;
+            fallbackG += g;
+            fallbackB += b;
+            fallbackW += 1.0;
+
+            if (luma > 0.12f && luma < 0.92f && sat > 0.18f) {
+                const double w = static_cast<double>(sat * sat * (0.4f + 0.6f * luma));
+                sumR += r * w;
+                sumG += g * w;
+                sumB += b * w;
+                sumW += w;
+            }
+        }
+    }
+
+    float ar = 0.45f, ag = 0.72f, ab = 1.0f;
+    if (sumW > 0.5) {
+        ar = static_cast<float>(sumR / sumW);
+        ag = static_cast<float>(sumG / sumW);
+        ab = static_cast<float>(sumB / sumW);
+        outHasAccent = true;
+    } else if (fallbackW > 1.0) {
+        ar = static_cast<float>(fallbackR / fallbackW);
+        ag = static_cast<float>(fallbackG / fallbackW);
+        ab = static_cast<float>(fallbackB / fallbackW);
+        outHasAccent = true;
+    }
+
+    // 适度提亮暗色主色，避免在深色液态玻璃上失去光感
+    if (outHasAccent) {
+        const float luma = 0.299f * ar + 0.587f * ag + 0.114f * ab;
+        if (luma < 0.36f) {
+            const float boost = (0.36f - luma) * 0.75f;
+            ar = std::clamp(ar + boost, 0.0f, 1.0f);
+            ag = std::clamp(ag + boost, 0.0f, 1.0f);
+            ab = std::clamp(ab + boost, 0.0f, 1.0f);
+        }
+        outAccent = D2D1::ColorF(ar, ag, ab, 1.0f);
+    }
+    return true;
+}
+
+void MediaService::UploadDecodedCover(
+    const std::vector<uint8_t>& bgraPixels,
+    UINT width,
+    UINT height,
+    D2D1_COLOR_F accent,
+    bool hasAccent)
+{
+    m_coverBitmap.Reset();
+    m_state.coverBitmap = nullptr;
+    m_state.coverAccent = accent;
+    m_state.hasCoverAccent = hasAccent;
+
+    if (bgraPixels.empty() || width == 0 || height == 0 || !m_decodeContext) {
         return;
     }
 
@@ -792,8 +1766,174 @@ void MediaService::DecodeCoverBitmap(const std::vector<uint8_t>& bytes) {
         D2D1_BITMAP_OPTIONS_NONE,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
 
-    if (SUCCEEDED(m_decodeContext->CreateBitmapFromWicBitmap(converter.Get(), &props, &m_coverBitmap))) {
+    if (SUCCEEDED(m_decodeContext->CreateBitmap(
+            D2D1::SizeU(width, height),
+            bgraPixels.data(),
+            width * 4u,
+            &props,
+            &m_coverBitmap))) {
         m_state.coverBitmap = m_coverBitmap.Get();
+    }
+}
+
+int MediaService::SessionCount() const {
+    if (!m_sessionManager) {
+        return 0;
+    }
+    try {
+        return static_cast<int>(m_sessionManager.GetSessions().Size());
+    } catch (...) {
+        return 0;
+    }
+}
+
+std::wstring MediaService::CurrentSourceLabel() const {
+    if (!m_currentSession) {
+        return {};
+    }
+    try {
+        return FriendlyAppName(m_currentSession.SourceAppUserModelId().c_str());
+    } catch (...) {
+        return {};
+    }
+}
+
+void MediaService::CycleNextSession() {
+    if (!m_sessionManager) {
+        return;
+    }
+    try {
+        auto sessions = m_sessionManager.GetSessions();
+        const uint32_t n = sessions.Size();
+        if (n <= 1) {
+            return;
+        }
+        std::wstring curAppId = m_currentSession ? std::wstring(m_currentSession.SourceAppUserModelId().c_str()) : L"";
+        uint32_t curIdx = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (auto s = sessions.GetAt(i)) {
+                if (std::wstring(s.SourceAppUserModelId().c_str()) == curAppId) {
+                    curIdx = i;
+                    break;
+                }
+            }
+        }
+        auto nextSession = sessions.GetAt((curIdx + 1) % n);
+        if (nextSession) {
+            m_pinnedAppId = nextSession.SourceAppUserModelId().c_str();
+            AttachSession(nextSession);
+        }
+    } catch (...) {
+    }
+}
+
+void MediaService::PollSessionState() {
+    // 0. 前台窗口优先 + 播放态兜底：
+    //    - 只要前台是任意媒体软件（如 Edge 看抖音 / 网易云听歌），立刻跟它同步；
+    //    - 前台不是媒体软件时，仅当当前会话已暂停而另一会话正在 Playing 时自动切过去
+    if (m_sessionManager) {
+        try {
+            const std::wstring fgStem = GetExeStemFromHwnd(GetForegroundWindow());
+            std::wstring curAppId = m_currentSession ? std::wstring(m_currentSession.SourceAppUserModelId().c_str()) : L"";
+            auto sessions = m_sessionManager.GetSessions();
+
+            if (!fgStem.empty() && !AppIdMatchesExeStem(curAppId, fgStem)) {
+                for (uint32_t i = 0; i < sessions.Size(); ++i) {
+                    auto s = sessions.GetAt(i);
+                    if (!s) continue;
+                    if (AppIdMatchesExeStem(s.SourceAppUserModelId().c_str(), fgStem)) {
+                        m_pinnedAppId.clear();
+                        AttachSession(s);
+                        return;
+                    }
+                }
+            }
+
+            bool curPlaying = false;
+            if (m_currentSession) {
+                if (auto pi = m_currentSession.GetPlaybackInfo()) {
+                    curPlaying = (pi.PlaybackStatus() == wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                }
+            }
+            if (!curPlaying && m_pinnedAppId.empty()) {
+                for (uint32_t i = 0; i < sessions.Size(); ++i) {
+                    auto s = sessions.GetAt(i);
+                    if (!s) continue;
+                    std::wstring appId(s.SourceAppUserModelId().c_str());
+                    if (appId == curAppId) continue;
+                    if (auto pi = s.GetPlaybackInfo()) {
+                        if (pi.PlaybackStatus() == wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
+                            AttachSession(s);
+                            return;
+                        }
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    if (!m_currentSession) {
+        return;
+    }
+    bool changed = false;
+    try {
+        // 1. 仅当 SMTC PlaybackStatus 相对上次真实发生变化时同步（避免被永远回报 Paused 的网页播放器冲掉乐观状态）
+        if (auto info = m_currentSession.GetPlaybackInfo()) {
+            const bool reportedPlaying =
+                info.PlaybackStatus() == wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+            if (!m_hasLastSmtcPlaying) {
+                m_lastSmtcPlaying = reportedPlaying;
+                m_hasLastSmtcPlaying = true;
+                if (reportedPlaying != m_state.isPlaying) {
+                    m_state.isPlaying = reportedPlaying;
+                    changed = true;
+                }
+            } else if (reportedPlaying != m_lastSmtcPlaying) {
+                m_lastSmtcPlaying = reportedPlaying;
+                if (reportedPlaying != m_state.isPlaying) {
+                    if (!reportedPlaying && m_state.hasTimeline) {
+                        m_state.anchorPosSec = CurrentPositionSec();
+                    }
+                    m_state.isPlaying = reportedPlaying;
+                    if (reportedPlaying) {
+                        LARGE_INTEGER now{};
+                        QueryPerformanceCounter(&now);
+                        m_state.anchorQpc = now.QuadPart;
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        // 2. 检查 Timeline Position：若状态虽报 Paused 但进度确实在向前推进，则判定为正在播放
+        if (auto tl = m_currentSession.GetTimelineProperties()) {
+            const int64_t posTicks = tl.Position().count();
+            const uint64_t nowMs = GetTickCount64();
+            if (m_lastSmtcPosTicks >= 0 && (nowMs - m_lastUserToggleMs) > 1200) {
+                if (posTicks > m_lastSmtcPosTicks + 500000) { // 前进超过 50ms
+                    if (!m_state.isPlaying) {
+                        m_state.isPlaying = true;
+                        LARGE_INTEGER now{};
+                        QueryPerformanceCounter(&now);
+                        m_state.anchorQpc = now.QuadPart;
+                        changed = true;
+                    }
+                }
+            }
+            m_lastSmtcPosTicks = posTicks;
+        }
+
+        const bool hadTimeline = m_state.hasTimeline;
+        const double oldDur = m_state.durationSec;
+        RefreshTimelineFromSession();
+        if (m_state.hasTimeline != hadTimeline || std::abs(m_state.durationSec - oldDur) > 0.5) {
+            changed = true;
+        }
+    } catch (...) {
+    }
+    if (changed) {
+        NotifyListeners();
     }
 }
 
@@ -801,8 +1941,22 @@ void MediaService::TrySkipPrevious() {
     if (!m_currentSession) {
         return;
     }
+    auto bridge = m_bridge;
+    auto session = m_currentSession;
     try {
-        m_currentSession.TrySkipPreviousAsync();
+        auto op = session.TrySkipPreviousAsync();
+        op.Completed([this, bridge](auto const&, winrt::Windows::Foundation::AsyncStatus) {
+            if (!bridge || !bridge->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(bridge->mtx);
+                bridge->timelineDirty = true;
+            }
+            if (bridge->notifyHwnd) {
+                PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 0, 0);
+            }
+        });
     } catch (...) {
     }
 }
@@ -811,8 +1965,50 @@ void MediaService::TryTogglePlayPause() {
     if (!m_currentSession) {
         return;
     }
+
+    // 1. 立即乐观切换播放/暂停态与时间线锚点，记录点击时间戳防止旧 SMTC 状态回冲
+    const bool nextPlaying = !m_state.isPlaying;
+    if (!nextPlaying && m_state.hasTimeline) {
+        m_state.anchorPosSec = CurrentPositionSec();
+    }
+    m_state.isPlaying = nextPlaying;
+    m_lastUserToggleMs = GetTickCount64();
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    m_state.anchorQpc = now.QuadPart;
+    NotifyListeners();
+
+    // 2. 始终调用 TryTogglePlayPauseAsync（对 MSEdge/Chrome 抖音等 Status 卡在 Paused 的网页也能正常切换播放与暂停）
+    auto bridge = m_bridge;
+    auto session = m_currentSession;
     try {
-        m_currentSession.TryTogglePlayPauseAsync();
+        auto op = session.TryTogglePlayPauseAsync();
+        op.Completed([bridge, session](auto const&, winrt::Windows::Foundation::AsyncStatus) {
+            if (!bridge || !bridge->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            std::thread([bridge, session]() {
+                Sleep(450);
+                if (!bridge->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                try {
+                    if (auto pi = session.GetPlaybackInfo()) {
+                        const bool realPlaying =
+                            pi.PlaybackStatus() == wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                        std::lock_guard<std::mutex> lock(bridge->mtx);
+                        bridge->hasSession = true;
+                        bridge->isPlaying = realPlaying;
+                        bridge->playbackDirty = true;
+                        bridge->timelineDirty = true;
+                    }
+                    if (bridge->notifyHwnd && bridge->alive.load(std::memory_order_acquire)) {
+                        PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 0, 0);
+                    }
+                } catch (...) {
+                }
+            }).detach();
+        });
     } catch (...) {
     }
 }
@@ -821,28 +2017,44 @@ void MediaService::TrySkipNext() {
     if (!m_currentSession) {
         return;
     }
+    auto bridge = m_bridge;
+    auto session = m_currentSession;
     try {
-        m_currentSession.TrySkipNextAsync();
+        auto op = session.TrySkipNextAsync();
+        op.Completed([this, bridge](auto const&, winrt::Windows::Foundation::AsyncStatus) {
+            if (!bridge || !bridge->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(bridge->mtx);
+                bridge->timelineDirty = true;
+            }
+            if (bridge->notifyHwnd) {
+                PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 0, 0);
+            }
+        });
     } catch (...) {
     }
 }
 
 void MediaService::SeekToSeconds(double sec) {
-    if (!m_currentSession || !m_state.hasTimeline || m_state.durationSec <= 0.0) {
+    if (!m_state.hasTimeline || m_state.durationSec <= 0.0) {
         return;
     }
     double clamped = std::clamp(sec, 0.0, m_state.durationSec);
-    int64_t targetTicks = m_state.startTimeTicks + static_cast<int64_t>(clamped * 10000000.0);
 
-    // 立即更新本地锚点，保证拖拽进度条零延迟反馈
+    // 立即更新本地锚点（真实 SMTC 与网易云合成时间线均零延迟同步进度条与全屏桌面歌词）
     m_state.anchorPosSec = clamped;
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     m_state.anchorQpc = now.QuadPart;
 
-    try {
-        m_currentSession.TryChangePlaybackPositionAsync(targetTicks);
-    } catch (...) {
+    if (m_currentSession && !m_syntheticTimeline) {
+        int64_t targetTicks = m_state.startTimeTicks + static_cast<int64_t>(clamped * 10000000.0);
+        try {
+            m_currentSession.TryChangePlaybackPositionAsync(targetTicks);
+        } catch (...) {
+        }
     }
     NotifyListeners();
 }

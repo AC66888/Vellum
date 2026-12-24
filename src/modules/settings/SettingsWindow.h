@@ -15,7 +15,6 @@ namespace lg {
 
 class DockModule;
 class WidgetManager;
-class IslandModule;
 class WallpaperModule;
 class StatusBarModule;
 
@@ -24,7 +23,6 @@ public:
     struct ModuleRefs {
         DockModule* dock = nullptr;
         WidgetManager* widgets = nullptr;
-        IslandModule* island = nullptr;
         WallpaperModule* wallpaper = nullptr;
         StatusBarModule* statusBar = nullptr;
     };
@@ -45,9 +43,12 @@ public:
     void OnDeviceRestored() override;
 
 private:
-    static constexpr float kWinW = 560.0f;
-    static constexpr float kWinH = 642.0f;
+    static constexpr float kWinW = 720.0f;
+    static constexpr float kWinH = 560.0f;
     static constexpr float kCornerRadius = 22.0f;
+    static constexpr float kSidebarW = 190.0f;
+    static constexpr float kHeaderH = 54.0f;
+    static constexpr float kFooterH = 38.0f;
 
     static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK BackdropWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -67,8 +68,6 @@ private:
     void BrowseWallpaperFile();
     void ExportConfigPreset();
     void ImportConfigPreset();
-    void ShowAddAiAccountDialog();
-    void ShowAddMailAccountDialog();
 
     AppContext* m_ctx = nullptr;
     ModuleRefs m_refs;
@@ -86,18 +85,24 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_secFmt;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_labelFmt;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_centerFmt;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fluentFmt;
 
     bool m_isOpen = false;
     bool m_isLightTheme = false;
     float m_dpiScale = 1.0f;
     int m_posX = 0;
     int m_posY = 0;
-    int m_widthPx = 560;
-    int m_heightPx = 548;
+    int m_widthPx = 700;
+    int m_heightPx = 560;
+
+    int m_activeTab = 0; // 0=常规, 1=Dock, 2=桌面小组件, 3=壁纸, 4=配置备份
+    float m_scrollY = 0.0f;
+    float m_maxScrollY = 0.0f;
 
     bool m_draggingWindow = false;
     POINT m_dragOffset{};
-    int m_draggingSlider = 0; // 1=opacity, 2=radius, 3=iconSize, 4=maxScale
+    int m_draggingSlider = 0; // 1..8
+    D2D1_RECT_F m_draggingSliderRect{};
     float m_mouseDipX = -1.0f;
     float m_mouseDipY = -1.0f;
     std::wstring m_statusMsg;

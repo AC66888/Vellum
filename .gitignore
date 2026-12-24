@@ -14,7 +14,9 @@ notes.json
 lyrics_cache/
 tap_status.txt
 
-# 编辑器
+# 编辑器与本地备份
 *.user
 *.suo
 .vscode/
+backup_*/
+CODEX_HANDOFF.md

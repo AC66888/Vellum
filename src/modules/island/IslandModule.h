@@ -28,6 +28,8 @@ public:
     void SetEnabled(bool enabled);
     bool IsPetEnabled() const;
     void SetPetEnabled(bool enabled);
+    void ApplyScaleFromConfig();
+    void ApplyEdgeFromConfig();
 
 private:
     AppContext* m_ctx = nullptr;

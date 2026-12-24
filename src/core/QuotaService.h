@@ -20,6 +20,10 @@ struct QuotaStatus {
     std::wstring accountId;
     std::wstring name;
     std::wstring unit = L"$";
+    std::wstring maskedKey;
+    std::wstring detailText;
+    int mode = 0;
+    int subCycleHours = 5;
     double used = 0.0;
     double limit = 0.0;
     double remaining = 0.0;
@@ -45,6 +49,9 @@ public:
     void Shutdown();
 
     void RefreshNow();
+    void RefreshIfStale(int cooldownSec = 60);
+    static QuotaStatus TestAccount(const AiAccountConfig& acc, const std::wstring& secret);
+    static std::wstring MaskSecret(const std::wstring& secret);
     void OnHostMessage();
 
     void AddListener(void* token, std::function<void()> cb);
@@ -61,8 +68,11 @@ private:
     void ReadAllLocalBridgeAccounts();
 
     static QuotaStatus QuerySingleHttpAccount(const AiAccountConfig& acc, const std::wstring& secret);
+    static QuotaStatus EvaluateSubscriptionAccount(const AiAccountConfig& acc);
     static QuotaStatus ReadLocalJsonAccount(const AiAccountConfig& acc);
     static std::wstring CurrentHHMM();
+
+    ULONGLONG m_lastRefreshMs = 0;
 
     HWND m_hostHwnd = nullptr;
     const ConfigManager* m_config = nullptr;

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <thread>
 
 namespace lg {
 
@@ -49,28 +51,32 @@ bool ClipboardStore::Save() const {
     if (m_filePath.empty()) {
         return false;
     }
-
-    json j;
-    j["paused"] = m_paused;
-    json arr = json::array();
-    for (const auto& item : m_items) {
-        arr.push_back(ConfigManager::WideToUtf8(item));
-    }
-    j["items"] = std::move(arr);
-
-    std::wstring tmp = m_filePath + L".tmp";
-    {
-        std::ofstream ofs(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            return false;
+    // 异步后台落盘，绝不阻塞 UI 主线程（消除截图/复制瞬间磁盘 WriteThrough 卡顿）
+    std::wstring filePathCopy = m_filePath;
+    bool pausedCopy = m_paused;
+    std::vector<std::wstring> itemsCopy = m_items;
+    std::thread([filePath = std::move(filePathCopy), paused = pausedCopy, items = std::move(itemsCopy)]() {
+        static std::mutex s_saveMtx;
+        std::lock_guard<std::mutex> lk(s_saveMtx);
+        json j;
+        j["paused"] = paused;
+        json arr = json::array();
+        for (const auto& item : items) {
+            arr.push_back(ConfigManager::WideToUtf8(item));
         }
-        std::string dump = j.dump(2);
-        ofs.write(dump.data(), static_cast<std::streamsize>(dump.size()));
-        if (!ofs.good()) {
-            return false;
+        j["items"] = std::move(arr);
+
+        std::wstring tmp = filePath + L".tmp";
+        {
+            std::ofstream ofs(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) return;
+            std::string dump = j.dump(2);
+            ofs.write(dump.data(), static_cast<std::streamsize>(dump.size()));
+            if (!ofs.good()) return;
         }
-    }
-    return MoveFileExW(tmp.c_str(), m_filePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        MoveFileExW(tmp.c_str(), filePath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }).detach();
+    return true;
 }
 
 bool ClipboardStore::AttachListener(HWND hwnd) {
@@ -86,6 +92,40 @@ void ClipboardStore::DetachListener(HWND hwnd) {
         RemoveClipboardFormatListener(hwnd);
         m_listening = false;
     }
+}
+
+bool ClipboardStore::ShouldIgnoreUpdate() {
+    if (m_ignoreNextUpdate) {
+        m_ignoreNextUpdate = false;
+        return true;
+    }
+    return m_paused;
+}
+
+bool ClipboardStore::AddTextItemAsync(std::wstring text) {
+    if (m_paused || text.empty()) {
+        return false;
+    }
+    auto first = text.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) {
+        return false;
+    }
+    auto last = text.find_last_not_of(L" \t\r\n");
+    text = text.substr(first, last - first + 1);
+
+    auto it = std::find(m_items.begin(), m_items.end(), text);
+    if (it != m_items.end()) {
+        if (it == m_items.begin()) {
+            return false;
+        }
+        m_items.erase(it);
+    }
+    m_items.insert(m_items.begin(), std::move(text));
+    if (m_items.size() > kMaxItems) {
+        m_items.resize(kMaxItems);
+    }
+    Save();
+    return true;
 }
 
 bool ClipboardStore::OnClipboardUpdate() {

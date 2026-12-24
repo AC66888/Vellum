@@ -2633,6 +2633,21 @@ void StatusBarModule::EnumTrayItemsViaUia() {
         }
         m_trayOverflowItems = std::move(grouped);
     }
+
+    // 始终将琉光（Vellum）自身置于自绘托盘首位：左键打开设置中心，右键弹出完整琉光托盘菜单
+    if (m_ctx && m_ctx->HostHwnd()) {
+        TrayOverflowEntry selfEntry{};
+        selfEntry.name = L"琉光 Vellum";
+        wchar_t selfPath[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, selfPath, MAX_PATH) > 0) {
+            selfEntry.exePath = selfPath;
+        }
+        selfEntry.targetHwnd = m_ctx->HostHwnd();
+        selfEntry.pid = GetCurrentProcessId();
+        selfEntry.uCallbackMessage = TrayIcon::kTrayCallbackMsg;
+        selfEntry.fromSpy = true;
+        m_trayOverflowItems.insert(m_trayOverflowItems.begin(), std::move(selfEntry));
+    }
 }
 
 void StatusBarModule::InvokeTrayItemByIndex(int index, UINT mouseMsg, POINT screenPt) {
@@ -2640,6 +2655,17 @@ void StatusBarModule::InvokeTrayItemByIndex(int index, UINT mouseMsg, POINT scre
         return;
     }
     const auto entry = m_trayOverflowItems[static_cast<size_t>(index)];
+
+    // 琉光自身托盘项：左键直达设置中心，右键呼出完整琉光托盘右键菜单
+    if (entry.pid == GetCurrentProcessId() && m_ctx && m_ctx->HostHwnd()) {
+        HideDuoQuickPopup();
+        if (mouseMsg == WM_RBUTTONUP) {
+            PostMessageW(m_ctx->HostHwnd(), TrayIcon::kTrayCallbackMsg, 0, static_cast<LPARAM>(WM_RBUTTONUP));
+        } else {
+            m_ctx->ToggleSettings();
+        }
+        return;
+    }
     // 右键呼出应用原生菜单时，绝对不关闭托盘或收起中岛，等用户操作完菜单后再由外部点击/再次点击关闭
     if (mouseMsg != WM_RBUTTONUP) {
         HideDuoQuickPopup();

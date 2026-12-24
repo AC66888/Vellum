@@ -8,10 +8,9 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 $BuildDir = Join-Path $RootDir "build"
 $DistDir = Join-Path $RootDir "dist"
-$StageDir = Join-Path $DistDir "LiquidGlass-v$Version-win64-portable"
+$StageDir = Join-Path $DistDir "Vellum-v$Version-win64-portable"
 $ZipPath = "$StageDir.zip"
 
-# 查找 CMake（优先系统 PATH，其次 VS 2022 BuildTools 内置）
 $CmakeExe = (Get-Command cmake -ErrorAction SilentlyContinue).Source
 if (-not $CmakeExe) {
     $VsCmake = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
@@ -22,8 +21,8 @@ if (-not $CmakeExe) {
     }
 }
 
-Write-Host "[1/4] 停止运行中的 LiquidGlass 实例..." -ForegroundColor Cyan
-Get-Process LiquidGlass -ErrorAction SilentlyContinue | Stop-Process -Force
+Write-Host "[1/4] 停止运行中的 Vellum / LiquidGlass 实例..." -ForegroundColor Cyan
+Get-Process Vellum,LiquidGlass -ErrorAction SilentlyContinue | Stop-Process -Force
 
 if ($CleanBuild -and (Test-Path $BuildDir)) {
     Remove-Item -Path $BuildDir -Recurse -Force
@@ -36,7 +35,7 @@ if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败。" }
 & $CmakeExe --build $BuildDir --config Release -- /m /nologo
 if ($LASTEXITCODE -ne 0) { throw "Release 编译失败。" }
 
-$ExePath = Join-Path $BuildDir "Release\LiquidGlass.exe"
+$ExePath = Join-Path $BuildDir "Release\Vellum.exe"
 if (-not (Test-Path $ExePath)) {
     throw "未找到编译产物：$ExePath"
 }
@@ -46,7 +45,7 @@ if (Test-Path $StageDir) { Remove-Item -Path $StageDir -Recurse -Force }
 if (Test-Path $ZipPath) { Remove-Item -Path $ZipPath -Force }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-Copy-Item -Path $ExePath -Destination (Join-Path $StageDir "LiquidGlass.exe") -Force
+Copy-Item -Path $ExePath -Destination (Join-Path $StageDir "Vellum.exe") -Force
 $TapDllPath = Join-Path $BuildDir "Release\TaskbarTap.dll"
 if (Test-Path $TapDllPath) {
     Copy-Item -Path $TapDllPath -Destination (Join-Path $StageDir "TaskbarTap.dll") -Force
@@ -62,26 +61,31 @@ if (Test-Path (Join-Path $RootDir "shaders")) {
     Copy-Item -Path (Join-Path $RootDir "shaders") -Destination (Join-Path $BuildDir "Release\shaders") -Recurse -Force
 }
 
-# 写入干净的默认配置（不含开发者本机临时记录）
 $DefaultConfig = @'
 {
   "dockEnabled": true,
-  "islandEnabled": true,
-  "islandPinned": false,
+  "statusBarEnabled": true,
+  "hideSystemTaskbar": true,
+  "unifiedBarMode": true,
+  "themePreset": "obsidian",
+  "bulgeEffect": true,
+  "excludeFromCapture": false,
+  "winKeyLucentFirst": false,
   "dockOpacity": 1.0,
-  "dockCornerRadius": 20.0,
+  "dockCornerRadius": 24.0,
   "iconSize": 48.0,
   "maxScale": 1.45,
   "bottomMargin": 12,
   "autoStart": false,
-  "pinnedApps": [
-    { "name": "文件资源管理器", "path": "C:\\Windows\\explorer.exe", "args": "", "iconPath": "", "iconIndex": 0 },
-    { "name": "记事本", "path": "C:\\Windows\\System32\\notepad.exe", "args": "", "iconPath": "", "iconIndex": 0 },
-    { "name": "计算器", "path": "C:\\Windows\\System32\\calc.exe", "args": "", "iconPath": "", "iconIndex": 0 }
+  "dock_pinned_apps": [
+    { "name": "File Explorer", "path": "C:\\Windows\\explorer.exe", "args": "", "iconPath": "", "iconIndex": 0 },
+    { "name": "Notepad", "path": "C:\\Windows\\System32\\notepad.exe", "args": "", "iconPath": "", "iconIndex": 0 },
+    { "name": "Calculator", "path": "C:\\Windows\\System32\\calc.exe", "args": "", "iconPath": "", "iconIndex": 0 }
   ],
   "widgets": {
     "clock": { "enabled": true, "locked": false, "x": -1, "y": -1 },
-    "music": { "enabled": true, "locked": false, "x": -1, "y": -1 }
+    "music": { "enabled": true, "locked": false, "x": -1, "y": -1 },
+    "lyric": { "enabled": false, "locked": false, "x": -1, "y": -1 }
   },
   "wallpaper": {
     "enabled": false,

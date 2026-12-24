@@ -2917,7 +2917,9 @@ void StatusBarModule::ShowNativeTrayOverflow() {
                 ty = std::max<int>(monRect.top + 8, ty);
                 SetWindowPos(ov, HWND_TOPMOST, tx, ty, ovW, ovH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
-            // 等待用户操作完原生托盘浮窗及其右键菜单后再恢复隐藏 Shell_TrayWnd
+            // 原生托盘浮窗（独立顶层 XAML 窗）弹出后立刻重新隐藏 Shell_TrayWnd，
+            // 彻底杜绝悬停 Tooltip 或右键菜单时 explorer 刷新导致原生状态栏在右下角闪出！
+            DesktopHelper::EndTempTrayAccess();
             const ULONGLONG startWait = GetTickCount64();
             while (GetTickCount64() - startWait < 30000) {
                 const bool ovVis = IsWindow(ov) && IsWindowVisible(ov);
@@ -2925,13 +2927,23 @@ void StatusBarModule::ShowNativeTrayOverflow() {
                 if (!ovVis && !menuVis) {
                     break;
                 }
-                Sleep(100);
+                // 持续守护：若 explorer 在悬停/右键瞬间把原生任务栏重新设回可见，立刻压回透明隐藏
+                if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+                    if (IsWindowVisible(tray)) {
+                        const LONG_PTR ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
+                        if ((ex & WS_EX_LAYERED) == 0) {
+                            SetWindowLongPtrW(tray, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                        }
+                        SetLayeredWindowAttributes(tray, 0, 0, LWA_ALPHA);
+                        ShowWindowAsync(tray, SW_HIDE);
+                    }
+                }
+                Sleep(30);
             }
         } else {
-            Sleep(300);
+            Sleep(200);
+            DesktopHelper::EndTempTrayAccess();
         }
-
-        DesktopHelper::EndTempTrayAccess();
         if (SUCCEEDED(hrCo)) {
             CoUninitialize();
         }

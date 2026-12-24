@@ -1,4 +1,4 @@
-# 琉光 Vellum (LiquidGlass)
+# 琉光 Vellum
 
 > 开源、免费、纯本地运行的 Windows 10/11 液态玻璃桌面美化套件。  
 > **100% 原生 C++20 + Win32 + Direct2D + DirectComposition + Direct3D 11 + HLSL + C++/WinRT**，零 Electron、零 CEF、零 WebView2、零外部运行库依赖。

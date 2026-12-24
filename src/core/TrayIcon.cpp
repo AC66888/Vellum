@@ -143,6 +143,10 @@ void TrayIcon::Shutdown() {
 void TrayIcon::HandleMessage(LPARAM lParam) {
     if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
         ShowContextMenu();
+    } else if (lParam == WM_LBUTTONDBLCLK) {
+        if (m_callbacks.onOpenSettings) {
+            m_callbacks.onOpenSettings();
+        }
     }
 }
 
@@ -209,7 +213,7 @@ void TrayIcon::ShowContextMenu() {
         L"开机自启");
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(hMenu, MF_STRING, kMenuIdExit, L"退出 LiquidGlass");
+    AppendMenuW(hMenu, MF_STRING, kMenuIdExit, L"退出 琉光 (Vellum)");
 
     POINT pt{};
     GetCursorPos(&pt);

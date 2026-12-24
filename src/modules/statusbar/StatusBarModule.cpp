@@ -2833,36 +2833,109 @@ void StatusBarModule::InvokeTrayItemByIndex(int index, UINT mouseMsg, POINT scre
 // 彻底不再唤出原生浅色 TopLevelOverflowWindow 或显示 Shell_TrayWnd，
 // 直接通过 UIA 获取后台托盘项并在中岛 ^ 正上方自绘统一液态玻璃托盘列表。
 void StatusBarModule::ShowNativeTrayOverflow() {
-    if (m_duoPopupHwnd && m_duoPopupMode == 3) {
-        HideDuoQuickPopup();
-        return;
+    HideDuoQuickPopup();
+    // 若原生托盘溢出浮窗已打开，发送 Esc 关闭它实现再次点击 ^ 切换收起
+    HWND ovOpen = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+    if (!ovOpen || !IsWindowVisible(ovOpen)) {
+        ovOpen = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
     }
-    // 防抖：若刚在 180ms 内由外部点击钩子关闭（例如再次点击 ^），不再瞬间重新弹出
-    if (GetTickCount64() - m_lastPopupCloseMs < 180) {
+    if (ovOpen && IsWindowVisible(ovOpen)) {
+        INPUT esc[2]{};
+        esc[0].type = INPUT_KEYBOARD; esc[0].ki.wVk = VK_ESCAPE;
+        esc[1].type = INPUT_KEYBOARD; esc[1].ki.wVk = VK_ESCAPE; esc[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, esc, sizeof(INPUT));
         return;
-    }
-    // 立即弹出液态玻璃托盘浮层（0ms 响应，绝不因后台 UIA 扫描慢或中岛收起导致点击没反应！）
-    if (!m_trayOverflowScanInFlight.load(std::memory_order_acquire)) {
-        ShowDuoQuickPopup(3);
     }
 
-    // 并行在后台线程刷新 UIA 托盘列表，完成后若浮层仍处于打开态则无缝刷新图标
     if (m_trayOverflowScanInFlight.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    HWND targetHwnd = m_glassBgHwnd;
-    std::thread([this, targetHwnd]() {
+
+    // 在后台线程 0 阻塞唤起 Windows 原生托盘溢出浮窗（100% 原生内容与左右键菜单，秒开无延迟）
+    const float duoL = m_duoPillLocal.left;
+    const float duoW = m_duoPillLocal.right - m_duoPillLocal.left;
+    const float duoTop = m_duoPillLocal.top;
+    const int bgWinX = m_bgWinX;
+    const int bgWinY = m_bgWinY;
+    const float dpiScale = m_dpiScale;
+    const RECT monRect = m_monitorRect;
+
+    std::thread([this, duoL, duoW, duoTop, bgWinX, bgWinY, dpiScale, monRect]() {
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        BroadcastTaskbarCreatedToAllWindows();
-        Sleep(160);
-        EnumTrayItemsViaUia();
+        DesktopHelper::BeginTempTrayAccess();
+        Sleep(35);
+
+        bool openedNative = false;
+        InvokeTrayOverflowViaUia(openedNative);
+
+        // 若 UIA Invoke 触发后浮窗延迟几毫秒才可见，短等至多 250ms 并精准对齐到 ^ 按钮正上方
+        HWND ov = nullptr;
+        for (int attempt = 0; attempt < 12; ++attempt) {
+            HWND c1 = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+            HWND c2 = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
+            if (c1 && IsWindowVisible(c1)) { ov = c1; break; }
+            if (c2 && IsWindowVisible(c2)) { ov = c2; break; }
+            Sleep(20);
+        }
+
+        // 若 UIA 未命中，兜底用 Win+B -> Enter 唤出原生托盘溢出浮窗
+        if (!ov) {
+            INPUT wb[4]{};
+            wb[0].type = INPUT_KEYBOARD; wb[0].ki.wVk = VK_LWIN;
+            wb[1].type = INPUT_KEYBOARD; wb[1].ki.wVk = 'B';
+            wb[2].type = INPUT_KEYBOARD; wb[2].ki.wVk = 'B'; wb[2].ki.dwFlags = KEYEVENTF_KEYUP;
+            wb[3].type = INPUT_KEYBOARD; wb[3].ki.wVk = VK_LWIN; wb[3].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput(4, wb, sizeof(INPUT));
+            Sleep(60);
+            INPUT sp[2]{};
+            sp[0].type = INPUT_KEYBOARD; sp[0].ki.wVk = VK_SPACE;
+            sp[1].type = INPUT_KEYBOARD; sp[1].ki.wVk = VK_SPACE; sp[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput(2, sp, sizeof(INPUT));
+            for (int attempt = 0; attempt < 15; ++attempt) {
+                HWND c1 = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+                HWND c2 = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
+                if (c1 && IsWindowVisible(c1)) { ov = c1; break; }
+                if (c2 && IsWindowVisible(c2)) { ov = c2; break; }
+                Sleep(20);
+            }
+        }
+
+        if (ov && IsWindowVisible(ov)) {
+            RECT ovRc{};
+            if (GetWindowRect(ov, &ovRc)) {
+                const int ovW = std::max<int>(1, ovRc.right - ovRc.left);
+                const int ovH = std::max<int>(1, ovRc.bottom - ovRc.top);
+                const float slotW = (duoW - 36.0f) / 6.0f;
+                const float chevronCxDip = duoL + 18.0f + slotW * 0.5f;
+                int tx = bgWinX + static_cast<int>(std::lround(chevronCxDip * dpiScale)) - ovW / 2;
+                int ty = bgWinY + static_cast<int>(std::lround((duoTop - 12.0f) * dpiScale)) - ovH;
+                const int monL = monRect.left + static_cast<int>(std::lround(10.0f * dpiScale));
+                const int monR = monRect.right - static_cast<int>(std::lround(10.0f * dpiScale));
+                if (monR > monL + ovW) {
+                    tx = std::clamp(tx, monL, monR - ovW);
+                }
+                ty = std::max<int>(monRect.top + 8, ty);
+                SetWindowPos(ov, HWND_TOPMOST, tx, ty, ovW, ovH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            // 等待用户操作完原生托盘浮窗及其右键菜单后再恢复隐藏 Shell_TrayWnd
+            const ULONGLONG startWait = GetTickCount64();
+            while (GetTickCount64() - startWait < 30000) {
+                const bool ovVis = IsWindow(ov) && IsWindowVisible(ov);
+                const bool menuVis = IsNativeContextMenuOpen();
+                if (!ovVis && !menuVis) {
+                    break;
+                }
+                Sleep(100);
+            }
+        } else {
+            Sleep(300);
+        }
+
+        DesktopHelper::EndTempTrayAccess();
         if (SUCCEEDED(hrCo)) {
             CoUninitialize();
         }
         m_trayOverflowScanInFlight.store(false, std::memory_order_release);
-        if (targetHwnd && IsWindow(targetHwnd)) {
-            PostMessageW(targetHwnd, kMsgTrayOverflowReady, 0, 0);
-        }
     }).detach();
 }
 // 左岛宽度：唯一尺寸源，与 DrawBarItems 的排布完全同源

@@ -620,12 +620,14 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
         if (attTgt) AttachThreadInput(curTid, tgtTid, FALSE);
         if (attFg) AttachThreadInput(curTid, fgTid, FALSE);
         // 关键：刚通过 ShowWindowAsync 发起异步还原时，目标进程（尤其是 Chrome/Edge）尚未消费完 SW_SHOWMAXIMIZED，
-        // 此时 IsIconic(hw) 仍为 TRUE；若紧接着调用 SwitchToThisWindow(hw, TRUE) 会发送额外的 SC_RESTORE，
-        // 把刚最大化的浏览器打回小窗！仅在兜底阶段确认仍被 UIPI 拦截（仍处于最小化或高权限未切前台）时才调用。
-        if (allowSwitchToFallback && !issuedAsyncRestore &&
-            (!fgOk || GetForegroundWindow() != hw) &&
-            (IsIconic(hw) || (!IsZoomed(hw) && !allowRestoreIfIconic))) {
-            SwitchToThisWindow(hw, TRUE);
+        // 此时 IsIconic(hw) 仍为 TRUE；首轮不调用 SwitchToThisWindow 避免把刚最大化的浏览器打回小窗。
+        // 仅在兜底阶段（allowSwitchToFallback=true）确认仍被 UIPI 拦截（管理员权限 PowerShell/VS Code 等）时才调用 SwitchToThisWindow。
+        if (allowSwitchToFallback && (!fgOk || GetForegroundWindow() != hw)) {
+            if (IsIconic(hw) || !issuedAsyncRestore) {
+                SwitchToThisWindow(hw, TRUE);
+                ClickAuditLog::Instance().Log("ACTIVATE_FALLBACK", "SwitchToThisWindow target=0x%p iconic=%d zoomed=%d",
+                                              static_cast<void*>(hw), IsIconic(hw) ? 1 : 0, IsZoomed(hw) ? 1 : 0);
+            }
         }
     };
 
@@ -634,14 +636,19 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
         doBringToFront(target, true, false);
     }
 
-    // 后台 80ms 轻量兜底：若刚收起开始菜单，或目标为高完整性窗口被 UIPI 拦截仍处于最小化/未到前台，再补切前台
+    // 后台 85ms 轻量兜底：若刚收起开始菜单，或目标为高完整性窗口（管理员 PowerShell / VS Code）被 UIPI 拦截仍处于最小化/未到前台，补切前台
     if (dismissedStart || wasIconic || !wasVis || GetForegroundWindow() != target) {
         std::thread([target, fallbackExePath, safeShowCmd, dismissedStart, wasIconic, doBringToFront]() {
             std::this_thread::sleep_for(std::chrono::milliseconds(dismissedStart ? 45 : 85));
             if (!IsWindow(target)) return;
-            // 若 85ms 后仍然处于最小化，说明 ShowWindowAsync 被 UIPI 拦截（管理员窗口），允许 SwitchToThisWindow 兜底
             const bool stillIconic = IsIconic(target) != FALSE;
-            doBringToFront(target, dismissedStart || stillIconic, stillIconic);
+            if (stillIconic && !dismissedStart) {
+                // 首轮 ShowWindowAsync 85ms 后仍处于最小化，说明被 UIPI 拦截（管理员窗口），直接走 SwitchToThisWindow 还原并提至前台
+                doBringToFront(target, false, true);
+            } else {
+                // 非最小化但未到前台（含最大化的管理员窗口），先常规切前台，若仍被 UIPI 拦截则放行 SwitchToThisWindow
+                doBringToFront(target, dismissedStart, !dismissedStart && GetForegroundWindow() != target);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(65));
             if (!IsWindow(target)) return;
             if (!IsWindowVisible(target) && !fallbackExePath.empty()) {
@@ -656,8 +663,7 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
                               dir.empty() ? nullptr : dir.c_str(), safeShowCmd);
             } else if (GetForegroundWindow() != target) {
                 const bool iconicLate = IsIconic(target) != FALSE;
-                // 若窗口已完成还原（非最小化，尤其是最大化/全屏浏览器），严禁再调 SwitchToThisWindow，仅切前台
-                doBringToFront(target, iconicLate, iconicLate && wasIconic);
+                doBringToFront(target, false, iconicLate || (GetForegroundWindow() != target));
             }
         }).detach();
     }

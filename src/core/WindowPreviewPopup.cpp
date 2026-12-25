@@ -593,21 +593,33 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
                                   static_cast<void*>(target), wasIconic ? 1 : 0, restoreToMax ? 1 : 0,
                                   wasVis ? 1 : 0, static_cast<void*>(fgBefore), dismissedStart ? 1 : 0);
 
-    auto doBringToFront = [](HWND hw, bool allowRestoreIfIconic, bool allowSwitchToFallback) {
+    auto doBringToFront = [](HWND hw, bool allowRestoreIfIconic, bool allowSwitchToFallback, bool useShowWindowFallback) {
         if (!hw || !IsWindow(hw)) return;
         bool issuedAsyncRestore = false;
+        bool uipiBlocked = false;
         if (allowRestoreIfIconic && IsIconic(hw)) {
             WINDOWPLACEMENT wp{};
             wp.length = sizeof(wp);
             const bool maxFlag = GetWindowPlacement(hw, &wp) &&
                                  (((wp.flags & WPF_RESTORETOMAXIMIZED) != 0) || wp.showCmd == SW_SHOWMAXIMIZED);
-            // 严禁双发 SW_RESTORE + SC_RESTORE，也严禁使用 SW_SHOWNORMAL（会把最大化打回小窗）
-            ShowWindowAsync(hw, maxFlag ? SW_SHOWMAXIMIZED : SW_RESTORE);
+            if (!useShowWindowFallback) {
+                // 首轮优先采用原生 Windows 任务栏同款 WM_SYSCOMMAND(SC_RESTORE)：
+                // 1) 自动保留 WPF_RESTORETOMAXIMIZED，不把最大化浏览器打回小窗；
+                // 2) 100% 唤醒 Electron(QQ NT / VS Code) 与 Windows Terminal / PowerShell。
+                if (!PostMessageW(hw, WM_SYSCOMMAND, SC_RESTORE, 0)) {
+                    if (GetLastError() == ERROR_ACCESS_DENIED) {
+                        uipiBlocked = true;
+                    }
+                    ShowWindowAsync(hw, maxFlag ? SW_SHOWMAXIMIZED : SW_RESTORE);
+                }
+            } else {
+                ShowWindowAsync(hw, maxFlag ? SW_SHOWMAXIMIZED : SW_RESTORE);
+            }
             issuedAsyncRestore = true;
         } else if (!IsIconic(hw) && !IsWindowVisible(hw)) {
             ShowWindowAsync(hw, SW_SHOW);
         }
-        // 未最小化（含最大化与 F11 全屏）严禁调用 SW_RESTORE/SW_SHOWNORMAL，仅切前台
+        // 未最小化（含最大化与 F11 全屏）严禁调用 SW_RESTORE/SW_SHOWNORMAL/SC_RESTORE，仅切前台
         AllowSetForegroundWindow(ASFW_ANY);
         const DWORD curTid = GetCurrentThreadId();
         HWND fg = GetForegroundWindow();
@@ -619,38 +631,36 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
         const BOOL fgOk = SetForegroundWindow(hw);
         if (attTgt) AttachThreadInput(curTid, tgtTid, FALSE);
         if (attFg) AttachThreadInput(curTid, fgTid, FALSE);
-        // 关键：刚通过 ShowWindowAsync 发起异步还原时，目标进程（尤其是 Chrome/Edge）尚未消费完 SW_SHOWMAXIMIZED，
-        // 此时 IsIconic(hw) 仍为 TRUE；首轮不调用 SwitchToThisWindow 避免把刚最大化的浏览器打回小窗。
-        // 兜底阶段（allowSwitchToFallback=true）：即使 SetForegroundWindow 让 GetForegroundWindow()==hw，
-        // 若 IsIconic(hw) 仍为 TRUE（管理员 PowerShell / VS Code 的 ShowWindowAsync 被 UIPI 拦截），必须无条件调 SwitchToThisWindow 还原大窗！
-        if (allowSwitchToFallback && (IsIconic(hw) || !fgOk || GetForegroundWindow() != hw)) {
+
+        // 兜底阶段（allowSwitchToFallback=true）或明确检测到 UIPI 拒绝：
+        // 即使 SetForegroundWindow 让 GetForegroundWindow()==hw，只要 IsIconic(hw) 仍为 TRUE，就必须强制还原！
+        if ((allowSwitchToFallback || uipiBlocked) && (IsIconic(hw) || !fgOk || GetForegroundWindow() != hw)) {
             if (IsIconic(hw) || !issuedAsyncRestore) {
                 SwitchToThisWindow(hw, TRUE);
-                ClickAuditLog::Instance().Log("ACTIVATE_FALLBACK", "SwitchToThisWindow target=0x%p iconic=%d zoomed=%d",
-                                              static_cast<void*>(hw), IsIconic(hw) ? 1 : 0, IsZoomed(hw) ? 1 : 0);
+                ClickAuditLog::Instance().Log("ACTIVATE_FALLBACK", "SwitchToThisWindow target=0x%p iconic=%d zoomed=%d uipi=%d",
+                                              static_cast<void*>(hw), IsIconic(hw) ? 1 : 0, IsZoomed(hw) ? 1 : 0, uipiBlocked ? 1 : 0);
             }
         }
     };
 
-    // 立即异步触发首轮还原与提权，0ms 阻塞 UI 线程（首轮禁止紧跟 SwitchToThisWindow，避免与异步 SW_SHOWMAXIMIZED 冲突缩窗）
+    // 立即异步触发首轮还原与提权，0ms 阻塞 UI 线程
     if (!dismissedStart) {
-        doBringToFront(target, true, false);
+        doBringToFront(target, true, false, false);
     }
 
-    // 后台 85ms 轻量兜底：若刚收起开始菜单，或目标为高完整性窗口（管理员 PowerShell / VS Code）被 UIPI 拦截仍处于最小化/未到前台，补切前台
+    // 后台 85ms / 150ms 两级轻量兜底：覆盖开始菜单收起、Electron/Terminal 慢消费与高权限 UIPI 管理员窗口
     if (dismissedStart || wasIconic || !wasVis || GetForegroundWindow() != target) {
         std::thread([target, fallbackExePath, safeShowCmd, dismissedStart, wasIconic, doBringToFront]() {
             std::this_thread::sleep_for(std::chrono::milliseconds(dismissedStart ? 45 : 85));
             if (!IsWindow(target)) return;
             const bool stillIconic = IsIconic(target) != FALSE;
-            if (stillIconic && !dismissedStart) {
-                // 首轮 ShowWindowAsync 85ms 后仍处于最小化，说明被 UIPI 拦截（管理员窗口），直接走 SwitchToThisWindow 还原并提至前台
-                doBringToFront(target, false, true);
+            if (stillIconic) {
+                // 85ms 后仍最小化：先补 ShowWindowAsync，再走 SwitchToThisWindow 强还原
+                doBringToFront(target, true, true, true);
             } else {
-                // 非最小化但未到前台（含最大化的管理员窗口），先常规切前台，若仍被 UIPI 拦截则放行 SwitchToThisWindow
-                doBringToFront(target, dismissedStart, !dismissedStart && GetForegroundWindow() != target);
+                doBringToFront(target, dismissedStart, !dismissedStart && GetForegroundWindow() != target, false);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(65));
+            std::this_thread::sleep_for(std::chrono::milliseconds(75));
             if (!IsWindow(target)) return;
             if (!IsWindowVisible(target) && !fallbackExePath.empty()) {
                 std::wstring lowP = fallbackExePath;
@@ -662,9 +672,21 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
                 ShellExecuteW(nullptr, L"open", fallbackExePath.c_str(),
                               isNcm ? L"--remote-debugging-port=9222" : nullptr,
                               dir.empty() ? nullptr : dir.c_str(), safeShowCmd);
-            } else if (GetForegroundWindow() != target) {
+            } else if (IsIconic(target) || GetForegroundWindow() != target) {
                 const bool iconicLate = IsIconic(target) != FALSE;
-                doBringToFront(target, false, iconicLate || (GetForegroundWindow() != target));
+                if (iconicLate) {
+                    // 终极兜底：极短 Alt 瞬时解锁 Windows 前台切换锁后执行 SwitchToThisWindow
+                    INPUT altTap[2]{};
+                    altTap[0].type = INPUT_KEYBOARD; altTap[0].ki.wVk = VK_MENU;
+                    altTap[1].type = INPUT_KEYBOARD; altTap[1].ki.wVk = VK_MENU; altTap[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                    SendInput(2, altTap, sizeof(INPUT));
+                    SwitchToThisWindow(target, TRUE);
+                    SetForegroundWindow(target);
+                    ClickAuditLog::Instance().Log("ACTIVATE_FALLBACK", "AltUnlock+SwitchTo target=0x%p iconicAfter=%d",
+                                                  static_cast<void*>(target), IsIconic(target) ? 1 : 0);
+                } else {
+                    doBringToFront(target, false, true, false);
+                }
             }
         }).detach();
     }

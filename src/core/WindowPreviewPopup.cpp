@@ -621,8 +621,9 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
         if (attFg) AttachThreadInput(curTid, fgTid, FALSE);
         // 关键：刚通过 ShowWindowAsync 发起异步还原时，目标进程（尤其是 Chrome/Edge）尚未消费完 SW_SHOWMAXIMIZED，
         // 此时 IsIconic(hw) 仍为 TRUE；首轮不调用 SwitchToThisWindow 避免把刚最大化的浏览器打回小窗。
-        // 仅在兜底阶段（allowSwitchToFallback=true）确认仍被 UIPI 拦截（管理员权限 PowerShell/VS Code 等）时才调用 SwitchToThisWindow。
-        if (allowSwitchToFallback && (!fgOk || GetForegroundWindow() != hw)) {
+        // 兜底阶段（allowSwitchToFallback=true）：即使 SetForegroundWindow 让 GetForegroundWindow()==hw，
+        // 若 IsIconic(hw) 仍为 TRUE（管理员 PowerShell / VS Code 的 ShowWindowAsync 被 UIPI 拦截），必须无条件调 SwitchToThisWindow 还原大窗！
+        if (allowSwitchToFallback && (IsIconic(hw) || !fgOk || GetForegroundWindow() != hw)) {
             if (IsIconic(hw) || !issuedAsyncRestore) {
                 SwitchToThisWindow(hw, TRUE);
                 ClickAuditLog::Instance().Log("ACTIVATE_FALLBACK", "SwitchToThisWindow target=0x%p iconic=%d zoomed=%d",

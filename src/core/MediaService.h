@@ -49,11 +49,13 @@ public:
     MediaService(const MediaService&) = delete;
     MediaService& operator=(const MediaService&) = delete;
 
-    bool Initialize(GraphicsDevice& graphics, HWND hostHwnd, bool onlineLyricsEnabled = true);
+    bool Initialize(GraphicsDevice& graphics, HWND hostHwnd, bool onlineLyricsEnabled = true, bool enableNcmCdpSync = false);
     void Shutdown();
 
     void SetOnlineLyricsEnabled(bool enabled);
     bool IsOnlineLyricsEnabled() const { return m_onlineLyricsEnabled; }
+    void SetNcmCdpSyncEnabled(bool enabled);
+    bool IsNcmCdpSyncEnabled() const { return m_enableNcmCdpSync; }
 
     void OnHostMessage();
     void OnDeviceLost();
@@ -126,6 +128,7 @@ private:
     HWINEVENTHOOK m_fgHook = nullptr;
     LARGE_INTEGER m_qpcFreq{};
     bool m_onlineLyricsEnabled = true;
+    bool m_enableNcmCdpSync = false;
 
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_decodeContext;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_coverBitmap;

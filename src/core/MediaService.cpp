@@ -1,6 +1,8 @@
 #include "core/MediaService.h"
+#include "core/AppPaths.h"
 #include "core/ConfigManager.h"
 #include "core/GraphicsDevice.h"
+#include "core/WorkerPool.h"
 
 #include <wincodec.h>
 #include <winhttp.h>
@@ -174,11 +176,7 @@ std::string HttpGetHttps(const wchar_t* host, const std::wstring& pathAndQuery, 
 }
 
 std::wstring MakeLyricsCacheFilePath(const std::wstring& trackKey) {
-    wchar_t exePath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::filesystem::path dir = std::filesystem::path(exePath).parent_path() / L"lyrics_cache";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path dir = AppPaths::GetLyricsCacheDir();
 
     size_t h = std::hash<std::wstring>{}(trackKey);
     wchar_t name[32]{};
@@ -190,6 +188,8 @@ std::wstring MakeLyricsCacheFilePath(const std::wstring& trackKey) {
 
 struct MediaService::Bridge {
     std::atomic<bool> alive{ true };
+    std::atomic<bool> cdpEnabled{ false };
+    std::atomic<bool> cdpThreadRunning{ false };
     HWND notifyHwnd = nullptr;
 
     std::mutex mtx;
@@ -222,13 +222,14 @@ MediaService::~MediaService() {
     Shutdown();
 }
 
-bool MediaService::Initialize(GraphicsDevice& graphics, HWND hostHwnd, bool onlineLyricsEnabled) {
+bool MediaService::Initialize(GraphicsDevice& graphics, HWND hostHwnd, bool onlineLyricsEnabled, bool enableNcmCdpSync) {
     Shutdown();
 
     QueryPerformanceFrequency(&m_qpcFreq);
     m_graphics = &graphics;
     m_hostHwnd = hostHwnd;
     m_onlineLyricsEnabled = onlineLyricsEnabled;
+    m_enableNcmCdpSync = enableNcmCdpSync;
 
     if (!m_graphics->CreateD2DDeviceContext(m_decodeContext)) {
         return false;
@@ -236,6 +237,7 @@ bool MediaService::Initialize(GraphicsDevice& graphics, HWND hostHwnd, bool onli
 
     m_bridge = std::make_shared<Bridge>();
     m_bridge->notifyHwnd = m_hostHwnd;
+    m_bridge->cdpEnabled.store(enableNcmCdpSync, std::memory_order_release);
     g_activeMediaService = this;
     m_fgHook = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND,
@@ -246,21 +248,41 @@ bool MediaService::Initialize(GraphicsDevice& graphics, HWND hostHwnd, bool onli
         0,
         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     InitSmtcAsync();
-    StartNcmCdpSyncThread();
+    if (m_enableNcmCdpSync) {
+        StartNcmCdpSyncThread();
+    }
     return true;
+}
+
+void MediaService::SetNcmCdpSyncEnabled(bool enabled) {
+    m_enableNcmCdpSync = enabled;
+    if (!m_bridge) {
+        return;
+    }
+    m_bridge->cdpEnabled.store(enabled, std::memory_order_release);
+    if (enabled) {
+        StartNcmCdpSyncThread();
+    }
 }
 
 void MediaService::StartNcmCdpSyncThread() {
     auto bridge = m_bridge;
-    if (!bridge) {
+    if (!bridge || !bridge->cdpEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (bridge->cdpThreadRunning.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
-    // 后台低开销 CDP 毫秒级进度同步线程：
-    // 若网易云以 --remote-debugging-port=9222 启动，则通过原生 WinHTTP WebSocket 实时读取
-    // 网易云页面精确播放时间（每 120ms 校准一次），拖动网易云进度条零延迟同步；未开启时每 4s 静默探测一次，零开销。
+    // 仅在用户显式启用 enableNcmCdpSync 时按需启动网易云 9222 进度校准线程；默认不启动零占用
     std::thread([bridge]() {
-        while (bridge->alive.load(std::memory_order_acquire)) {
+        struct RunGuard {
+            std::atomic<bool>& flag;
+            ~RunGuard() { flag.store(false, std::memory_order_release); }
+        } guard{ bridge->cdpThreadRunning };
+
+        while (bridge->alive.load(std::memory_order_acquire) &&
+               bridge->cdpEnabled.load(std::memory_order_acquire)) {
             // 1. 探测 http://127.0.0.1:9222/json
             std::string targetsJson;
             HINTERNET hSess = WinHttpOpen(L"LiquidGlassCDP/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
@@ -317,7 +339,9 @@ void MediaService::StartNcmCdpSyncThread() {
 
             if (wsPath.empty()) {
                 // 未开启 9222 调试端口，静默休眠 4 秒后重试
-                for (int k = 0; k < 40 && bridge->alive.load(std::memory_order_acquire); ++k) {
+                for (int k = 0; k < 40 &&
+                     bridge->alive.load(std::memory_order_acquire) &&
+                     bridge->cdpEnabled.load(std::memory_order_acquire); ++k) {
                     Sleep(100);
                 }
                 continue;

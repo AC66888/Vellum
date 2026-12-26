@@ -143,6 +143,8 @@ bool SystemEventMonitor::Initialize(Callbacks callbacks) {
     m_debounceHwnd = CreateWindowExW(0, L"LiquidGlassFsDebounce", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, dwc.hInstance, nullptr);
 
     m_isFullscreen = DetectFullscreenState();
+    m_rawFullscreenCached.store(m_isFullscreen, std::memory_order_release);
+    m_winSummonedAtomic.store(false, std::memory_order_release);
     return m_hookForeground != nullptr;
 }
 
@@ -218,12 +220,13 @@ LRESULT CALLBACK SystemEventMonitor::LowLevelKeyboardProc(int nCode, WPARAM wPar
                     s_instance->m_winKeyDown = false;
                     s_instance->m_winComboUsed = false;
 
-                    // 全屏或游戏模式下沿用原逻辑：按一次呼出状态栏，再按一次收起
-                    if (s_instance->DetectFullscreenState() || s_instance->m_winSummoned) {
-                        s_instance->m_winSummoned = !s_instance->m_winSummoned;
-                        s_instance->m_winSummonedAtMs = s_instance->m_winSummoned ? GetTickCount64() : 0;
-                        ClickAuditLog::Instance().Log("FS", "WinKey summon toggled -> summoned=%d", s_instance->m_winSummoned ? 1 : 0);
-                        s_instance->ReevaluateFullscreen();
+                    // 严格零阻塞：WH_KEYBOARD_LL 回调内绝不执行 DetectFullscreenState 等耗时查询，
+                    // 仅读原子缓存并 PostMessage 交回主线程处理，彻底杜绝超 LowLevelHooksTimeout (300ms) 被系统静默脱钩
+                    if (s_instance->m_rawFullscreenCached.load(std::memory_order_relaxed) ||
+                        s_instance->m_winSummonedAtomic.load(std::memory_order_relaxed)) {
+                        if (s_instance->m_debounceHwnd) {
+                            PostMessageW(s_instance->m_debounceHwnd, kMsgWinSummonToggle, 0, 0);
+                        }
                     } else if (pureTap && s_instance->m_callbacks.onWinKeyTap) {
                         if (s_instance->m_callbacks.onWinKeyTap()) {
                             // 发送无害掩码键 0xFF 阻止 Explorer 弹出原生开始菜单，但保留完整按键生命周期
@@ -272,6 +275,7 @@ void SystemEventMonitor::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, L
             GetWindowThreadProcessId(hwnd, &fgPid);
             if (fgPid != GetCurrentProcessId() && !IsShellOrSystemWindow(hwnd) && !IsDesktopHostWindow(hwnd)) {
                 m_winSummoned = false;
+                m_winSummonedAtomic.store(false, std::memory_order_release);
             }
         }
         if (m_callbacks.onForegroundChanged) {
@@ -292,6 +296,7 @@ void SystemEventMonitor::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, L
 
 void SystemEventMonitor::HoldWinSummon() {
     m_winSummoned = true;
+    m_winSummonedAtomic.store(true, std::memory_order_release);
     m_winSummonedAtMs = GetTickCount64();
 }
 
@@ -362,9 +367,20 @@ bool SystemEventMonitor::DismissStartMenuIfOpen() {
 }
 
 LRESULT CALLBACK SystemEventMonitor::DebounceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == kMsgWinSummonToggle && s_instance) {
+        if (s_instance->DetectFullscreenState() || s_instance->m_winSummoned) {
+            s_instance->m_winSummoned = !s_instance->m_winSummoned;
+            s_instance->m_winSummonedAtomic.store(s_instance->m_winSummoned, std::memory_order_release);
+            s_instance->m_winSummonedAtMs = s_instance->m_winSummoned ? GetTickCount64() : 0;
+            ClickAuditLog::Instance().Log("FS", "WinKey summon toggled -> summoned=%d", s_instance->m_winSummoned ? 1 : 0);
+            s_instance->ReevaluateFullscreen();
+        }
+        return 0;
+    }
     if (msg == WM_TIMER && wParam == kTimerFsExitDebounce && s_instance) {
         KillTimer(hwnd, kTimerFsExitDebounce);
         const bool rawFullscreen = s_instance->DetectFullscreenState();
+        s_instance->m_rawFullscreenCached.store(rawFullscreen, std::memory_order_release);
         const bool nowFullscreen = rawFullscreen && !s_instance->m_winSummoned;
         if (!nowFullscreen && s_instance->m_isFullscreen) {
             s_instance->ApplyFullscreenState(false, rawFullscreen);
@@ -375,6 +391,11 @@ LRESULT CALLBACK SystemEventMonitor::DebounceWndProc(HWND hwnd, UINT msg, WPARAM
 }
 
 void SystemEventMonitor::ApplyFullscreenState(bool nowFullscreen, bool rawFullscreen) {
+    m_rawFullscreenCached.store(rawFullscreen, std::memory_order_release);
+    if (!rawFullscreen && m_winSummoned) {
+        m_winSummoned = false;
+        m_winSummonedAtomic.store(false, std::memory_order_release);
+    }
     if (nowFullscreen == m_isFullscreen) {
         return;
     }

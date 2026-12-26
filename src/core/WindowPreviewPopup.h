@@ -48,6 +48,9 @@ public:
     static void MinimizeWindowReliably(HWND target);
     // 异步强制激活目标窗口（严格保留最大化/全屏态，仅在用户点击时收起开始菜单，0ms 阻塞 UI 线程）
     static void ForceActivateWindowAsync(HWND target, const std::wstring& fallbackExePath = {}, int launchShowCmd = SW_SHOWDEFAULT);
+    // 显式开关：默认 false，仅用户主动开启时才给 cloudmusic.exe 附加 --remote-debugging-port=9222
+    static void SetNcmCdpSyncEnabled(bool enabled);
+    static bool IsNcmCdpSyncEnabled();
     void OnDeviceLost();
     void OnDeviceRestored();
 

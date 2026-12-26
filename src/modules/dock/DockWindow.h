@@ -186,7 +186,7 @@ private:
     // 悬停预览画廊（独立液态玻璃浮窗 + 180ms 全屏大屏 Peek + 50ms 联合安全区状态机）
     static constexpr UINT kMsgSmartHideRecheck = WM_APP + 260;
     static constexpr UINT kMsgDockPreviewReady = WM_APP + 261;
-    std::atomic<uint64_t> m_previewReqSeq{ 0 };
+    std::shared_ptr<std::atomic<uint64_t>> m_previewReqSeq = std::make_shared<std::atomic<uint64_t>>(0);
     static constexpr UINT_PTR kTimerDockPreviewGuard = 6101;
     static constexpr UINT_PTR kTimerDockPeekShow = 6102;
     static constexpr UINT_PTR kTimerSmartEdgePoll = 6103;

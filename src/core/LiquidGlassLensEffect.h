@@ -106,7 +106,9 @@ public:
         const GlassPanelParams& params);
 
     // Checks shaders/liquid_glass_lens.hlsl and glass_profile.json timestamps and hot-reloads on change.
-    bool TryHotReload();
+    bool TryHotReload(bool force = false);
+    void SetAutoHotReloadEnabled(bool enabled) { m_autoHotReloadEnabled = enabled; }
+    bool IsAutoHotReloadEnabled() const { return m_autoHotReloadEnabled; }
 
     void SetBaseCapsule(float cxPx, float cyPx, float halfWPx, float halfHPx, float radiusPx, float dpiScale);
     void SetTargetSize(UINT widthPx, UINT heightPx);
@@ -208,6 +210,7 @@ private:
     FILETIME m_lastShaderFt{};
     FILETIME m_lastProfileFt{};
     ULONGLONG m_lastHotCheckMs = 0;
+    bool m_autoHotReloadEnabled = false;
 };
 
 } // namespace lg

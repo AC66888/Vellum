@@ -1,6 +1,7 @@
 #include "modules/dock/DockModule.h"
 #include "core/AppContext.h"
 #include "core/IconCache.h"
+#include "core/WorkerPool.h"
 
 #include <commdlg.h>
 #include <dwmapi.h>
@@ -427,8 +428,10 @@ void DockModule::Shutdown() {
     if (m_runScan) {
         m_runScan->alive.store(false, std::memory_order_release);
     }
+    if (m_rbShared) {
+        m_rbShared->alive.store(false, std::memory_order_release);
+    }
     m_window.Destroy();
-    m_genie.Shutdown();
     m_runningUnpinned.clear();
     m_pwaIconCache.clear();
     m_ctx = nullptr;
@@ -468,7 +471,7 @@ void DockModule::OnDeviceRestored() {
 
 bool DockModule::OnRenderFrame(float dt) {
     ApplyPendingRunningIndicators();
-    const int rbState = m_rbPendingState.exchange(-1, std::memory_order_acq_rel);
+    const int rbState = m_rbShared ? m_rbShared->pendingState.exchange(-1, std::memory_order_acq_rel) : -1;
     if (rbState >= 0) {
         const bool hasItems = (rbState != 0);
         if (hasItems != m_recycleBinHasItems) {
@@ -487,20 +490,29 @@ bool DockModule::OnRenderFrame(float dt) {
 }
 
 void DockModule::RefreshRecycleBinState() {
-    if (m_rbScanInFlight.exchange(true, std::memory_order_acq_rel)) {
+    if (!m_rbShared || !m_ctx) {
         return;
     }
-    AppContext* ctx = m_ctx;
-    std::thread([this, ctx]() {
+    if (m_rbShared->inFlight.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    auto shared = m_rbShared;
+    HWND hostHwnd = m_ctx->HostHwnd();
+    const bool posted = WorkerPool::Instance().Post([shared, hostHwnd]() {
         SHQUERYRBINFO rbInfo{};
         rbInfo.cbSize = sizeof(rbInfo);
         const bool hasItems = SUCCEEDED(SHQueryRecycleBinW(nullptr, &rbInfo)) && (rbInfo.i64NumItems > 0);
-        m_rbPendingState.store(hasItems ? 1 : 0, std::memory_order_release);
-        m_rbScanInFlight.store(false, std::memory_order_release);
-        if (ctx && ctx->HostHwnd() && IsWindow(ctx->HostHwnd())) {
-            PostMessageW(ctx->HostHwnd(), AppContext::kRenderFrameMsg, 0, 0);
+        if (shared->alive.load(std::memory_order_acquire)) {
+            shared->pendingState.store(hasItems ? 1 : 0, std::memory_order_release);
+            if (hostHwnd && IsWindow(hostHwnd)) {
+                PostMessageW(hostHwnd, AppContext::kRenderFrameMsg, 0, 0);
+            }
         }
-    }).detach();
+        shared->inFlight.store(false, std::memory_order_release);
+    });
+    if (!posted) {
+        m_rbShared->inFlight.store(false, std::memory_order_release);
+    }
 }
 
 void DockModule::RebuildItems() {
@@ -682,7 +694,7 @@ void DockModule::RefreshRunningIndicators() {
     }
     auto shared = m_runScan;
     HWND hostHwnd = m_ctx->HostHwnd();
-    std::thread([shared, hostHwnd]() {
+    const bool posted = WorkerPool::Instance().Post([shared, hostHwnd]() {
         RunningEnumState st;
         EnumWindows(&EnumRunningAppsProc, reinterpret_cast<LPARAM>(&st));
         const bool explorerRunning = (FindWindowW(L"CabinetWClass", nullptr) != nullptr);
@@ -698,7 +710,10 @@ void DockModule::RefreshRunningIndicators() {
             }
         }
         shared->inFlight.store(false, std::memory_order_release);
-    }).detach();
+    });
+    if (!posted) {
+        m_runScan->inFlight.store(false, std::memory_order_release);
+    }
 }
 
 void DockModule::ApplyPendingRunningIndicators() {
@@ -779,15 +794,15 @@ void DockModule::ActivateApp(size_t index, bool forceNewInstance) {
         m_ctx->ToggleControlCenter();
         return;
     case DockItemKind::RecycleBin:
-        std::thread([]() {
+        WorkerPool::Instance().Post([]() {
             ShellExecuteW(nullptr, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
-        }).detach();
+        });
         return;
     case DockItemKind::PinnedFolder: {
         std::wstring folderPath = item.targetPath;
-        std::thread([p = std::move(folderPath)]() {
+        WorkerPool::Instance().Post([p = std::move(folderPath)]() {
             ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        }).detach();
+        });
         return;
     }
     default:
@@ -868,8 +883,9 @@ void DockModule::ActivateApp(size_t index, bool forceNewInstance) {
         }
     }
 
-    // 异步后台线程启动 UWP / Win32 应用，杜绝阻塞 UI 主线程
-    std::thread([path = std::move(launchPath), args = std::move(launchArgs)]() {
+    // 异步共享线程池启动 UWP / Win32 应用，杜绝阻塞 UI 主线程与隐式注入 9222
+    const bool allowNcmCdp = m_ctx && m_ctx->ConfigMgr().Config().enableNcmCdpSync;
+    WorkerPool::Instance().Post([path = std::move(launchPath), args = std::move(launchArgs), allowNcmCdp]() {
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         if (path.rfind(L"shell:AppsFolder\\", 0) == 0) {
             std::wstring aumid = path.substr(17);
@@ -883,12 +899,14 @@ void DockModule::ActivateApp(size_t index, bool forceNewInstance) {
             }
         }
         std::wstring effectiveArgs = args;
-        std::wstring lowPath = path;
-        for (wchar_t& ch : lowPath) if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-        if (lowPath.find(L"cloudmusic.exe") != std::wstring::npos &&
-            effectiveArgs.find(L"remote-debugging-port") == std::wstring::npos) {
-            if (!effectiveArgs.empty()) effectiveArgs += L" ";
-            effectiveArgs += L"--remote-debugging-port=9222";
+        if (allowNcmCdp) {
+            std::wstring lowPath = path;
+            for (wchar_t& ch : lowPath) if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            if (lowPath.find(L"cloudmusic.exe") != std::wstring::npos &&
+                effectiveArgs.find(L"remote-debugging-port") == std::wstring::npos) {
+                if (!effectiveArgs.empty()) effectiveArgs += L" ";
+                effectiveArgs += L"--remote-debugging-port=9222";
+            }
         }
         std::wstring workDir;
         const size_t sep = path.find_last_of(L"\\/");
@@ -902,7 +920,7 @@ void DockModule::ActivateApp(size_t index, bool forceNewInstance) {
         sei.nShow = SW_SHOWDEFAULT;
         ShellExecuteExW(&sei);
         if (SUCCEEDED(hrCo)) CoUninitialize();
-    }).detach();
+    });
 }
 
 void DockModule::UnpinItem(size_t index) {

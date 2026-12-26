@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include <functional>
 
 namespace lg {
@@ -62,9 +63,13 @@ private:
     HHOOK m_hookKeyboard = nullptr;
     static constexpr UINT_PTR kTimerFsExitDebounce = 0x7F01;
     static constexpr UINT kFsExitDebounceMs = 180;
+    static constexpr UINT kMsgWinSummonToggle = WM_APP + 0x31;
+    static constexpr UINT kMsgWinKeyPureTap = WM_APP + 0x32;
     HWND m_debounceHwnd = nullptr;
     bool m_isFullscreen = false;
     bool m_winSummoned = false;
+    std::atomic<bool> m_rawFullscreenCached{ false };
+    std::atomic<bool> m_winSummonedAtomic{ false };
     ULONGLONG m_winSummonedAtMs = 0;
     bool m_winKeyDown = false;
     bool m_winComboUsed = false;

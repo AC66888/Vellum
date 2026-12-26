@@ -1,4 +1,5 @@
 #include "core/BackdropCapture.h"
+#include "core/WorkerPool.h"
 
 #include <dwmapi.h>
 #include <windows.graphics.capture.interop.h>
@@ -7,8 +8,7 @@
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <algorithm>
-#include <chrono>
-#include <thread>
+#include <vector>
 
 namespace lg {
 
@@ -16,8 +16,9 @@ namespace wgc = winrt::Windows::Graphics::Capture;
 namespace wgdx = winrt::Windows::Graphics::DirectX;
 namespace wgd3d = winrt::Windows::Graphics::DirectX::Direct3D11;
 
-struct BackdropCapture::WgcState {
+struct BackdropCapture::WgcSlot {
     HWND capturedHwnd = nullptr;
+    RECT windowRect{};
     wgd3d::IDirect3DDevice winrtDevice{ nullptr };
     wgc::GraphicsCaptureItem item{ nullptr };
     wgc::Direct3D11CaptureFramePool framePool{ nullptr };
@@ -25,18 +26,55 @@ struct BackdropCapture::WgcState {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> lastFrameTex;
     UINT lastFrameW = 0;
     UINT lastFrameH = 0;
+
+    void Close() noexcept {
+        try {
+            if (session) {
+                session.Close();
+            }
+            if (framePool) {
+                framePool.Close();
+            }
+        } catch (...) {
+        }
+        session = nullptr;
+        framePool = nullptr;
+        item = nullptr;
+        winrtDevice = nullptr;
+        lastFrameTex.Reset();
+        capturedHwnd = nullptr;
+        lastFrameW = 0;
+        lastFrameH = 0;
+    }
+};
+
+struct BackdropCapture::SharedState {
+    std::atomic<bool> shuttingDown{ false };
+    std::atomic<bool> asyncTaskInFlight{ false };
+    std::atomic<bool> hasOverlap{ false };
+    std::mutex wgcMutex;
+    std::vector<std::unique_ptr<WgcSlot>> slots; // Z-order top -> bottom (max kMaxCapturedWindows)
 };
 
 namespace {
 
+struct OverlapHit {
+    HWND hwnd = nullptr;
+    RECT winRect{};
+    RECT interRect{};
+};
+
 struct OverlapQuery {
     RECT barRect{};
     DWORD selfPid = 0;
-    HWND foundHwnd = nullptr;
-    RECT foundRect{};
+    std::vector<OverlapHit> hits;
 };
 
-bool IsCapturableOverlapWindow(HWND hwnd, DWORD selfPid, const RECT& barRect, RECT& outRect) {
+bool RectContainsHorizontally(const RECT& outer, const RECT& inner) {
+    return outer.left <= inner.left + 8 && outer.right >= inner.right - 8;
+}
+
+bool IsCapturableOverlapWindow(HWND hwnd, DWORD selfPid, const RECT& barRect, RECT& outRect, RECT& outInter) {
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
         return false;
     }
@@ -76,62 +114,132 @@ bool IsCapturableOverlapWindow(HWND hwnd, DWORD selfPid, const RECT& barRect, RE
         return false;
     }
     outRect = wr;
+    outInter = inter;
     return true;
 }
 
 BOOL CALLBACK EnumOverlapProc(HWND hwnd, LPARAM lp) {
     auto* q = reinterpret_cast<OverlapQuery*>(lp);
     RECT wr{};
-    if (IsCapturableOverlapWindow(hwnd, q->selfPid, q->barRect, wr)) {
-        q->foundHwnd = hwnd;
-        q->foundRect = wr;
-        return FALSE; // Topmost intersecting normal window found (Z-order top -> bottom)
+    RECT inter{};
+    if (!IsCapturableOverlapWindow(hwnd, q->selfPid, q->barRect, wr, inter)) {
+        return TRUE;
+    }
+
+    // 若已经被更高 Z 序窗口完全横向覆盖，则跳过
+    for (const auto& existing : q->hits) {
+        if (RectContainsHorizontally(existing.interRect, inter)) {
+            return TRUE;
+        }
+    }
+
+    q->hits.push_back(OverlapHit{ hwnd, wr, inter });
+
+    // 若已完全覆盖整个底栏宽或已达到上限，提前结束枚举
+    if (q->hits.size() >= BackdropCapture::kMaxCapturedWindows ||
+        RectContainsHorizontally(inter, q->barRect)) {
+        return FALSE;
     }
     return TRUE;
 }
 
+std::unique_ptr<BackdropCapture::WgcSlot> CreateSlotForWindow(
+    ID3D11Device* d3dDevice,
+    HWND targetHwnd,
+    const RECT& winRect) {
+    if (!d3dDevice || !targetHwnd || !IsWindow(targetHwnd)) {
+        return nullptr;
+    }
+    try {
+        if (!wgc::GraphicsCaptureSession::IsSupported()) {
+            return nullptr;
+        }
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDev;
+        winrt::com_ptr<::IInspectable> inspDev;
+        if (FAILED(d3dDevice->QueryInterface(IID_PPV_ARGS(&dxgiDev))) || !dxgiDev ||
+            FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.Get(), inspDev.put())) || !inspDev) {
+            return nullptr;
+        }
+        auto winrtDev = inspDev.as<wgd3d::IDirect3DDevice>();
+        auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        wgc::GraphicsCaptureItem item{ nullptr };
+        HRESULT hr = interop->CreateForWindow(
+            targetHwnd,
+            winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
+            winrt::put_abi(item));
+        if (FAILED(hr) || !item) {
+            return nullptr;
+        }
+        const auto sz = item.Size();
+        if (sz.Width <= 0 || sz.Height <= 0) {
+            return nullptr;
+        }
+        auto pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+            winrtDev,
+            wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            1,
+            sz);
+        auto session = pool.CreateCaptureSession(item);
+        try {
+            session.IsCursorCaptureEnabled(false);
+            session.IsBorderRequired(false);
+        } catch (...) {
+        }
+        session.StartCapture();
+
+        auto slot = std::make_unique<BackdropCapture::WgcSlot>();
+        slot->capturedHwnd = targetHwnd;
+        slot->windowRect = winRect;
+        slot->winrtDevice = std::move(winrtDev);
+        slot->item = std::move(item);
+        slot->framePool = std::move(pool);
+        slot->session = std::move(session);
+        return slot;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 } // namespace
 
-BackdropCapture::BackdropCapture() = default;
+BackdropCapture::BackdropCapture()
+    : m_shared(std::make_shared<SharedState>()) {}
 
 BackdropCapture::~BackdropCapture() {
     Shutdown();
 }
 
-void BackdropCapture::StopWgcSession() {
-    std::unique_ptr<WgcState> old;
-    {
-        std::lock_guard<std::mutex> lk(m_wgcMutex);
-        old = std::move(m_wgc);
-    }
-    if (!old) {
+bool BackdropCapture::HasActiveWindowOverlap() const {
+    return m_shared && m_shared->hasOverlap.load(std::memory_order_acquire);
+}
+
+void BackdropCapture::StopAllWgcSessions() {
+    if (!m_shared) {
         return;
     }
-    try {
-        if (old->session) {
-            old->session.Close();
+    std::vector<std::unique_ptr<WgcSlot>> oldSlots;
+    {
+        std::lock_guard<std::mutex> lk(m_shared->wgcMutex);
+        oldSlots.swap(m_shared->slots);
+        m_shared->hasOverlap.store(false, std::memory_order_release);
+    }
+    for (auto& s : oldSlots) {
+        if (s) {
+            s->Close();
         }
-        if (old->framePool) {
-            old->framePool.Close();
-        }
-    } catch (...) {
     }
 }
 
 void BackdropCapture::Shutdown() {
-    m_shuttingDown.store(true, std::memory_order_release);
-    // 等待可能正在进行的后台 WGC 初始化收尾（最多 150ms），避免析构竞态
-    for (int i = 0; i < 30 && m_asyncTaskInFlight.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (m_shared) {
+        m_shared->shuttingDown.store(true, std::memory_order_release);
+        StopAllWgcSessions();
     }
-    StopWgcSession();
     m_rawRTV.Reset();
     m_rawSRV.Reset();
     m_rawTex.Reset();
     m_width = 0;
     m_height = 0;
-    m_overlapHwnd = nullptr;
-    m_hasOverlap = false;
 }
 
 bool BackdropCapture::EnsureTarget(ID3D11Device* d3dDevice, UINT widthPx, UINT heightPx) {
@@ -161,191 +269,184 @@ bool BackdropCapture::EnsureTarget(ID3D11Device* d3dDevice, UINT widthPx, UINT h
            SUCCEEDED(d3dDevice->CreateRenderTargetView(m_rawTex.Get(), nullptr, &m_rawRTV));
 }
 
-void BackdropCapture::TryCompositeOverlappingWindow(
+void BackdropCapture::TryCompositeOverlappingWindows(
     ID3D11Device* d3dDevice,
     ID3D11DeviceContext* d3dCtx,
     RECT barScreenRect,
     UINT widthPx,
     UINT heightPx)
 {
-    if (m_shuttingDown.load(std::memory_order_acquire)) {
+    if (!m_shared || m_shared->shuttingDown.load(std::memory_order_acquire)) {
         return;
     }
 
-    // 彻底剥离 EnumWindows 与 WGC 会话创建/销毁到后台线程，UI 线程 0ms 阻塞
+    // 全部 EnumWindows 与 WGC 会话创建/销毁交由共享线程池处理，并通过 shared_ptr 保障绝对无 UAF
     const ULONGLONG now = GetTickCount64();
-    if (now - m_lastOverlapScanMs >= 250 && !m_asyncTaskInFlight.exchange(true, std::memory_order_acq_rel)) {
+    if (now - m_lastOverlapScanMs >= 250 && !m_shared->asyncTaskInFlight.exchange(true, std::memory_order_acq_rel)) {
         m_lastOverlapScanMs = now;
+        auto shared = m_shared;
         Microsoft::WRL::ComPtr<ID3D11Device> devRef(d3dDevice);
         const DWORD selfPid = GetCurrentProcessId();
-        std::thread([this, devRef, barScreenRect, selfPid]() {
+        const bool posted = WorkerPool::Instance().Post([shared, devRef, barScreenRect, selfPid]() {
             struct Guard {
                 std::atomic<bool>& flag;
                 ~Guard() { flag.store(false, std::memory_order_release); }
-            } guard{ m_asyncTaskInFlight };
+            } guard{ shared->asyncTaskInFlight };
 
-            if (m_shuttingDown.load(std::memory_order_acquire)) {
+            if (shared->shuttingDown.load(std::memory_order_acquire)) {
                 return;
             }
+
             OverlapQuery q{};
             q.barRect = barScreenRect;
             q.selfPid = selfPid;
             EnumWindows(&EnumOverlapProc, reinterpret_cast<LPARAM>(&q));
 
-            HWND curCaptured = nullptr;
+            shared->hasOverlap.store(!q.hits.empty(), std::memory_order_release);
+
+            // 检查现有会话哪些可复用，哪些需要新建
+            std::vector<HWND> existingHwnds;
             {
-                std::lock_guard<std::mutex> lk(m_wgcMutex);
-                m_overlapHwnd = q.foundHwnd;
-                m_overlapRect = q.foundRect;
-                m_hasOverlap = (q.foundHwnd != nullptr);
-                if (m_wgc) {
-                    curCaptured = m_wgc->capturedHwnd;
+                std::lock_guard<std::mutex> lk(shared->wgcMutex);
+                for (const auto& s : shared->slots) {
+                    if (s && s->capturedHwnd) {
+                        existingHwnds.push_back(s->capturedHwnd);
+                    }
                 }
             }
 
-            if (!q.foundHwnd || !IsWindow(q.foundHwnd)) {
-                if (curCaptured != nullptr) {
-                    StopWgcSession();
+            std::vector<std::unique_ptr<WgcSlot>> newlyCreated;
+            for (const auto& hit : q.hits) {
+                const bool alreadyHeld = std::find(existingHwnds.begin(), existingHwnds.end(), hit.hwnd) != existingHwnds.end();
+                if (!alreadyHeld) {
+                    if (auto slot = CreateSlotForWindow(devRef.Get(), hit.hwnd, hit.winRect)) {
+                        newlyCreated.push_back(std::move(slot));
+                    }
                 }
-                return;
-            }
-            if (curCaptured == q.foundHwnd) {
-                return;
             }
 
-            // 在后台线程创建新的 WGC 会话，绝不阻塞 UI 主线程 157~203ms
-            std::unique_ptr<WgcState> nextWgc;
-            try {
-                if (wgc::GraphicsCaptureSession::IsSupported() && devRef) {
-                    Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDev;
-                    winrt::com_ptr<::IInspectable> inspDev;
-                    if (SUCCEEDED(devRef->QueryInterface(IID_PPV_ARGS(&dxgiDev))) && dxgiDev &&
-                        SUCCEEDED(CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.Get(), inspDev.put())) && inspDev) {
-                        auto winrtDev = inspDev.as<wgd3d::IDirect3DDevice>();
-                        auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-                        wgc::GraphicsCaptureItem item{ nullptr };
-                        HRESULT hr = interop->CreateForWindow(
-                            q.foundHwnd,
-                            winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
-                            winrt::put_abi(item));
-                        if (SUCCEEDED(hr) && item) {
-                            const auto sz = item.Size();
-                            if (sz.Width > 0 && sz.Height > 0) {
-                                auto pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
-                                    winrtDev,
-                                    wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                    1,
-                                    sz);
-                                auto session = pool.CreateCaptureSession(item);
-                                try {
-                                    session.IsCursorCaptureEnabled(false);
-                                    session.IsBorderRequired(false);
-                                } catch (...) {
-                                }
-                                session.StartCapture();
-                                nextWgc = std::make_unique<WgcState>();
-                                nextWgc->capturedHwnd = q.foundHwnd;
-                                nextWgc->winrtDevice = std::move(winrtDev);
-                                nextWgc->item = std::move(item);
-                                nextWgc->framePool = std::move(pool);
-                                nextWgc->session = std::move(session);
+            std::vector<std::unique_ptr<WgcSlot>> retired;
+            {
+                std::lock_guard<std::mutex> lk(shared->wgcMutex);
+                if (shared->shuttingDown.load(std::memory_order_acquire)) {
+                    retired.swap(shared->slots);
+                    for (auto& n : newlyCreated) {
+                        retired.push_back(std::move(n));
+                    }
+                } else {
+                    std::vector<std::unique_ptr<WgcSlot>> nextSlots;
+                    nextSlots.reserve(q.hits.size());
+                    for (const auto& hit : q.hits) {
+                        std::unique_ptr<WgcSlot> matched;
+                        for (auto& cur : shared->slots) {
+                            if (cur && cur->capturedHwnd == hit.hwnd) {
+                                cur->windowRect = hit.winRect;
+                                matched = std::move(cur);
+                                break;
                             }
                         }
+                        if (!matched) {
+                            for (auto& nc : newlyCreated) {
+                                if (nc && nc->capturedHwnd == hit.hwnd) {
+                                    matched = std::move(nc);
+                                    break;
+                                }
+                            }
+                        }
+                        if (matched) {
+                            nextSlots.push_back(std::move(matched));
+                        }
                     }
+                    for (auto& leftover : shared->slots) {
+                        if (leftover) retired.push_back(std::move(leftover));
+                    }
+                    for (auto& leftover : newlyCreated) {
+                        if (leftover) retired.push_back(std::move(leftover));
+                    }
+                    shared->slots.swap(nextSlots);
                 }
-            } catch (...) {
-                nextWgc.reset();
             }
 
-            std::unique_ptr<WgcState> oldWgc;
-            {
-                std::lock_guard<std::mutex> lk(m_wgcMutex);
-                oldWgc = std::move(m_wgc);
-                if (!m_shuttingDown.load(std::memory_order_acquire)) {
-                    m_wgc = std::move(nextWgc);
-                } else {
-                    if (nextWgc) {
-                        try {
-                            if (nextWgc->session) nextWgc->session.Close();
-                            if (nextWgc->framePool) nextWgc->framePool.Close();
-                        } catch (...) {}
-                    }
+            for (auto& r : retired) {
+                if (r) {
+                    r->Close();
                 }
             }
-            if (oldWgc) {
-                try {
-                    if (oldWgc->session) oldWgc->session.Close();
-                    if (oldWgc->framePool) oldWgc->framePool.Close();
-                } catch (...) {}
-            }
-        }).detach();
+        });
+        if (!posted) {
+            m_shared->asyncTaskInFlight.store(false, std::memory_order_release);
+        }
     }
 
-    // UI 线程仅非阻塞 try_lock 读取已就绪的 WGC GPU 帧，绝不等待后台线程
-    std::unique_lock<std::mutex> lk(m_wgcMutex, std::try_to_lock);
-    if (!lk.owns_lock() || !m_wgc || !m_wgc->framePool) {
+    // UI 线程仅非阻塞 try_lock 读取已就绪 WGC GPU 帧，按 Z 序从底到顶合成，支持左右分屏双窗折射
+    std::unique_lock<std::mutex> lk(m_shared->wgcMutex, std::try_to_lock);
+    if (!lk.owns_lock() || m_shared->slots.empty()) {
         return;
     }
-    const RECT overlapRc = m_overlapRect;
 
-    // Drain latest available GPU frame (zero CPU readback!)
-    try {
-        if (auto frame = m_wgc->framePool.TryGetNextFrame()) {
-            auto surf = frame.Surface();
-            auto access = surf.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-            Microsoft::WRL::ComPtr<ID3D11Texture2D> frameTex;
-            if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&frameTex))) && frameTex) {
-                D3D11_TEXTURE2D_DESC fd{};
-                frameTex->GetDesc(&fd);
-                if (!m_wgc->lastFrameTex || m_wgc->lastFrameW != fd.Width || m_wgc->lastFrameH != fd.Height) {
-                    D3D11_TEXTURE2D_DESC copyDesc = fd;
-                    copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                    copyDesc.MiscFlags = 0;
-                    m_wgc->lastFrameTex.Reset();
-                    if (SUCCEEDED(d3dDevice->CreateTexture2D(&copyDesc, nullptr, &m_wgc->lastFrameTex))) {
-                        m_wgc->lastFrameW = fd.Width;
-                        m_wgc->lastFrameH = fd.Height;
+    for (auto it = m_shared->slots.rbegin(); it != m_shared->slots.rend(); ++it) {
+        WgcSlot* slot = it->get();
+        if (!slot || !slot->framePool) {
+            continue;
+        }
+        try {
+            if (auto frame = slot->framePool.TryGetNextFrame()) {
+                auto surf = frame.Surface();
+                auto access = surf.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                Microsoft::WRL::ComPtr<ID3D11Texture2D> frameTex;
+                if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&frameTex))) && frameTex) {
+                    D3D11_TEXTURE2D_DESC fd{};
+                    frameTex->GetDesc(&fd);
+                    if (!slot->lastFrameTex || slot->lastFrameW != fd.Width || slot->lastFrameH != fd.Height) {
+                        D3D11_TEXTURE2D_DESC copyDesc = fd;
+                        copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        copyDesc.MiscFlags = 0;
+                        slot->lastFrameTex.Reset();
+                        if (SUCCEEDED(d3dDevice->CreateTexture2D(&copyDesc, nullptr, &slot->lastFrameTex))) {
+                            slot->lastFrameW = fd.Width;
+                            slot->lastFrameH = fd.Height;
+                        }
+                    }
+                    if (slot->lastFrameTex) {
+                        d3dCtx->CopyResource(slot->lastFrameTex.Get(), frameTex.Get());
                     }
                 }
-                if (m_wgc->lastFrameTex) {
-                    d3dCtx->CopyResource(m_wgc->lastFrameTex.Get(), frameTex.Get());
-                }
+                frame.Close();
             }
-            frame.Close();
+        } catch (...) {
         }
-    } catch (...) {
-    }
 
-    // Composite the intersecting bottom strip from WGC GPU texture into RawBackdropTex
-    if (m_wgc->lastFrameTex && m_wgc->lastFrameW > 0 && m_wgc->lastFrameH > 0) {
-        RECT inter{};
-        if (IntersectRect(&inter, &overlapRc, &barScreenRect)) {
-            const LONG srcL = std::clamp<LONG>(inter.left - overlapRc.left, 0, static_cast<LONG>(m_wgc->lastFrameW));
-            const LONG srcT = std::clamp<LONG>(inter.top - overlapRc.top, 0, static_cast<LONG>(m_wgc->lastFrameH));
-            const LONG dstL = std::clamp<LONG>(inter.left - barScreenRect.left, 0, static_cast<LONG>(widthPx));
-            const LONG dstT = std::clamp<LONG>(inter.top - barScreenRect.top, 0, static_cast<LONG>(heightPx));
-            const LONG copyW = std::min<LONG>({
-                inter.right - inter.left,
-                static_cast<LONG>(m_wgc->lastFrameW) - srcL,
-                static_cast<LONG>(widthPx) - dstL
-            });
-            const LONG copyH = std::min<LONG>({
-                inter.bottom - inter.top,
-                static_cast<LONG>(m_wgc->lastFrameH) - srcT,
-                static_cast<LONG>(heightPx) - dstT
-            });
-            if (copyW > 0 && copyH > 0) {
-                D3D11_BOX srcBox{};
-                srcBox.left = static_cast<UINT>(srcL);
-                srcBox.top = static_cast<UINT>(srcT);
-                srcBox.front = 0;
-                srcBox.right = static_cast<UINT>(srcL + copyW);
-                srcBox.bottom = static_cast<UINT>(srcT + copyH);
-                srcBox.back = 1;
-                d3dCtx->CopySubresourceRegion(
-                    m_rawTex.Get(), 0,
-                    static_cast<UINT>(dstL), static_cast<UINT>(dstT), 0,
-                    m_wgc->lastFrameTex.Get(), 0, &srcBox);
+        if (slot->lastFrameTex && slot->lastFrameW > 0 && slot->lastFrameH > 0) {
+            const RECT overlapRc = slot->windowRect;
+            RECT inter{};
+            if (IntersectRect(&inter, &overlapRc, &barScreenRect)) {
+                const LONG srcL = std::clamp<LONG>(inter.left - overlapRc.left, 0, static_cast<LONG>(slot->lastFrameW));
+                const LONG srcT = std::clamp<LONG>(inter.top - overlapRc.top, 0, static_cast<LONG>(slot->lastFrameH));
+                const LONG dstL = std::clamp<LONG>(inter.left - barScreenRect.left, 0, static_cast<LONG>(widthPx));
+                const LONG dstT = std::clamp<LONG>(inter.top - barScreenRect.top, 0, static_cast<LONG>(heightPx));
+                const LONG copyW = std::min<LONG>({
+                    inter.right - inter.left,
+                    static_cast<LONG>(slot->lastFrameW) - srcL,
+                    static_cast<LONG>(widthPx) - dstL
+                });
+                const LONG copyH = std::min<LONG>({
+                    inter.bottom - inter.top,
+                    static_cast<LONG>(slot->lastFrameH) - srcT,
+                    static_cast<LONG>(heightPx) - dstT
+                });
+                if (copyW > 0 && copyH > 0) {
+                    D3D11_BOX srcBox{};
+                    srcBox.left = static_cast<UINT>(srcL);
+                    srcBox.top = static_cast<UINT>(srcT);
+                    srcBox.front = 0;
+                    srcBox.right = static_cast<UINT>(srcL + copyW);
+                    srcBox.bottom = static_cast<UINT>(srcT + copyH);
+                    srcBox.back = 1;
+                    d3dCtx->CopySubresourceRegion(
+                        m_rawTex.Get(), 0,
+                        static_cast<UINT>(dstL), static_cast<UINT>(dstT), 0,
+                        slot->lastFrameTex.Get(), 0, &srcBox);
+                }
             }
         }
     }
@@ -364,7 +465,6 @@ bool BackdropCapture::Update(
         return false;
     }
 
-    // 1. Copy 1:1 unblurred wallpaper sub-region directly on GPU
     const float clearCol[4] = { 0.08f, 0.10f, 0.14f, 1.0f };
     d3dCtx->ClearRenderTargetView(m_rawRTV.Get(), clearCol);
 
@@ -387,8 +487,7 @@ bool BackdropCapture::Update(
         }
     }
 
-    // 2. If any normal window intersects the bottom status bar region, composite via WGC zero-readback
-    TryCompositeOverlappingWindow(d3dDevice, d3dCtx, barScreenRect, widthPx, heightPx);
+    TryCompositeOverlappingWindows(d3dDevice, d3dCtx, barScreenRect, widthPx, heightPx);
     return true;
 }
 

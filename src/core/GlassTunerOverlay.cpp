@@ -314,7 +314,7 @@ void GlassTunerOverlay::HandleClick(float dipX, float dipY) {
         return;
     }
     if (PtInRectF(kReloadBtn, dipX, dipY) && m_effect) {
-        m_effect->TryHotReload();
+        m_effect->TryHotReload(true);
         m_toast = L"已触发 HLSL / 参数热重载";
         if (m_onChanged) m_onChanged();
         Render();

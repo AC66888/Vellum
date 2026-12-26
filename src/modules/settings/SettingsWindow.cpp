@@ -1,5 +1,6 @@
 #include "modules/settings/SettingsWindow.h"
 #include "core/AppContext.h"
+#include "core/AppPaths.h"
 #include "core/DesktopHelper.h"
 #include "core/GlassBackdrop.h"
 #include "modules/dock/DockModule.h"
@@ -9,6 +10,7 @@
 
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -79,12 +81,35 @@ struct SegBtn {
 enum ActionId : int {
     kActNone = 0,
     kActSwDock,
+    kActSwStatusBar,
+    kActSwUnifiedBar,
+    kActSwBulge,
+    kActSwExcludeCapture,
+    kActSwWinKeyLucent,
+    kActSwReserveWorkArea,
+    kActSwHideSecondaryTaskbars,
     kActSwClock,
     kActSwMusic,
+    kActSwLyric,
     kActSwWall,
     kActSwHideTaskbar,
     kActSwAutoStart,
     kActSwLyrics,
+    kActSwNcmCdpSync,
+    kActThemeFrost,
+    kActThemeDeepTeal,
+    kActThemeObsidian,
+    kActThemeSand,
+    kActThemeClear,
+    kActHkLauncherAltSpace,
+    kActHkLauncherCtrlSpace,
+    kActHkLauncherWinShiftSpace,
+    kActHkLauncherOff,
+    kActHkDockWinInsert,
+    kActHkDockAltD,
+    kActHkDockOff,
+    kActHkTunerCtrlShiftG,
+    kActHkTunerOff,
     kActBtnEdgeBottom,
     kActBtnEdgeTop,
     kActBtnEdgeLeft,
@@ -100,28 +125,39 @@ enum ActionId : int {
     kActBtnRestoreWall,
     kActBtnExport,
     kActBtnImport,
+    kActBtnOpenDataDir,
     kActBtnRestoreTaskbar
 };
 
-constexpr const wchar_t* kTabNames[5] = {
-    L"常规与系统",
+constexpr int kTabCount = 6;
+
+constexpr const wchar_t* kTabNames[kTabCount] = {
+    L"常规与外观",
+    L"底栏与系统",
     L"Dock 栏",
     L"桌面小组件",
     L"壁纸引擎",
-    L"配置备份"
+    L"热键与备份"
 };
 
-constexpr const wchar_t* kTabIcons[5] = {
-    L"\uE713", // Settings
+constexpr const wchar_t* kTabIcons[kTabCount] = {
+    L"\uE790", // Color / Theme
+    L"\uE713", // Settings / Taskbar
     L"\uE737", // Dock / Apps
-    L"\uE706", // Brightness / Island
+    L"\uE706", // Widgets
     L"\uEB9F", // Photo / Wallpaper
-    L"\uE77B"  // Account / Backup
+    L"\uE765"  // Keyboard / Backup
 };
+
+std::wstring FormatHotkeyStatusLabel(const wchar_t* base, int status) {
+    if (status == 1) return std::wstring(base) + L"（已生效）";
+    if (status == 2) return std::wstring(base) + L"（冲突，建议改键）";
+    return std::wstring(base) + L"（已禁用）";
+}
 
 D2D1_RECT_F GetTabRect(int idx) {
-    const float y = 78.0f + static_cast<float>(idx) * 42.0f;
-    return D2D1::RectF(14.0f, y, 176.0f, y + 36.0f);
+    const float y = 78.0f + static_cast<float>(idx) * 40.0f;
+    return D2D1::RectF(14.0f, y, 176.0f, y + 34.0f);
 }
 
 struct TabLayout {
@@ -135,6 +171,7 @@ struct TabLayout {
 
 TabLayout BuildTabLayout(
     int tab,
+    const AppContext& ctx,
     const AppConfig& cfg,
     const SettingsWindow::ModuleRefs& refs)
 {
@@ -242,18 +279,32 @@ TabLayout BuildTabLayout(
     float cardY = 0.0f;
 
     if (tab == 0) {
-        beginCard(L"核心模块开关（关闭即销毁窗口与显存）", cardY);
-        addToggle(kActSwDock, L"悬浮 Dock 栏", L"顶部 / 底部液态玻璃应用坞与智能避让", refs.dock ? refs.dock->IsEnabled() : cfg.dockEnabled);
-        addToggle(kActSwWall, L"壁纸引擎", L"纯原生静态 / 硬件解码动态壁纸", refs.wallpaper ? refs.wallpaper->IsEnabled() : cfg.wallpaper.enabled);
+        beginCard(L"全局外观与材质主题", cardY);
+        addSegRow(L"主题色板", {
+            { kActThemeFrost,    L"霜雪", cfg.themePreset == "frost" },
+            { kActThemeDeepTeal, L"深青", cfg.themePreset == "deep_teal" },
+            { kActThemeObsidian, L"曜黑", cfg.themePreset == "obsidian" },
+            { kActThemeSand,     L"暖沙", cfg.themePreset == "sand" },
+            { kActThemeClear,    L"澄透", cfg.themePreset == "clear" }
+        });
+        addToggle(kActSwUnifiedBar, L"单条融合胶囊底栏", L"统一集成应用、搜索、媒体卡片与 Duo 快捷区", cfg.unifiedBarMode);
+        addToggle(kActSwBulge, L"悬停局部凸起折射", L"HLSL 曲面液态玻璃放大透镜与边缘色散", cfg.bulgeEffect);
+        addToggle(kActSwExcludeCapture, L"录屏与截屏中隐藏 Vellum", L"启用 WDA_EXCLUDEFROMCAPTURE，屏幕共享时不暴露底栏与浮窗", cfg.excludeFromCapture);
         endCard(cardY);
 
-        beginCard(L"系统集成与行为", cardY);
-        addToggle(kActSwHideTaskbar, L"隐藏原版 Windows 任务栏", L"退出程序或关闭此项时自动恢复原版任务栏", cfg.hideSystemTaskbar);
-        addToggle(kActSwAutoStart, L"开机自启", L"登录 Windows 后自动静默启动 Vellum", DesktopHelper::IsAutoStartEnabled());
-        addToggle(kActSwLyrics, L"在线歌词匹配", L"为音乐小组件拉取实时滚动歌词", cfg.onlineLyricsEnabled);
-        addButton(kActBtnRestoreTaskbar, L"强制恢复系统任务栏（急救）", false);
+        beginCard(L"启动与按键行为", cardY);
+        addToggle(kActSwAutoStart, L"开机自启", L"登录 Windows 后静默启动 Vellum（自动清理旧 LiquidGlass 项）", DesktopHelper::IsAutoStartEnabled());
+        addToggle(kActSwWinKeyLucent, L"单按 Win 键优先呼出启动台", L"再按一次放行系统开始菜单；关闭则与原生 Win 键零冲突", cfg.winKeyLucentFirst);
         endCard(cardY);
     } else if (tab == 1) {
+        beginCard(L"底栏与任务栏接管", cardY);
+        addToggle(kActSwStatusBar, L"启用液态玻璃底栏", L"关闭即销毁底栏窗口与 GPU 渲染资源", refs.statusBar ? refs.statusBar->IsEnabled() : cfg.statusBarEnabled);
+        addToggle(kActSwHideTaskbar, L"隐藏原版 Windows 主屏任务栏", L"配备外部看门狗守卫，退出或异常强杀均自动恢复", cfg.hideSystemTaskbar);
+        addToggle(kActSwReserveWorkArea, L"为最大化窗口保留底栏安全边距", L"防止最大化窗口底部状态栏与输入框被底栏遮挡", cfg.reserveBarWorkArea);
+        addToggle(kActSwHideSecondaryTaskbars, L"同时隐藏副屏原生任务栏", L"默认关闭：多显示器副屏保留 Windows 原生任务栏", cfg.hideSecondaryTaskbars);
+        addButton(kActBtnRestoreTaskbar, L"强制恢复系统任务栏与工作区（急救）", false);
+        endCard(cardY);
+    } else if (tab == 2) {
         beginCard(L"Dock 布局与位置", cardY);
         addToggle(kActSwDock, L"启用悬浮 Dock", L"支持拖拽重排、PWA 独立图标归类与窗口预览", refs.dock ? refs.dock->IsEnabled() : cfg.dockEnabled);
         const int edge = std::clamp(cfg.dockEdge, 0, 3);
@@ -290,12 +341,18 @@ TabLayout BuildTabLayout(
         swprintf_s(buf, L"%.0f%%", cfg.dockReflectionRatio);
         addSlider(8, L"玻璃倒影强度", cfg.dockReflectionRatio / 100.0f, buf);
         endCard(cardY);
-    } else if (tab == 2) {
-        beginCard(L"桌面小组件", cardY);
-        addToggle(kActSwClock, L"桌面时钟小组件", L"贴桌面壁纸层显示，不遮挡普通应用窗口", refs.widgets ? refs.widgets->IsWidgetEnabled(WidgetManager::WidgetId::Clock) : cfg.clockWidget.enabled);
-        addToggle(kActSwMusic, L"桌面音乐小组件", L"原生 SMTC 媒体控制与专辑封面显示", refs.widgets ? refs.widgets->IsWidgetEnabled(WidgetManager::WidgetId::Music) : cfg.musicWidget.enabled);
-        endCard(cardY);
     } else if (tab == 3) {
+        beginCard(L"桌面小组件（关闭即销毁窗口与显存）", cardY);
+        addToggle(kActSwClock, L"桌面时钟与天气小组件", L"贴桌面壁纸层显示；天气请求 Open-Meteo 接口", refs.widgets ? refs.widgets->IsWidgetEnabled(WidgetManager::WidgetId::Clock) : cfg.clockWidget.enabled);
+        addToggle(kActSwMusic, L"桌面音乐小组件", L"原生 SMTC 媒体控制与专辑封面显示", refs.widgets ? refs.widgets->IsWidgetEnabled(WidgetManager::WidgetId::Music) : cfg.musicWidget.enabled);
+        addToggle(kActSwLyric, L"桌面滚动歌词小组件", L"5 行级联动态扫光歌词浮层，可拖拽定位", refs.widgets ? refs.widgets->IsWidgetEnabled(WidgetManager::WidgetId::Lyric) : cfg.lyricWidget.enabled);
+        endCard(cardY);
+
+        beginCard(L"媒体与外联选项", cardY);
+        addToggle(kActSwLyrics, L"在线歌词匹配（外联 music.163.com）", L"为音乐与歌词小组件拉取 LRC 歌词并缓存至本地", cfg.onlineLyricsEnabled);
+        addToggle(kActSwNcmCdpSync, L"网易云 9222 毫秒级进度同步（高级）", L"默认关闭；开启将向 cloudmusic.exe 传 --remote-debugging-port=9222", cfg.enableNcmCdpSync);
+        endCard(cardY);
+    } else if (tab == 4) {
         std::wstring wpInfo = cfg.wallpaper.path.empty()
             ? L"当前：系统默认壁纸"
             : (L"当前：" + std::filesystem::path(cfg.wallpaper.path).filename().wstring());
@@ -310,9 +367,31 @@ TabLayout BuildTabLayout(
         addButton(kActBtnRestoreWall, L"还原系统原壁纸并释放显存", false);
         endCard(cardY);
     } else {
-        beginCard(L"配置预设备份与迁移", cardY);
+        const std::wstring hk0Title = FormatHotkeyStatusLabel(L"启动台热键", ctx.HotkeyStatus(0));
+        const std::wstring hk1Title = FormatHotkeyStatusLabel(L"Dock 召出热键", ctx.HotkeyStatus(1));
+        const std::wstring hk2Title = FormatHotkeyStatusLabel(L"玻璃调参浮层", ctx.HotkeyStatus(2));
+        beginCard(L"全局快捷键（冲突自动提示，可随时关闭）", cardY);
+        addSegRow(hk0Title.c_str(), {
+            { kActHkLauncherAltSpace,      L"Alt+Space",  cfg.hotkeyLauncher == "alt+space" },
+            { kActHkLauncherCtrlSpace,     L"Ctrl+Space", cfg.hotkeyLauncher == "ctrl+space" },
+            { kActHkLauncherWinShiftSpace, L"Win+Shift",  cfg.hotkeyLauncher == "win+shift+space" },
+            { kActHkLauncherOff,           L"禁用",       cfg.hotkeyLauncher == "off" }
+        });
+        addSegRow(hk1Title.c_str(), {
+            { kActHkDockWinInsert, L"Win+Ins", cfg.hotkeyDock == "win+insert" },
+            { kActHkDockAltD,      L"Alt+D",   cfg.hotkeyDock == "alt+d" },
+            { kActHkDockOff,       L"禁用",    cfg.hotkeyDock == "off" }
+        });
+        addSegRow(hk2Title.c_str(), {
+            { kActHkTunerCtrlShiftG, L"Ctrl+Shift+G", cfg.hotkeyGlassTuner == "ctrl+shift+g" },
+            { kActHkTunerOff,        L"禁用",         cfg.hotkeyGlassTuner == "off" }
+        });
+        endCard(cardY);
+
+        beginCard(L"配置预设备份与数据目录", cardY);
         addButton(kActBtnExport, L"导出配置预设到 JSON 文件...", true);
         addButton(kActBtnImport, L"从 JSON 文件导入配置预设...", false);
+        addButton(kActBtnOpenDataDir, L"打开配置与日志数据目录", false);
         endCard(cardY);
     }
 
@@ -586,7 +665,7 @@ void SettingsWindow::RenderNow() {
     }
     using Microsoft::WRL::ComPtr;
     const auto& cfg = m_ctx->ConfigMgr().Config();
-    const TabLayout layout = BuildTabLayout(m_activeTab, cfg, m_refs);
+    const TabLayout layout = BuildTabLayout(m_activeTab, *m_ctx, cfg, m_refs);
     const float viewH = kWinH - kHeaderH - kFooterH - 12.0f;
     m_maxScrollY = std::max(0.0f, layout.contentHeight - viewH);
     m_scrollY = std::clamp(m_scrollY, 0.0f, m_maxScrollY);
@@ -675,7 +754,7 @@ void SettingsWindow::RenderNow() {
     m_d2dContext->DrawTextW(L"Vellum 琉光", 9, m_headerFmt.Get(), D2D1::RectF(20.0f, 16.0f, kSidebarW - 10.0f, 40.0f), fgBrush.Get());
     m_d2dContext->DrawTextW(L"系统设置", 4, m_labelFmt.Get(), D2D1::RectF(20.0f, 40.0f, kSidebarW - 10.0f, 60.0f), mutedBrush.Get());
 
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < kTabCount; ++i) {
         const D2D1_RECT_F tr = GetTabRect(i);
         const bool active = (i == m_activeTab);
         const bool hov = PtInRectF(tr, m_mouseDipX, m_mouseDipY);
@@ -695,7 +774,7 @@ void SettingsWindow::RenderNow() {
     }
 
     // 3. 右侧顶部标题栏与关闭按钮
-    const wchar_t* curTitle = kTabNames[std::clamp(m_activeTab, 0, 4)];
+    const wchar_t* curTitle = kTabNames[std::clamp(m_activeTab, 0, kTabCount - 1)];
     m_d2dContext->DrawTextW(curTitle, static_cast<UINT32>(wcslen(curTitle)), m_headerFmt.Get(),
                             D2D1::RectF(kSidebarW + 20.0f, 12.0f, kCloseBtn.left - 12.0f, 44.0f), fgBrush.Get());
     m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(kCloseBtn, 10.0f, 10.0f),
@@ -912,6 +991,7 @@ void SettingsWindow::ImportConfigPreset() {
         if (m_refs.widgets) {
             m_refs.widgets->SetWidgetEnabled(WidgetManager::WidgetId::Clock, cfg.clockWidget.enabled);
             m_refs.widgets->SetWidgetEnabled(WidgetManager::WidgetId::Music, cfg.musicWidget.enabled);
+            m_refs.widgets->SetWidgetEnabled(WidgetManager::WidgetId::Lyric, cfg.lyricWidget.enabled);
         }
         if (m_refs.wallpaper) {
             m_refs.wallpaper->SetEnabled(cfg.wallpaper.enabled);
@@ -919,6 +999,12 @@ void SettingsWindow::ImportConfigPreset() {
         if (m_refs.statusBar) {
             m_refs.statusBar->SetEnabled(cfg.statusBarEnabled);
         }
+        DesktopHelper::SetWorkAreaReserveDip(cfg.reserveBarWorkArea ? 68 : 0);
+        DesktopHelper::SetHideSecondaryTaskbars(cfg.hideSecondaryTaskbars);
+        WindowPreviewPopup::SetNcmCdpSyncEnabled(cfg.enableNcmCdpSync);
+        m_ctx->Media().SetOnlineLyricsEnabled(cfg.onlineLyricsEnabled);
+        m_ctx->Media().SetNcmCdpSyncEnabled(cfg.enableNcmCdpSync);
+        m_ctx->RebindHotKeys();
         m_statusMsg = L"配置预设已导入并生效";
         RenderNow();
     }
@@ -932,7 +1018,7 @@ void SettingsWindow::HandleClick(float dipX, float dipY) {
         CloseNow();
         return;
     }
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < kTabCount; ++i) {
         if (PtInRectF(GetTabRect(i), dipX, dipY)) {
             if (m_activeTab != i) {
                 m_activeTab = i;
@@ -948,7 +1034,7 @@ void SettingsWindow::HandleClick(float dipX, float dipY) {
         return;
     }
     const float adjY = dipY + m_scrollY;
-    const TabLayout layout = BuildTabLayout(m_activeTab, m_ctx->ConfigMgr().Config(), m_refs);
+    const TabLayout layout = BuildTabLayout(m_activeTab, *m_ctx, m_ctx->ConfigMgr().Config(), m_refs);
 
     int hitId = kActNone;
     for (const auto& b : layout.segs) {
@@ -1050,6 +1136,71 @@ void SettingsWindow::HandleClick(float dipX, float dipY) {
         RenderNow();
         return;
     }
+    case kActThemeFrost:    m_ctx->SetThemePreset("frost"); m_statusMsg = L"已切换至 霜雪 Frost 主题"; RenderNow(); return;
+    case kActThemeDeepTeal: m_ctx->SetThemePreset("deep_teal"); m_statusMsg = L"已切换至 深青 Deep Teal 主题"; RenderNow(); return;
+    case kActThemeObsidian: m_ctx->SetThemePreset("obsidian"); m_statusMsg = L"已切换至 曜黑 Obsidian 主题"; RenderNow(); return;
+    case kActThemeSand:     m_ctx->SetThemePreset("sand"); m_statusMsg = L"已切换至 暖沙 Warm Sand 主题"; RenderNow(); return;
+    case kActThemeClear:    m_ctx->SetThemePreset("clear"); m_statusMsg = L"已切换至 澄透 Clear Glass 主题"; RenderNow(); return;
+    case kActSwStatusBar:
+        if (m_refs.statusBar) { m_refs.statusBar->SetEnabled(!m_refs.statusBar->IsEnabled()); RenderNow(); }
+        return;
+    case kActSwUnifiedBar:
+        m_ctx->SetUnifiedBarMode(!cfg.unifiedBarMode);
+        m_statusMsg = cfg.unifiedBarMode ? L"已开启单条融合胶囊底栏" : L"已切换至三岛分离底栏";
+        RenderNow();
+        return;
+    case kActSwBulge:
+        m_ctx->SetBulgeEffect(!cfg.bulgeEffect);
+        RenderNow();
+        return;
+    case kActSwExcludeCapture:
+        m_ctx->SetExcludeFromCapture(!cfg.excludeFromCapture);
+        RenderNow();
+        return;
+    case kActSwWinKeyLucent:
+        m_ctx->SetWinKeyLucentFirst(!cfg.winKeyLucentFirst);
+        RenderNow();
+        return;
+    case kActSwReserveWorkArea:
+        m_ctx->SetReserveBarWorkArea(!cfg.reserveBarWorkArea);
+        m_statusMsg = cfg.reserveBarWorkArea ? L"已保留底栏工作区安全边距（不遮挡最大化窗口）" : L"已关闭安全边距（工作区铺满全屏）";
+        RenderNow();
+        return;
+    case kActSwHideSecondaryTaskbars:
+        m_ctx->SetHideSecondaryTaskbars(!cfg.hideSecondaryTaskbars);
+        m_statusMsg = cfg.hideSecondaryTaskbars ? L"副屏原生任务栏已隐藏" : L"副屏原生任务栏已保留";
+        RenderNow();
+        return;
+    case kActSwLyric:
+        if (m_refs.widgets) {
+            bool cur = m_refs.widgets->IsWidgetEnabled(WidgetManager::WidgetId::Lyric);
+            m_refs.widgets->SetWidgetEnabled(WidgetManager::WidgetId::Lyric, !cur);
+            RenderNow();
+        }
+        return;
+    case kActSwNcmCdpSync: {
+        bool next = !cfg.enableNcmCdpSync;
+        m_ctx->SetNcmCdpSyncEnabled(next);
+        m_statusMsg = next ? L"已开启网易云 9222 进度同步（重启网易云生效）" : L"已关闭网易云 9222 调试口注入与后台同步";
+        RenderNow();
+        return;
+    }
+    case kActHkLauncherAltSpace:      m_ctx->SetHotkeyPreset(0, "alt+space"); RenderNow(); return;
+    case kActHkLauncherCtrlSpace:     m_ctx->SetHotkeyPreset(0, "ctrl+space"); RenderNow(); return;
+    case kActHkLauncherWinShiftSpace: m_ctx->SetHotkeyPreset(0, "win+shift+space"); RenderNow(); return;
+    case kActHkLauncherOff:           m_ctx->SetHotkeyPreset(0, "off"); RenderNow(); return;
+    case kActHkDockWinInsert:         m_ctx->SetHotkeyPreset(1, "win+insert"); RenderNow(); return;
+    case kActHkDockAltD:              m_ctx->SetHotkeyPreset(1, "alt+d"); RenderNow(); return;
+    case kActHkDockOff:               m_ctx->SetHotkeyPreset(1, "off"); RenderNow(); return;
+    case kActHkTunerCtrlShiftG:       m_ctx->SetHotkeyPreset(2, "ctrl+shift+g"); RenderNow(); return;
+    case kActHkTunerOff:              m_ctx->SetHotkeyPreset(2, "off"); RenderNow(); return;
+    case kActBtnOpenDataDir: {
+        const auto dir = AppPaths::GetDataDir().wstring();
+        ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        m_statusMsg = L"已打开数据目录";
+        RenderNow();
+        return;
+    }
     case kActBtnExport: ExportConfigPreset(); return;
     case kActBtnImport: ImportConfigPreset(); return;
     default:
@@ -1081,13 +1232,32 @@ LRESULT CALLBACK SettingsWindow::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wPar
 
 LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_DPICHANGED: {
+        const UINT newDpi = HIWORD(wParam);
+        if (newDpi >= 72) {
+            m_dpiScale = static_cast<float>(newDpi) / 96.0f;
+            m_widthPx = static_cast<int>(std::lround(kWinW * m_dpiScale));
+            m_heightPx = static_cast<int>(std::lround(kWinH * m_dpiScale));
+            if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                m_posX = suggested->left;
+                m_posY = suggested->top;
+            }
+            ReleaseRenderResources();
+            if (CreateRenderResources()) {
+                SyncBounds();
+                RenderNow();
+            }
+        }
+        return 0;
+    }
+
     case WM_LBUTTONDOWN: {
         float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
         float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
         const D2D1_RECT_F clipRect = D2D1::RectF(kSidebarW + 2.0f, kHeaderH + 2.0f, kWinW - 2.0f, kWinH - kFooterH);
         if (m_ctx && PtInRectF(clipRect, dipX, dipY)) {
             const float adjY = dipY + m_scrollY;
-            const TabLayout layout = BuildTabLayout(m_activeTab, m_ctx->ConfigMgr().Config(), m_refs);
+            const TabLayout layout = BuildTabLayout(m_activeTab, *m_ctx, m_ctx->ConfigMgr().Config(), m_refs);
             for (const auto& c : layout.ctrls) {
                 if (c.kind == CtrlKind::Slider && PtInRectF(c.sliderRect, dipX, adjY)) {
                     m_draggingSlider = c.id;

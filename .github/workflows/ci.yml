@@ -1,0 +1,44 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Visual Studio 2022 x64)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DVELLUM_BUILD_TESTS=ON
+
+      - name: Build Release (/W4 /WX)
+        run: cmake --build build --config Release -- /m /nologo
+
+      - name: Run Native Unit Tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Portable Artifact
+        shell: pwsh
+        run: |
+          $stage = "dist/Vellum-ci-win64-portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build/Release/Vellum.exe" "$stage/Vellum.exe"
+          Copy-Item "build/Release/TaskbarTap.dll" "$stage/TaskbarTap.dll"
+          Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          if (Test-Path "glass_profile.json") { Copy-Item "glass_profile.json" "$stage/glass_profile.json" }
+          if (Test-Path "shaders") { Copy-Item "shaders" "$stage/shaders" -Recurse }
+          New-Item -ItemType File -Force -Path "$stage/portable.flag" | Out-Null
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Vellum-ci-win64-portable.zip" -Force
+
+      - name: Upload Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vellum-win64-portable
+          path: dist/Vellum-ci-win64-portable.zip

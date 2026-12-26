@@ -14,6 +14,9 @@ hydration.json
 notes.json
 lyrics_cache/
 tap_status.txt
+portable.flag
+debug_click_audit.log*
+*.bak*
 
 # 编辑器与本地备份
 *.user

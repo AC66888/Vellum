@@ -1,5 +1,6 @@
 #include "modules/dock/DockWindow.h"
 #include "core/AppContext.h"
+#include "core/WorkerPool.h"
 #include "core/ClickAuditLog.h"
 #include "core/GlassBackdrop.h"
 #include "core/WindowPreviewPopup.h"
@@ -1543,7 +1544,8 @@ void DockWindow::StartPreview(int iconIndex) {
     ClientToScreen(m_overlayHwnd, &trigBR);
 
     m_previewIndex = iconIndex;
-    const uint64_t seq = ++m_previewReqSeq;
+    const uint64_t seq = ++(*m_previewReqSeq);
+    auto reqSeq = m_previewReqSeq;
     HWND targetOverlay = m_overlayHwnd;
     std::wstring exeNameStr(exeName);
     auto* req = new PreviewRequest();
@@ -1563,8 +1565,8 @@ void DockWindow::StartPreview(int iconIndex) {
         }
     };
 
-    // 异步后台枚举目标进程窗口，彻底消除 StepAndRender 悬停瞬间 31ms 卡顿
-    std::thread([this, targetOverlay, seq, exeNameStr = std::move(exeNameStr), req]() {
+    // 异步共享线程池枚举目标进程窗口，不捕获裸 this，彻底杜绝 UAF
+    const bool posted = WorkerPool::Instance().Post([reqSeq, targetOverlay, seq, exeNameStr = std::move(exeNameStr), req]() {
         struct EnumCtx {
             const wchar_t* exeName = nullptr;
             std::vector<HWND> found;
@@ -1603,7 +1605,7 @@ void DockWindow::StartPreview(int iconIndex) {
         }, reinterpret_cast<LPARAM>(&ec));
 
         if (ec.found.empty() || !targetOverlay || !IsWindow(targetOverlay) ||
-            m_previewReqSeq.load(std::memory_order_acquire) != seq) {
+            reqSeq->load(std::memory_order_acquire) != seq) {
             delete req;
             return;
         }
@@ -1611,7 +1613,10 @@ void DockWindow::StartPreview(int iconIndex) {
         if (!PostMessageW(targetOverlay, kMsgDockPreviewReady, static_cast<WPARAM>(seq), reinterpret_cast<LPARAM>(req))) {
             delete req;
         }
-    }).detach();
+    });
+    if (!posted) {
+        delete req;
+    }
 }
 
 void DockWindow::RenderDockPreviewPopup() {
@@ -2715,7 +2720,7 @@ LRESULT DockWindow::HandleOverlayMessage(UINT msg, WPARAM wParam, LPARAM lParam)
     case kMsgDockPreviewReady: {
         std::unique_ptr<PreviewRequest> req(reinterpret_cast<PreviewRequest*>(lParam));
         const uint64_t seq = static_cast<uint64_t>(wParam);
-        if (req && m_ctx && seq == m_previewReqSeq.load(std::memory_order_acquire) &&
+        if (req && m_ctx && seq == m_previewReqSeq->load(std::memory_order_acquire) &&
             !(m_ctx->Preview().IsVisible() && m_ctx->Preview().CurrentOwner() != this)) {
             m_ctx->Preview().RequestShow(std::move(*req));
             SyncHitWindowRegion(true);

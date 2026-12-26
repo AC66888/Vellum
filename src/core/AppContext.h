@@ -61,6 +61,14 @@ public:
     void SetUnifiedBarMode(bool enabled);
     void SetBulgeEffect(bool enabled);
     void SetExcludeFromCapture(bool excluded);
+    void SetWinKeyLucentFirst(bool enabled);
+    void SetReserveBarWorkArea(bool enabled);
+    void SetHideSecondaryTaskbars(bool enabled);
+    void SetNcmCdpSyncEnabled(bool enabled);
+    // slot: 0=Launcher, 1=Dock, 2=GlassTuner; status: 0=off, 1=active, 2=conflict
+    void SetHotkeyPreset(int slot, const std::string& preset);
+    int HotkeyStatus(int slot) const;
+    void RebindHotKeys();
     void ApplyCaptureAffinity(HWND hwnd) const;
     bool IsLauncherOpen() const;
     void SetDockExternalDragHandlers(
@@ -167,6 +175,7 @@ private:
     bool m_isLightTheme = false;
     bool m_shellHookRegistered = false;
     UINT m_msgShellHook = 0;
+    int m_hotkeyStatus[3] = { 0, 0, 0 };
     std::unordered_set<std::wstring> m_flashingExes;
     std::unordered_map<std::wstring, ULONGLONG> m_flashStartMs;
     LARGE_INTEGER m_startupQpc{};

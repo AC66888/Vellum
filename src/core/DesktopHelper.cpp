@@ -1,20 +1,23 @@
 #include "core/DesktopHelper.h"
+#include "core/WorkerPool.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <exception>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 
 namespace lg {
 
 namespace {
 constexpr wchar_t kRunRegPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t kRunValueName[] = L"LiquidGlass";
+constexpr wchar_t kRunValueName[] = L"Vellum";
+constexpr wchar_t kLegacyRunValueName[] = L"LiquidGlass";
 constexpr WPARAM kToggleDesktopIconsCmd = 0x7402;
+constexpr int kDefaultReserveBarDip = 68;
 
 struct SavedTrayState {
     LONG_PTR exStyle = 0;
@@ -25,12 +28,19 @@ std::atomic<bool> g_taskbarHiddenByUs{ false };
 std::atomic<bool> g_trayTempUnlocked{ false };
 std::atomic<bool> g_updatingWorkArea{ false };
 std::atomic<bool> g_safetyHooksInstalled{ false };
+std::atomic<bool> g_hideSecondaryTaskbars{ false };
+std::atomic<int> g_workAreaReserveDip{ kDefaultReserveBarDip };
 std::atomic<ULONGLONG> g_lastInterceptTick{ 0 };
 std::mutex g_trayStateMtx;
 std::unordered_map<HWND, SavedTrayState> g_savedTrayStates;
 RECT g_savedWorkArea{};
 bool g_hasSavedWorkArea = false;
 HWINEVENTHOOK g_trayWinEventHook = nullptr;
+
+// 外部看门狗子进程控制句柄（正常退出时置位 g_watchdogCleanEvent 让子进程静默退出）
+std::mutex g_watchdogMtx;
+HANDLE g_watchdogCleanEvent = nullptr;
+HANDLE g_watchdogProcess = nullptr;
 
 bool IsTrayWindowClass(HWND hwnd) {
     if (!hwnd) {
@@ -40,11 +50,18 @@ bool IsTrayWindowClass(HWND hwnd) {
     if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) == 0) {
         return false;
     }
-    return wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+    if (wcscmp(cls, L"Shell_TrayWnd") == 0) {
+        return true;
+    }
+    if (g_hideSecondaryTaskbars.load(std::memory_order_acquire) &&
+        wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+        return true;
+    }
+    return false;
 }
 
-// 使用 WS_EX_LAYERED | WS_EX_TRANSPARENT + Alpha=0 + 异步 ShowWindowAsync(SW_HIDE)，
-// 严禁跨进程同步移动 Shell_TrayWnd 坐标（保留其底边原始位置），同时杜绝可见状态下 SPI_SETWORKAREA 与 explorer.exe 死锁。
+// 严守红线：仅使用 WS_EX_LAYERED + Alpha=0 + ShowWindowAsync(SW_HIDE)，
+// 绝不加 WS_EX_TRANSPARENT 或跨进程同步移动 Shell_TrayWnd 坐标。
 void HideSingleTrayWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) {
         return;
@@ -116,16 +133,15 @@ void CALLBACK TaskbarWinEventProc(
     if (!IsTrayWindowClass(hwnd)) {
         return;
     }
-    // 50ms 节流防重入，杜绝与 explorer.exe 互相触发消息风暴
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG prev = g_lastInterceptTick.load(std::memory_order_relaxed);
     if (now - prev < 50) {
         return;
     }
     g_lastInterceptTick.store(now, std::memory_order_relaxed);
-    std::thread([hwnd]() {
+    WorkerPool::Instance().Post([hwnd]() {
         HideSingleTrayWindow(hwnd);
-    }).detach();
+    });
 }
 
 void InstallTrayWinEventHook() {
@@ -136,7 +152,6 @@ void InstallTrayWinEventHook() {
     if (HWND mainTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
         GetWindowThreadProcessId(mainTray, &explorerPid);
     }
-    // 仅监听 EVENT_OBJECT_SHOW（严禁挂 EVENT_OBJECT_LOCATIONCHANGE 范围，避免高频事件洪泛）
     g_trayWinEventHook = SetWinEventHook(
         EVENT_OBJECT_SHOW,
         EVENT_OBJECT_SHOW,
@@ -154,13 +169,15 @@ void UninstallTrayWinEventHook() {
     }
 }
 
-void ExpandWorkAreaToFullMonitor() {
+void UpdatePrimaryWorkAreaForHiddenTaskbar() {
     if (g_updatingWorkArea.exchange(true)) {
         return;
     }
     HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
+    RECT savedForWatchdog{};
+    bool needSpawnWatchdog = false;
     if (GetMonitorInfoW(hMon, &mi)) {
         {
             std::lock_guard<std::mutex> lock(g_trayStateMtx);
@@ -168,25 +185,49 @@ void ExpandWorkAreaToFullMonitor() {
                 g_savedWorkArea = mi.rcWork;
                 g_hasSavedWorkArea = true;
             }
+            savedForWatchdog = g_savedWorkArea;
+            needSpawnWatchdog = true;
         }
-        RECT fullRc = mi.rcMonitor;
-        if (mi.rcWork.left != fullRc.left || mi.rcWork.top != fullRc.top ||
-            mi.rcWork.right != fullRc.right || mi.rcWork.bottom != fullRc.bottom) {
-            // 不使用同步广播 SPIF_SENDCHANGE（防止阻塞在繁忙窗口上造成跨进程死锁），改为异步广播
-            SystemParametersInfoW(SPI_SETWORKAREA, 0, &fullRc, 0);
+
+        const int reserveDip = std::clamp(g_workAreaReserveDip.load(std::memory_order_acquire), 0, 140);
+        UINT sysDpi = GetDpiForSystem();
+        if (sysDpi == 0) {
+            sysDpi = 96;
+        }
+        const float dpiScale = static_cast<float>(sysDpi) / 96.0f;
+        const LONG reservePx = (reserveDip > 0)
+            ? static_cast<LONG>(std::lround(static_cast<float>(reserveDip) * dpiScale))
+            : 0;
+
+        RECT targetRc = mi.rcMonitor;
+        if (reservePx > 0 && (targetRc.bottom - targetRc.top) > reservePx + 200) {
+            targetRc.bottom -= reservePx;
+        }
+
+        if (mi.rcWork.left != targetRc.left || mi.rcWork.top != targetRc.top ||
+            mi.rcWork.right != targetRc.right || mi.rcWork.bottom != targetRc.bottom) {
+            SystemParametersInfoW(SPI_SETWORKAREA, 0, &targetRc, 0);
             PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
         }
     }
     g_updatingWorkArea.store(false);
+
+    if (needSpawnWatchdog && g_taskbarHiddenByUs.load(std::memory_order_acquire)) {
+        DesktopHelper::EnsureExternalTaskbarWatchdog(savedForWatchdog);
+    }
 }
 
-void RestoreSavedWorkArea() {
+void RestoreSavedWorkArea(const RECT* explicitWorkArea = nullptr) {
     if (g_updatingWorkArea.exchange(true)) {
         return;
     }
     RECT restoreRc{};
     bool hasSaved = false;
-    {
+    if (explicitWorkArea && explicitWorkArea->right > explicitWorkArea->left &&
+        explicitWorkArea->bottom > explicitWorkArea->top) {
+        restoreRc = *explicitWorkArea;
+        hasSaved = true;
+    } else {
         std::lock_guard<std::mutex> lock(g_trayStateMtx);
         if (g_hasSavedWorkArea) {
             restoreRc = g_savedWorkArea;
@@ -194,6 +235,27 @@ void RestoreSavedWorkArea() {
             hasSaved = true;
         }
     }
+
+    if (!hasSaved) {
+        // 兜底：若由独立 --restore-taskbar 进程调用且无记忆坐标，根据当前 Shell_TrayWnd 高度推算标准工作区
+        HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            restoreRc = mi.rcMonitor;
+            if (HWND mainTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+                RECT tr{};
+                if (GetWindowRect(mainTray, &tr) && tr.bottom > tr.top) {
+                    const LONG th = tr.bottom - tr.top;
+                    if (th > 20 && th < 160 && tr.bottom >= mi.rcMonitor.bottom - 4) {
+                        restoreRc.bottom = mi.rcMonitor.bottom - th;
+                        hasSaved = true;
+                    }
+                }
+            }
+        }
+    }
+
     if (hasSaved && restoreRc.right > restoreRc.left && restoreRc.bottom > restoreRc.top) {
         SystemParametersInfoW(SPI_SETWORKAREA, 0, &restoreRc, 0);
         PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
@@ -216,12 +278,17 @@ void ApplyTaskbarVisibility(bool show) {
         if (HWND mainTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
             HideSingleTrayWindow(mainTray);
         }
+        const bool hideSecondary = g_hideSecondaryTaskbars.load(std::memory_order_acquire);
         HWND secTray = nullptr;
         while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
-            HideSingleTrayWindow(secTray);
+            if (hideSecondary) {
+                HideSingleTrayWindow(secTray);
+            } else {
+                RestoreSingleTrayWindow(secTray);
+            }
         }
         InstallTrayWinEventHook();
-        ExpandWorkAreaToFullMonitor();
+        UpdatePrimaryWorkAreaForHiddenTaskbar();
     }
 }
 
@@ -241,6 +308,7 @@ BOOL WINAPI TaskbarConsoleCtrlHandler(DWORD /*ctrlType*/) {
     EmergencyRestoreTaskbar();
     return FALSE;
 }
+
 } // namespace
 
 HWND DesktopHelper::FindDesktopShellDefView() {
@@ -288,11 +356,15 @@ bool DesktopHelper::IsAutoStartEnabled() {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
         return false;
     }
-    DWORD type = 0;
-    DWORD size = 0;
-    LONG status = RegQueryValueExW(hKey, kRunValueName, nullptr, &type, nullptr, &size);
+    auto hasValue = [&](const wchar_t* name) -> bool {
+        DWORD type = 0;
+        DWORD size = 0;
+        LONG st = RegQueryValueExW(hKey, name, nullptr, &type, nullptr, &size);
+        return st == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && size > sizeof(wchar_t);
+    };
+    const bool enabled = hasValue(kRunValueName) || hasValue(kLegacyRunValueName);
     RegCloseKey(hKey);
-    return status == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && size > sizeof(wchar_t);
+    return enabled;
 }
 
 bool DesktopHelper::SetAutoStartEnabled(bool enable) {
@@ -300,6 +372,9 @@ bool DesktopHelper::SetAutoStartEnabled(bool enable) {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
         return false;
     }
+
+    // 统一迁移到 Vellum 键名，并清理历史 LiquidGlass 键，避免双重自启
+    RegDeleteValueW(hKey, kLegacyRunValueName);
 
     LONG status = ERROR_SUCCESS;
     if (enable) {
@@ -352,6 +427,28 @@ bool DesktopHelper::IsSystemTaskbarHidden() {
     return mainTray && !IsWindowVisible(mainTray);
 }
 
+void DesktopHelper::SetWorkAreaReserveDip(int reserveDip) {
+    g_workAreaReserveDip.store(std::clamp(reserveDip, 0, 140), std::memory_order_release);
+    if (g_taskbarHiddenByUs.load(std::memory_order_acquire)) {
+        UpdatePrimaryWorkAreaForHiddenTaskbar();
+    }
+}
+
+void DesktopHelper::SetHideSecondaryTaskbars(bool hide) {
+    const bool prev = g_hideSecondaryTaskbars.exchange(hide, std::memory_order_acq_rel);
+    if (prev == hide || !g_taskbarHiddenByUs.load(std::memory_order_acquire)) {
+        return;
+    }
+    HWND secTray = nullptr;
+    while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        if (hide) {
+            HideSingleTrayWindow(secTray);
+        } else {
+            RestoreSingleTrayWindow(secTray);
+        }
+    }
+}
+
 void DesktopHelper::SetSystemTaskbarHidden(bool hide) {
     InstallTaskbarSafetyHooks();
     if (hide) {
@@ -361,15 +458,14 @@ void DesktopHelper::SetSystemTaskbarHidden(bool hide) {
         g_taskbarHiddenByUs.store(false);
         g_trayTempUnlocked.store(false);
         ApplyTaskbarVisibility(true);
+        SignalCleanExitWatchdog();
     }
 }
 
 void DesktopHelper::HideSystemTaskbarAsync(HWND notifyHwnd, UINT notifyMsg) {
     InstallTaskbarSafetyHooks();
     g_taskbarHiddenByUs.store(true, std::memory_order_release);
-    // 绝不在主 UI 线程同步对 explorer.exe 的 Shell_TrayWnd 调 SetWindowLongPtrW / SPI_SETWORKAREA，
-    // 彻底杜绝启动时与 TaskbarTap 注入视觉树互等导致的 10~25s 卡死。
-    std::thread([notifyHwnd, notifyMsg]() {
+    WorkerPool::Instance().Post([notifyHwnd, notifyMsg]() {
         Sleep(800);
         if (!g_taskbarHiddenByUs.load(std::memory_order_acquire)) {
             return;
@@ -377,15 +473,17 @@ void DesktopHelper::HideSystemTaskbarAsync(HWND notifyHwnd, UINT notifyMsg) {
         if (HWND mainTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
             HideSingleTrayWindow(mainTray);
         }
-        HWND secTray = nullptr;
-        while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
-            HideSingleTrayWindow(secTray);
+        if (g_hideSecondaryTaskbars.load(std::memory_order_acquire)) {
+            HWND secTray = nullptr;
+            while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+                HideSingleTrayWindow(secTray);
+            }
         }
-        ExpandWorkAreaToFullMonitor();
+        UpdatePrimaryWorkAreaForHiddenTaskbar();
         if (notifyHwnd && IsWindow(notifyHwnd)) {
             PostMessageW(notifyHwnd, notifyMsg, 0, 0);
         }
-    }).detach();
+    });
 }
 
 void DesktopHelper::EnsureTaskbarHookInstalled() {
@@ -398,13 +496,28 @@ void DesktopHelper::RestoreSystemTaskbar() {
     g_taskbarHiddenByUs.store(false);
     g_trayTempUnlocked.store(false);
     ApplyTaskbarVisibility(true);
+    SignalCleanExitWatchdog();
+}
+
+void DesktopHelper::ForceRestoreAllTaskbarsAndWorkArea(const RECT* explicitWorkArea) {
+    UninstallTrayWinEventHook();
+    g_taskbarHiddenByUs.store(false);
+    g_trayTempUnlocked.store(false);
+    if (HWND mainTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        RestoreSingleTrayWindow(mainTray);
+    }
+    HWND secTray = nullptr;
+    while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        RestoreSingleTrayWindow(secTray);
+    }
+    RestoreSavedWorkArea(explicitWorkArea);
 }
 
 void DesktopHelper::SyncWorkAreaForHiddenTaskbar() {
     if (!g_taskbarHiddenByUs.load(std::memory_order_acquire)) {
         return;
     }
-    ExpandWorkAreaToFullMonitor();
+    UpdatePrimaryWorkAreaForHiddenTaskbar();
 }
 
 void DesktopHelper::BeginTempTrayAccess() {
@@ -443,6 +556,120 @@ void DesktopHelper::InstallTaskbarSafetyHooks() {
     });
     SetUnhandledExceptionFilter(&TaskbarUnhandledExceptionFilter);
     SetConsoleCtrlHandler(&TaskbarConsoleCtrlHandler, TRUE);
+}
+
+void DesktopHelper::EnsureExternalTaskbarWatchdog(const RECT& savedWorkArea) {
+    std::lock_guard<std::mutex> lock(g_watchdogMtx);
+    if (g_watchdogProcess) {
+        DWORD exitCode = 0;
+        if (GetExitCodeProcess(g_watchdogProcess, &exitCode) && exitCode == STILL_ACTIVE) {
+            return;
+        }
+        CloseHandle(g_watchdogProcess);
+        g_watchdogProcess = nullptr;
+    }
+    if (g_watchdogCleanEvent) {
+        CloseHandle(g_watchdogCleanEvent);
+        g_watchdogCleanEvent = nullptr;
+    }
+
+    const DWORD selfPid = GetCurrentProcessId();
+    const std::wstring evName = L"Local\\Vellum_CleanExit_" + std::to_wstring(selfPid);
+    g_watchdogCleanEvent = CreateEventW(nullptr, TRUE, FALSE, evName.c_str());
+    if (!g_watchdogCleanEvent) {
+        return;
+    }
+
+    wchar_t exePath[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) {
+        return;
+    }
+
+    std::wstring cmd = L"\"";
+    cmd += exePath;
+    cmd += L"\" --watchdog-pid=";
+    cmd += std::to_wstring(selfPid);
+    cmd += L" --watchdog-event=";
+    cmd += evName;
+    if (savedWorkArea.right > savedWorkArea.left && savedWorkArea.bottom > savedWorkArea.top) {
+        cmd += L" --workarea=";
+        cmd += std::to_wstring(savedWorkArea.left) + L"," +
+               std::to_wstring(savedWorkArea.top) + L"," +
+               std::to_wstring(savedWorkArea.right) + L"," +
+               std::to_wstring(savedWorkArea.bottom);
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring mutableCmd = cmd;
+    if (CreateProcessW(
+            exePath,
+            mutableCmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+            nullptr,
+            nullptr,
+            &si,
+            &pi)) {
+        CloseHandle(pi.hThread);
+        g_watchdogProcess = pi.hProcess;
+    }
+}
+
+void DesktopHelper::SignalCleanExitWatchdog() {
+    std::lock_guard<std::mutex> lock(g_watchdogMtx);
+    if (g_watchdogCleanEvent) {
+        SetEvent(g_watchdogCleanEvent);
+        CloseHandle(g_watchdogCleanEvent);
+        g_watchdogCleanEvent = nullptr;
+    }
+    if (g_watchdogProcess) {
+        CloseHandle(g_watchdogProcess);
+        g_watchdogProcess = nullptr;
+    }
+}
+
+int DesktopHelper::RunTaskbarWatchdogMode(
+    DWORD parentPid,
+    const std::wstring& cleanExitEventName,
+    const RECT& savedWorkArea,
+    bool hasSavedWorkArea) {
+    if (parentPid == 0) {
+        return 0;
+    }
+    HANDLE hParent = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
+    if (!hParent) {
+        // 父进程在守卫拉起前就已意外消失，立即执行急救恢复
+        ForceRestoreAllTaskbarsAndWorkArea(hasSavedWorkArea ? &savedWorkArea : nullptr);
+        return 0;
+    }
+    HANDLE hCleanEvent = cleanExitEventName.empty()
+        ? nullptr
+        : OpenEventW(SYNCHRONIZE, FALSE, cleanExitEventName.c_str());
+
+    if (hCleanEvent) {
+        HANDLE handles[2] = { hCleanEvent, hParent };
+        const DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        CloseHandle(hCleanEvent);
+        CloseHandle(hParent);
+        if (waitRes == WAIT_OBJECT_0) {
+            // 主进程正常退出或手动恢复，守卫静默退出
+            return 0;
+        }
+        // 父进程在未发出 cleanExitEvent 的情况下异常终止/被强杀 -> 立即恢复任务栏！
+        ForceRestoreAllTaskbarsAndWorkArea(hasSavedWorkArea ? &savedWorkArea : nullptr);
+        return 0;
+    }
+
+    WaitForSingleObject(hParent, INFINITE);
+    CloseHandle(hParent);
+    ForceRestoreAllTaskbarsAndWorkArea(hasSavedWorkArea ? &savedWorkArea : nullptr);
+    return 0;
 }
 
 } // namespace lg

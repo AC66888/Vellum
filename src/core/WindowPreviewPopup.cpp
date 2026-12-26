@@ -1,6 +1,7 @@
 #include "core/WindowPreviewPopup.h"
 #include "core/AppContext.h"
 #include "core/ClickAuditLog.h"
+#include "core/WorkerPool.h"
 #include "core/GraphicsDevice.h"
 #include "core/IconCache.h"
 
@@ -508,6 +509,18 @@ void WindowPreviewPopup::Render() {
     }
 }
 
+namespace {
+std::atomic<bool> g_ncmCdpSyncEnabled{ false };
+}
+
+void WindowPreviewPopup::SetNcmCdpSyncEnabled(bool enabled) {
+    g_ncmCdpSyncEnabled.store(enabled, std::memory_order_release);
+}
+
+bool WindowPreviewPopup::IsNcmCdpSyncEnabled() {
+    return g_ncmCdpSyncEnabled.load(std::memory_order_acquire);
+}
+
 void WindowPreviewPopup::MinimizeWindowReliably(HWND target) {
     if (!target || !IsWindow(target) || IsIconic(target)) {
         return;
@@ -515,10 +528,14 @@ void WindowPreviewPopup::MinimizeWindowReliably(HWND target) {
     // 仅发一次干净的 WM_SYSCOMMAND / SC_MINIMIZE，完整保留 WPF_RESTORETOMAXIMIZED，绝不叠加双指令打架
     PostMessageW(target, WM_SYSCOMMAND, SC_MINIMIZE, 0);
 
-    // 最小化触发后 150ms / 500ms 轻量审计桌面左上角 (0,0)-(1000,600) 可见窗口，确认 0 残影
-    std::thread([target]() {
+    // 仅在显式开启 --debug-audit 时执行残影审计，Release 默认零线程零 EnumWindows 开销
+    if (!ClickAuditLog::Instance().IsEnabled()) {
+        return;
+    }
+    WorkerPool::Instance().Post([target]() {
         auto auditOnce = [target](int delayMs) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            if (!ClickAuditLog::Instance().IsEnabled()) return;
             const RECT roi{ 0, 0, 1000, 600 };
             struct Ctx { RECT roi; int count = 0; } ctx{ roi, 0 };
             EnumWindows([](HWND h, LPARAM lp) -> BOOL {
@@ -531,7 +548,6 @@ void WindowPreviewPopup::MinimizeWindowReliably(HWND target) {
                 if (!IntersectRect(&inter, &rc, &c->roi)) return TRUE;
                 wchar_t cls[64]{};
                 GetClassNameW(h, cls, ARRAYSIZE(cls));
-                // 跳过壁纸/桌面壳层
                 if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
                     wcscmp(cls, L"LiquidGlassWallpaperBg") == 0) {
                     return TRUE;
@@ -554,29 +570,30 @@ void WindowPreviewPopup::MinimizeWindowReliably(HWND target) {
         };
         auditOnce(150);
         auditOnce(350);
-    }).detach();
+    });
 }
 
 void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstring& fallbackExePath, int launchShowCmd) {
     const int safeShowCmd = (launchShowCmd == SW_SHOWMAXIMIZED || launchShowCmd == SW_SHOWMINNOACTIVE)
         ? launchShowCmd : SW_SHOWDEFAULT;
+    const bool allowNcmCdp = g_ncmCdpSyncEnabled.load(std::memory_order_acquire);
     if (!target || !IsWindow(target)) {
         if (!fallbackExePath.empty()) {
             const bool dismissed = SystemEventMonitor::DismissStartMenuIfOpen();
-            std::thread([p = fallbackExePath, dismissed, safeShowCmd]() {
+            WorkerPool::Instance().Post([p = fallbackExePath, dismissed, safeShowCmd, allowNcmCdp]() {
                 if (dismissed) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(35));
                 }
                 std::wstring lowP = p;
                 for (wchar_t& ch : lowP) if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-                const bool isNcm = (lowP.find(L"cloudmusic.exe") != std::wstring::npos);
+                const bool isNcm = allowNcmCdp && (lowP.find(L"cloudmusic.exe") != std::wstring::npos);
                 std::wstring dir;
                 const size_t sep = p.find_last_of(L"\\/");
                 if (sep != std::wstring::npos) dir = p.substr(0, sep);
                 ShellExecuteW(nullptr, L"open", p.c_str(),
                               isNcm ? L"--remote-debugging-port=9222" : nullptr,
                               dir.empty() ? nullptr : dir.c_str(), safeShowCmd);
-            }).detach();
+            });
         }
         return;
     }
@@ -593,10 +610,8 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
                                   static_cast<void*>(target), wasIconic ? 1 : 0, restoreToMax ? 1 : 0,
                                   wasVis ? 1 : 0, static_cast<void*>(fgBefore), dismissedStart ? 1 : 0);
 
-    // 绝对铁律：所有跨进程窗口激活/还原操作（PostMessage/ShowWindowAsync/SetForegroundWindow/SwitchToThisWindow）
-    // 全部放进后台线程执行，UI 主线程 0ms 立即返回；严禁在 UI 线程调用 AttachThreadInput 或 SwitchToThisWindow，
-    // 彻底杜绝目标进程繁忙/挂起/高权限时拖死 Vellum UI 主线程导致“未响应”！
-    std::thread([target, fallbackExePath, safeShowCmd, dismissedStart, wasIconic]() {
+    // 全部跨进程窗口激活/还原操作交由共享线程池执行，UI 主线程 0ms 返回
+    WorkerPool::Instance().Post([target, fallbackExePath, safeShowCmd, dismissedStart, wasIconic, allowNcmCdp]() {
         auto doBringToFrontBg = [](HWND hw, bool allowRestoreIfIconic, bool allowSwitchToFallback, bool useShowWindowFallback) {
             if (!hw || !IsWindow(hw)) return;
             bool issuedAsyncRestore = false;
@@ -637,10 +652,8 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
             std::this_thread::sleep_for(std::chrono::milliseconds(40));
             if (!IsWindow(target)) return;
         }
-        // 首轮：原生 SC_RESTORE + SetForegroundWindow（不走同步 AttachThreadInput）
         doBringToFrontBg(target, true, false, false);
 
-        // 85ms 兜底：覆盖 Electron / Terminal 慢消费或管理员窗口 UIPI 拦截
         std::this_thread::sleep_for(std::chrono::milliseconds(85));
         if (!IsWindow(target)) return;
         if (IsIconic(target)) {
@@ -649,13 +662,12 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
             doBringToFrontBg(target, false, true, false);
         }
 
-        // 160ms 终极兜底
         std::this_thread::sleep_for(std::chrono::milliseconds(75));
         if (!IsWindow(target)) return;
         if (!IsWindowVisible(target) && !fallbackExePath.empty()) {
             std::wstring lowP = fallbackExePath;
             for (wchar_t& ch : lowP) if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-            const bool isNcm = (lowP.find(L"cloudmusic.exe") != std::wstring::npos);
+            const bool isNcm = allowNcmCdp && (lowP.find(L"cloudmusic.exe") != std::wstring::npos);
             std::wstring dir;
             const size_t sep = fallbackExePath.find_last_of(L"\\/");
             if (sep != std::wstring::npos) dir = fallbackExePath.substr(0, sep);
@@ -664,19 +676,15 @@ void WindowPreviewPopup::ForceActivateWindowAsync(HWND target, const std::wstrin
                           dir.empty() ? nullptr : dir.c_str(), safeShowCmd);
         } else if (IsIconic(target) || (wasIconic && GetForegroundWindow() != target)) {
             if (IsIconic(target)) {
-                INPUT altTap[2]{};
-                altTap[0].type = INPUT_KEYBOARD; altTap[0].ki.wVk = VK_MENU;
-                altTap[1].type = INPUT_KEYBOARD; altTap[1].ki.wVk = VK_MENU; altTap[1].ki.dwFlags = KEYEVENTF_KEYUP;
-                SendInput(2, altTap, sizeof(INPUT));
                 SwitchToThisWindow(target, TRUE);
                 SetForegroundWindow(target);
-                ClickAuditLog::Instance().Log("ACTIVATE_FALLBACK", "AltUnlock+SwitchTo target=0x%p iconicAfter=%d",
+                ClickAuditLog::Instance().Log("ACTIVATE_FALLBACK", "SwitchTo+SetFg target=0x%p iconicAfter=%d",
                                               static_cast<void*>(target), IsIconic(target) ? 1 : 0);
             } else {
                 doBringToFrontBg(target, false, true, false);
             }
         }
-    }).detach();
+    });
 }
 
 void WindowPreviewPopup::ActivateWindowAsync(HWND target) {
@@ -999,6 +1007,23 @@ LRESULT WindowPreviewPopup::HandleHitMessage(UINT msg, WPARAM wParam, LPARAM lPa
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
 
+    case WM_DPICHANGED: {
+        const UINT newDpi = HIWORD(wParam);
+        if (newDpi >= 72) {
+            m_dpiScale = static_cast<float>(newDpi) / 96.0f;
+            if (m_d2d) {
+                const float dpi = 96.0f * m_dpiScale;
+                m_d2d->SetDpi(dpi, dpi);
+            }
+            if (m_visible) {
+                PreviewRequest req = m_activeReq;
+                req.dpiScale = m_dpiScale;
+                CommitShow(req);
+            }
+        }
+        return 0;
+    }
+
     case WM_TIMER:
         return HandleTimerMessage(wParam);
 
@@ -1086,11 +1111,11 @@ LRESULT WindowPreviewPopup::HandleHitMessage(UINT msg, WPARAM wParam, LPARAM lPa
                         DWORD elevPid = 0;
                         GetWindowThreadProcessId(target, &elevPid);
                         if (elevPid != 0 && elevPid != GetCurrentProcessId()) {
-                            std::thread([elevPid]() {
+                            WorkerPool::Instance().Post([elevPid]() {
                                 wchar_t args[64]{};
                                 swprintf_s(args, L"/PID %lu", static_cast<unsigned long>(elevPid));
                                 ShellExecuteW(nullptr, L"runas", L"taskkill.exe", args, nullptr, SW_HIDE);
-                            }).detach();
+                            });
                         }
                     }
                 }

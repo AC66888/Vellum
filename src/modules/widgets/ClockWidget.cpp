@@ -1,5 +1,6 @@
 #include "modules/widgets/ClockWidget.h"
 #include "core/AppContext.h"
+#include "core/WorkerPool.h"
 #include "core/ConfigManager.h"
 
 #include <winhttp.h>
@@ -512,12 +513,21 @@ bool ShowDistrictSearchDialog(
 
     const int dlgW = rc.right - rc.left;
     const int dlgH = rc.bottom - rc.top;
-    const int scrW = GetSystemMetrics(SM_CXSCREEN);
-    const int scrH = GetSystemMetrics(SM_CYSCREEN);
+    HMONITOR hMon = owner
+        ? MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT workArea{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (GetMonitorInfoW(hMon, &mi)) {
+        workArea = mi.rcWork;
+    }
+    const int dlgX = workArea.left + ((workArea.right - workArea.left) - dlgW) / 2;
+    const int dlgY = workArea.top + ((workArea.bottom - workArea.top) - dlgH) / 2;
 
     HWND dlg = CreateWindowExW(
         exStyle, kClass, L"选择天气地区（支持精确到区 / 县）", style,
-        (scrW - dlgW) / 2, (scrH - dlgH) / 2, dlgW, dlgH,
+        dlgX, dlgY, dlgW, dlgH,
         owner, nullptr, hInst, &state);
     if (!dlg) {
         return false;
@@ -852,7 +862,7 @@ void ClockWidget::FetchWeatherAsync() {
     const double cfgLon = cfg.weatherLon;
     const bool cfgHasCoords = cfg.weatherHasCoords;
 
-    std::thread([bridge, cfgCity, cfgLat, cfgLon, cfgHasCoords]() {
+    WorkerPool::Instance().Post([bridge, cfgCity, cfgLat, cfgLon, cfgHasCoords]() {
         double lat = cfgLat;
         double lon = cfgLon;
         bool hasCoords = cfgHasCoords;
@@ -987,7 +997,7 @@ void ClockWidget::FetchWeatherAsync() {
         if (bridge->notifyHwnd && bridge->alive.load(std::memory_order_acquire)) {
             PostMessageW(bridge->notifyHwnd, kMsgWeatherUpdated, 0, 0);
         }
-    }).detach();
+    });
 }
 
 bool ClockWidget::OnCustomMessage(UINT msg, WPARAM /*wParam*/, LPARAM /*lParam*/, LRESULT& outResult) {

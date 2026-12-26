@@ -1,10 +1,12 @@
 #include "core/ConfigManager.h"
+#include "core/AppPaths.h"
 
 #include <windows.h>
 #include <shlwapi.h>
 #include <nlohmann/json.hpp>
-#include <fstream>
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
 
 namespace lg {
 
@@ -37,10 +39,21 @@ std::wstring ConfigManager::Utf8ToWide(const std::string& s) {
 }
 
 bool ConfigManager::Load() {
-    wchar_t exePath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::filesystem::path dir = std::filesystem::path(exePath).parent_path();
-    m_configPath = (dir / L"config.json").wstring();
+    return LoadFromPath(AppPaths::GetConfigPath().wstring());
+}
+
+bool ConfigManager::LoadFromPath(const std::wstring& path) {
+    m_config = AppConfig{};
+    m_configPath = path;
+    if (m_configPath.empty()) {
+        return false;
+    }
+
+    std::error_code ec;
+    const auto parent = std::filesystem::path(m_configPath).parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
 
     std::ifstream ifs(std::filesystem::path(m_configPath), std::ios::binary);
     if (!ifs.is_open()) {
@@ -51,18 +64,13 @@ bool ConfigManager::Load() {
 
     try {
         json j = json::parse(ifs);
+        if (!j.is_object()) {
+            throw std::runtime_error("root json is not object");
+        }
+
         m_config.dockEnabled = j.value("dockEnabled", true);
         m_config.statusBarEnabled = j.value("statusBarEnabled", true);
-        m_config.islandEnabled = j.value("islandEnabled", true);
-        m_config.islandPinned = j.value("islandPinned", false);
-    m_config.islandScale = std::clamp(j.value("islandScale", 1.0f), 0.8f, 1.4f);
-    m_config.islandOLEDShift = j.value("islandOLEDShift", 0);
-    m_config.islandOcclusionAvoid = j.value("islandOcclusionAvoid", 1);
-        m_config.islandEdge = std::clamp(j.value("islandEdge", 0), 0, 3);
-        m_config.islandShowClock = j.value("islandShowClock", 1);
-        m_config.islandShowBattery = j.value("islandShowBattery", 1);
-        m_config.islandShowLyric = j.value("islandShowLyric", 1);
-        m_config.islandSlotOrder = j.value("islandSlotOrder", std::string("mail,focus,music,clock"));
+
         m_config.launcherOrder.clear();
         if (j.contains("launcherOrder") && j["launcherOrder"].is_array()) {
             for (const auto& v : j["launcherOrder"]) {
@@ -71,7 +79,7 @@ bool ConfigManager::Load() {
                 }
             }
         }
-        m_config.taskbarOrder.clear();
+
         m_config.taskbarOrder.clear();
         m_config.winbarPinnedApps.clear();
         const char* wbKey = j.contains("winbar_pinned_apps") ? "winbar_pinned_apps" : "taskbarOrder";
@@ -84,30 +92,39 @@ bool ConfigManager::Load() {
                 }
             }
         }
-        m_config.islandPetEnabled = j.value("islandPetEnabled", true);
+
         m_config.onlineLyricsEnabled = j.value("onlineLyricsEnabled", true);
-        m_config.aiRefreshMinutes = j.value("aiRefreshMinutes", 5);
-        m_config.mailRefreshMinutes = j.value("mailRefreshMinutes", 3);
-        m_config.dockOpacity = j.value("dockOpacity", 1.0f);
-        m_config.dockCornerRadius = j.value("dockCornerRadius", 20.0f);
-        m_config.iconSize = j.value("iconSize", 48.0f);
-        m_config.maxScale = j.value("maxScale", 1.45f);
-        m_config.bottomMargin = j.value("bottomMargin", 12);
-        m_config.dockEdge = j.value("dockEdge", 0);
-        m_config.dockPositionMode = j.value("dockPositionMode", 0);
-        m_config.dockPositionOffset = j.value("dockPositionOffset", 0.0f);
-        m_config.dockIconSpacing = j.value("dockIconSpacing", 10.0f);
-        m_config.dockReach = j.value("dockReach", 2.8f);
-    m_config.dockAutoHide = j.value("dockAutoHide", 0);
+        m_config.enableNcmCdpSync = j.value("enableNcmCdpSync", false);
+
+        m_config.dockOpacity = std::clamp(j.value("dockOpacity", 1.0f), 0.35f, 1.0f);
+        m_config.dockCornerRadius = std::clamp(j.value("dockCornerRadius", 20.0f), 8.0f, 32.0f);
+        m_config.iconSize = std::clamp(j.value("iconSize", 48.0f), 32.0f, 72.0f);
+        m_config.maxScale = std::clamp(j.value("maxScale", 1.45f), 1.0f, 2.0f);
+        m_config.bottomMargin = std::clamp(j.value("bottomMargin", 12), 0, 64);
+        m_config.dockEdge = std::clamp(j.value("dockEdge", 0), 0, 3);
+        m_config.dockPositionMode = std::clamp(j.value("dockPositionMode", 0), 0, 2);
+        m_config.dockPositionOffset = std::clamp(j.value("dockPositionOffset", 0.0f), 0.0f, 50.0f);
+        m_config.dockIconSpacing = std::clamp(j.value("dockIconSpacing", 10.0f), 4.0f, 24.0f);
+        m_config.dockReach = std::clamp(j.value("dockReach", 2.8f), 1.6f, 4.0f);
+        m_config.dockAutoHide = std::clamp(j.value("dockAutoHide", 0), 0, 1);
         m_config.dockReflection = j.value("dockReflection", false);
-        m_config.dockReflectionRatio = j.value("dockReflectionRatio", 50.0f);
+        m_config.dockReflectionRatio = std::clamp(j.value("dockReflectionRatio", 50.0f), 0.0f, 100.0f);
+
         m_config.autoStart = j.value("autoStart", false);
         m_config.hideSystemTaskbar = j.value("hideSystemTaskbar", false);
+        m_config.reserveBarWorkArea = j.value("reserveBarWorkArea", true);
+        m_config.hideSecondaryTaskbars = j.value("hideSecondaryTaskbars", false);
+
         m_config.themePreset = j.value("themePreset", std::string("frost"));
         m_config.unifiedBarMode = j.value("unifiedBarMode", true);
         m_config.bulgeEffect = j.value("bulgeEffect", true);
         m_config.excludeFromCapture = j.value("excludeFromCapture", false);
         m_config.winKeyLucentFirst = j.value("winKeyLucentFirst", false);
+
+        m_config.hotkeyLauncher = j.value("hotkeyLauncher", std::string("alt+space"));
+        m_config.hotkeyDock = j.value("hotkeyDock", std::string("win+insert"));
+        m_config.hotkeyGlassTuner = j.value("hotkeyGlassTuner", std::string("ctrl+shift+g"));
+
         m_config.dockShowLaunchpad = j.value("dockShowLaunchpad", true);
         m_config.dockShowSettings = j.value("dockShowSettings", true);
         m_config.dockShowControlCenter = j.value("dockShowControlCenter", true);
@@ -119,6 +136,7 @@ bool ConfigManager::Load() {
         if (j.contains(dockKey) && j[dockKey].is_array()) {
             m_config.dockInitialized = true;
             for (const auto& item : j[dockKey]) {
+                if (!item.is_object()) continue;
                 DockAppItem app;
                 app.name = Utf8ToWide(item.value("name", ""));
                 app.path = Utf8ToWide(item.value("path", ""));
@@ -133,9 +151,11 @@ bool ConfigManager::Load() {
             SeedDefaultApps();
             m_config.dockInitialized = true;
         }
+
         m_config.pinnedFolders.clear();
         if (j.contains("pinnedFolders") && j["pinnedFolders"].is_array()) {
             for (const auto& item : j["pinnedFolders"]) {
+                if (!item.is_object()) continue;
                 DockAppItem folder;
                 folder.name = Utf8ToWide(item.value("name", ""));
                 folder.path = Utf8ToWide(item.value("path", ""));
@@ -154,6 +174,7 @@ bool ConfigManager::Load() {
                 m_config.pinnedFolders.push_back(std::move(dl));
             }
         }
+
         if (j.contains("widgets") && j["widgets"].is_object()) {
             const auto& w = j["widgets"];
             auto loadWidget = [](const json& obj, WidgetConfig& cfg) {
@@ -172,59 +193,29 @@ bool ConfigManager::Load() {
                 loadWidget(w["lyric"], m_config.lyricWidget);
             }
         }
+
         m_config.weatherCity = Utf8ToWide(j.value("weatherCity", ""));
         m_config.weatherLat = j.value("weatherLat", 0.0);
         m_config.weatherLon = j.value("weatherLon", 0.0);
         m_config.weatherHasCoords = j.value("weatherHasCoords", false);
+
         if (j.contains("wallpaper") && j["wallpaper"].is_object()) {
             const auto& wp = j["wallpaper"];
             m_config.wallpaper.enabled = wp.value("enabled", false);
             m_config.wallpaper.path = Utf8ToWide(wp.value("path", ""));
-            m_config.wallpaper.fitMode = wp.value("fitMode", 0);
-            m_config.wallpaper.volume = wp.value("volume", 0.0f);
+            m_config.wallpaper.fitMode = std::clamp(wp.value("fitMode", 0), 0, 2);
+            m_config.wallpaper.volume = std::clamp(wp.value("volume", 0.0f), 0.0f, 1.0f);
         }
-        m_config.aiAccounts.clear();
-        if (j.contains("aiAccounts") && j["aiAccounts"].is_array()) {
-            for (const auto& item : j["aiAccounts"]) {
-                AiAccountConfig acc;
-                acc.id = Utf8ToWide(item.value("id", ""));
-                acc.name = Utf8ToWide(item.value("name", ""));
-                acc.preset = Utf8ToWide(item.value("preset", ""));
-                acc.mode = item.value("mode", 0);
-                acc.endpointUrl = Utf8ToWide(item.value("endpointUrl", ""));
-                acc.authHeader = Utf8ToWide(item.value("authHeader", "Authorization"));
-                acc.usedPath = Utf8ToWide(item.value("usedPath", ""));
-                acc.limitPath = Utf8ToWide(item.value("limitPath", ""));
-                acc.remainPath = Utf8ToWide(item.value("remainPath", ""));
-                acc.resetPath = Utf8ToWide(item.value("resetPath", ""));
-                acc.unit = Utf8ToWide(item.value("unit", "$"));
-                acc.subCycleHours = item.value("subCycleHours", 5);
-                acc.subAnchorEpoch = item.value("subAnchorEpoch", static_cast<int64_t>(0));
-                acc.subUsedCount = item.value("subUsedCount", 0);
-                acc.subLimitCount = item.value("subLimitCount", 50);
-                if (!acc.id.empty() && !acc.name.empty()) {
-                    m_config.aiAccounts.push_back(std::move(acc));
-                }
-            }
-        }
-        m_config.mailAccounts.clear();
-        if (j.contains("mailAccounts") && j["mailAccounts"].is_array()) {
-            for (const auto& item : j["mailAccounts"]) {
-                MailAccountConfig m;
-                m.id = Utf8ToWide(item.value("id", ""));
-                m.label = Utf8ToWide(item.value("label", ""));
-                m.imapHost = Utf8ToWide(item.value("imapHost", ""));
-                m.imapPort = item.value("imapPort", 993);
-                m.email = Utf8ToWide(item.value("email", ""));
-                m.webmailUrl = Utf8ToWide(item.value("webmailUrl", ""));
-                if (!m.id.empty() && !m.email.empty() && !m.imapHost.empty()) {
-                    m_config.mailAccounts.push_back(std::move(m));
-                }
-            }
-        }
+
         return true;
     } catch (...) {
+        ifs.close();
+        // 损坏的配置文件备份为 .invalid，再安全回落到默认值
+        const std::wstring invalidPath = m_configPath + L".invalid";
+        MoveFileExW(m_configPath.c_str(), invalidPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        m_config = AppConfig{};
         SeedDefaultApps();
+        Save();
         return false;
     }
 }
@@ -237,22 +228,10 @@ bool ConfigManager::Save() const {
     json j;
     j["dockEnabled"] = m_config.dockEnabled;
     j["statusBarEnabled"] = m_config.statusBarEnabled;
-    j["islandEnabled"] = m_config.islandEnabled;
-    j["islandPinned"] = m_config.islandPinned;
-    j["islandScale"] = m_config.islandScale;
-    j["islandOLEDShift"] = m_config.islandOLEDShift;
-    j["islandOcclusionAvoid"] = m_config.islandOcclusionAvoid;
-        j["islandEdge"] = m_config.islandEdge;
-        j["islandShowClock"] = m_config.islandShowClock;
-        j["islandShowBattery"] = m_config.islandShowBattery;
-        j["islandShowLyric"] = m_config.islandShowLyric;
-        j["islandSlotOrder"] = m_config.islandSlotOrder;
-        j["launcherOrder"] = m_config.launcherOrder;
-        j["taskbarOrder"] = m_config.taskbarOrder;
-    j["islandPetEnabled"] = m_config.islandPetEnabled;
+    j["launcherOrder"] = m_config.launcherOrder;
+    j["taskbarOrder"] = m_config.taskbarOrder;
     j["onlineLyricsEnabled"] = m_config.onlineLyricsEnabled;
-    j["aiRefreshMinutes"] = m_config.aiRefreshMinutes;
-    j["mailRefreshMinutes"] = m_config.mailRefreshMinutes;
+    j["enableNcmCdpSync"] = m_config.enableNcmCdpSync;
     j["dockOpacity"] = m_config.dockOpacity;
     j["dockCornerRadius"] = m_config.dockCornerRadius;
     j["iconSize"] = m_config.iconSize;
@@ -268,11 +247,16 @@ bool ConfigManager::Save() const {
     j["dockReflectionRatio"] = m_config.dockReflectionRatio;
     j["autoStart"] = m_config.autoStart;
     j["hideSystemTaskbar"] = m_config.hideSystemTaskbar;
+    j["reserveBarWorkArea"] = m_config.reserveBarWorkArea;
+    j["hideSecondaryTaskbars"] = m_config.hideSecondaryTaskbars;
     j["themePreset"] = m_config.themePreset;
     j["unifiedBarMode"] = m_config.unifiedBarMode;
     j["bulgeEffect"] = m_config.bulgeEffect;
     j["excludeFromCapture"] = m_config.excludeFromCapture;
     j["winKeyLucentFirst"] = m_config.winKeyLucentFirst;
+    j["hotkeyLauncher"] = m_config.hotkeyLauncher;
+    j["hotkeyDock"] = m_config.hotkeyDock;
+    j["hotkeyGlassTuner"] = m_config.hotkeyGlassTuner;
     j["dockShowLaunchpad"] = m_config.dockShowLaunchpad;
     j["dockShowSettings"] = m_config.dockShowSettings;
     j["dockShowControlCenter"] = m_config.dockShowControlCenter;
@@ -327,41 +311,6 @@ bool ConfigManager::Save() const {
         { "volume", m_config.wallpaper.volume }
     };
 
-    json aiArr = json::array();
-    for (const auto& acc : m_config.aiAccounts) {
-        aiArr.push_back({
-            { "id", WideToUtf8(acc.id) },
-            { "name", WideToUtf8(acc.name) },
-            { "preset", WideToUtf8(acc.preset) },
-            { "mode", acc.mode },
-            { "endpointUrl", WideToUtf8(acc.endpointUrl) },
-            { "authHeader", WideToUtf8(acc.authHeader) },
-            { "usedPath", WideToUtf8(acc.usedPath) },
-            { "limitPath", WideToUtf8(acc.limitPath) },
-            { "remainPath", WideToUtf8(acc.remainPath) },
-            { "resetPath", WideToUtf8(acc.resetPath) },
-            { "unit", WideToUtf8(acc.unit) },
-            { "subCycleHours", acc.subCycleHours },
-            { "subAnchorEpoch", acc.subAnchorEpoch },
-            { "subUsedCount", acc.subUsedCount },
-            { "subLimitCount", acc.subLimitCount }
-        });
-    }
-    j["aiAccounts"] = std::move(aiArr);
-
-    json mailArr = json::array();
-    for (const auto& m : m_config.mailAccounts) {
-        mailArr.push_back({
-            { "id", WideToUtf8(m.id) },
-            { "label", WideToUtf8(m.label) },
-            { "imapHost", WideToUtf8(m.imapHost) },
-            { "imapPort", m.imapPort },
-            { "email", WideToUtf8(m.email) },
-            { "webmailUrl", WideToUtf8(m.webmailUrl) }
-        });
-    }
-    j["mailAccounts"] = std::move(mailArr);
-
     std::wstring tmpPath = m_configPath + L".tmp";
     {
         std::ofstream ofs(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
@@ -393,7 +342,7 @@ bool ConfigManager::ImportFromFile(const std::wstring& srcPath) {
     if (!CopyFileW(srcPath.c_str(), m_configPath.c_str(), FALSE)) {
         return false;
     }
-    return Load();
+    return LoadFromPath(m_configPath);
 }
 
 void ConfigManager::SeedDefaultApps() {

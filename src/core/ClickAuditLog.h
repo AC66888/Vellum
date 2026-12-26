@@ -2,8 +2,10 @@
 
 #include <windows.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -11,11 +13,18 @@
 #include <thread>
 #include <vector>
 
+#include "core/AppPaths.h"
+
 namespace lg {
 
-// 非阻塞异步审计日志：热路径仅内存入队（<5us，零磁盘 IO），后台线程每 200ms 批量落盘
+// 按需启用的非阻塞异步审计日志：
+// - Release 默认关闭（零锁、零线程、零磁盘 IO）
+// - 传入 --debug-audit 或 VELLUM_DEBUG_AUDIT=1 时启用
+// - 事件驱动 condition_variable 写盘 + 2MB 单代轮转，杜绝无限膨胀与 200ms 轮询唤醒
 class ClickAuditLog {
 public:
+    static constexpr uintmax_t kMaxLogBytes = 2u * 1024u * 1024u;
+
     static ClickAuditLog& Instance() {
         static ClickAuditLog inst;
         return inst;
@@ -25,44 +34,81 @@ public:
         Shutdown();
     }
 
-    void Init() {
+    bool IsEnabled() const {
+        return m_enabled.load(std::memory_order_acquire);
+    }
+
+    const std::wstring& LogPath() const {
+        return m_logPath;
+    }
+
+    void Init(bool enabled = false, const std::wstring& customDir = {}) {
         std::lock_guard<std::mutex> lock(m_mtx);
-        if (m_inited) return;
-        wchar_t exePath[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        m_logPath = (std::filesystem::path(exePath).parent_path() / L"debug_click_audit.log").wstring();
+        if (m_inited) {
+            return;
+        }
+        if (!enabled) {
+            m_enabled.store(false, std::memory_order_release);
+            return;
+        }
+
+        std::filesystem::path baseDir = customDir.empty()
+            ? AppPaths::GetLogDir()
+            : std::filesystem::path(customDir);
+        std::error_code ec;
+        std::filesystem::create_directories(baseDir, ec);
+        m_logPath = (baseDir / L"debug_click_audit.log").wstring();
+        m_rotatePath = (baseDir / L"debug_click_audit.log.1").wstring();
         {
             std::ofstream ofs(std::filesystem::path(m_logPath), std::ios::binary | std::ios::trunc);
         }
+
         m_inited = true;
         m_stop.store(false, std::memory_order_release);
+        m_enabled.store(true, std::memory_order_release);
         m_writer = std::thread(&ClickAuditLog::WriterLoop, this);
-        EnqueueLocked("AUDIT", "=== LiquidGlass Click & Heartbeat Audit Started (PID=%lu) ===", GetCurrentProcessId());
+        EnqueueLocked("AUDIT", "=== Vellum Click & Heartbeat Audit Started (PID=%lu) ===", GetCurrentProcessId());
     }
 
     void Shutdown() {
-        if (!m_inited) return;
-        m_stop.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            if (!m_inited) {
+                m_enabled.store(false, std::memory_order_release);
+                return;
+            }
+            m_enabled.store(false, std::memory_order_release);
+            m_stop.store(true, std::memory_order_release);
+        }
+        m_cv.notify_all();
         if (m_writer.joinable()) {
             m_writer.join();
         }
         FlushPending();
+        std::lock_guard<std::mutex> lock(m_mtx);
         m_inited = false;
     }
 
     void Log(const char* tag, const char* fmt, ...) {
-        if (!m_inited) return;
+        if (!m_enabled.load(std::memory_order_relaxed)) {
+            return;
+        }
         char msgBuf[1024]{};
         va_list ap;
         va_start(ap, fmt);
         vsnprintf(msgBuf, sizeof(msgBuf), fmt, ap);
         va_end(ap);
         std::lock_guard<std::mutex> lock(m_mtx);
-        if (!m_inited) return;
+        if (!m_inited || m_stop.load(std::memory_order_relaxed)) {
+            return;
+        }
         EnqueueRawLocked(tag, msgBuf);
     }
 
     void LogWindowState(const char* name, HWND hwnd, const char* extra = "") {
+        if (!m_enabled.load(std::memory_order_relaxed)) {
+            return;
+        }
         if (!hwnd) {
             Log("WIN", "%-22s hwnd=NULL %s", name, extra);
             return;
@@ -93,6 +139,9 @@ public:
     }
 
     void AuditVisibleClickableWindows(const char* reason) {
+        if (!m_enabled.load(std::memory_order_relaxed)) {
+            return;
+        }
         struct Ctx {
             ClickAuditLog* self;
             int count = 0;
@@ -143,12 +192,22 @@ private:
         snprintf(prefix, sizeof(prefix), "[%02u:%02u:%02u.%03u][%s] ",
                  st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, tag);
         std::string line;
-        line.reserve(64 + strlen(msg) + 2);
+        line.reserve(64 + std::strlen(msg) + 2);
         line.append(prefix);
         line.append(msg);
         line.append("\r\n");
         if (m_queue.size() < 2048) {
             m_queue.push_back(std::move(line));
+            m_cv.notify_one();
+        }
+    }
+
+    void RotateIfNeeded() {
+        std::error_code ec;
+        const auto logP = std::filesystem::path(m_logPath);
+        const auto sz = std::filesystem::file_size(logP, ec);
+        if (!ec && sz >= kMaxLogBytes) {
+            MoveFileExW(m_logPath.c_str(), m_rotatePath.c_str(), MOVEFILE_REPLACE_EXISTING);
         }
     }
 
@@ -156,11 +215,16 @@ private:
         std::vector<std::string> batch;
         {
             std::lock_guard<std::mutex> lock(m_mtx);
-            if (m_queue.empty()) return;
+            if (m_queue.empty()) {
+                return;
+            }
             batch.swap(m_queue);
         }
+        RotateIfNeeded();
         std::ofstream ofs(std::filesystem::path(m_logPath), std::ios::binary | std::ios::app);
-        if (!ofs.is_open()) return;
+        if (!ofs.is_open()) {
+            return;
+        }
         for (const auto& line : batch) {
             ofs.write(line.data(), static_cast<std::streamsize>(line.size()));
         }
@@ -168,16 +232,26 @@ private:
 
     void WriterLoop() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        while (!m_stop.load(std::memory_order_acquire)) {
-            Sleep(200);
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(m_mtx);
+                m_cv.wait(lock, [this]() {
+                    return m_stop.load(std::memory_order_acquire) || !m_queue.empty();
+                });
+                if (m_stop.load(std::memory_order_acquire) && m_queue.empty()) {
+                    return;
+                }
+            }
             FlushPending();
         }
-        FlushPending();
     }
 
     std::mutex m_mtx;
+    std::condition_variable m_cv;
     std::wstring m_logPath;
+    std::wstring m_rotatePath;
     std::vector<std::string> m_queue;
+    std::atomic<bool> m_enabled{ false };
     std::atomic<bool> m_stop{ false };
     std::thread m_writer;
     bool m_inited = false;

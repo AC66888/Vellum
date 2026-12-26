@@ -1,5 +1,6 @@
 #include "modules/launcher/LauncherModule.h"
 #include "core/AppContext.h"
+#include "core/WorkerPool.h"
 #include "core/GlassBackdrop.h"
 #include "core/IconCache.h"
 
@@ -1510,8 +1511,8 @@ void LauncherModule::LaunchIndex(int index) {
     m_index.RecordLaunch(app.launchPath);
     DestroyPanelNow();
 
-    // 彻底剥离到后台线程执行 UWP ActivateApplication / ShellExecuteExW，消除 WM_LBUTTONUP 2484ms 主线程卡死
-    std::thread([app]() {
+    // 彻底剥离到共享线程池执行 UWP ActivateApplication / ShellExecuteExW，消除 WM_LBUTTONUP 主线程卡死
+    WorkerPool::Instance().Post([app]() {
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         if (app.isUwp && !app.aumid.empty()) {
             Microsoft::WRL::ComPtr<IApplicationActivationManager> aam;
@@ -1530,7 +1531,7 @@ void LauncherModule::LaunchIndex(int index) {
         sei.nShow = SW_SHOWDEFAULT;
         ShellExecuteExW(&sei);
         if (SUCCEEDED(hrCo)) CoUninitialize();
-    }).detach();
+    });
 }
 
 int LauncherModule::HitTestAppCell(float dipX, float dipY) const {
@@ -2318,6 +2319,14 @@ LRESULT CALLBACK LauncherModule::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wPar
 
 LRESULT LauncherModule::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_DPICHANGED: {
+        const UINT newDpi = HIWORD(wParam);
+        if (newDpi >= 72) {
+            m_dpiScale = static_cast<float>(newDpi) / 96.0f;
+            OnDisplayChanged();
+        }
+        return 0;
+    }
     case kMsgIconReady:
         DrainReadyIcons();
         return 0;

@@ -1,4 +1,5 @@
 #include "core/AppContext.h"
+#include "core/AppPaths.h"
 #include "core/ClickAuditLog.h"
 #include "core/DesktopHelper.h"
 
@@ -49,19 +50,16 @@ void AppContext::LogStartupMilestone(const char* stage) {
              static_cast<double>(m_qpcFreq.QuadPart);
     }
     char line[192]{};
-    std::snprintf(line, sizeof(line), "[LiquidGlass Startup] %-28s : %6.2f ms\n", stage ? stage : "", ms);
+    std::snprintf(line, sizeof(line), "[Vellum Startup] %-28s : %6.2f ms\n", stage ? stage : "", ms);
     OutputDebugStringA(line);
 
-    PWSTR localApp = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
-        std::filesystem::path dir = std::filesystem::path(localApp) / L"LiquidGlass";
-        CoTaskMemFree(localApp);
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        std::ofstream ofs(dir / L"startup_perf.log", std::ios::app);
-        if (ofs.is_open()) {
-            ofs << line;
-        }
+    if (!ClickAuditLog::Instance().IsEnabled()) {
+        return;
+    }
+    const auto dir = AppPaths::GetLogDir();
+    std::ofstream ofs(dir / L"startup_perf.log", std::ios::app);
+    if (ofs.is_open()) {
+        ofs << line;
     }
 }
 
@@ -140,6 +138,9 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
 
     m_config.Load();
     DesktopHelper::InstallTaskbarSafetyHooks();
+    DesktopHelper::SetWorkAreaReserveDip(m_config.Config().reserveBarWorkArea ? 68 : 0);
+    DesktopHelper::SetHideSecondaryTaskbars(m_config.Config().hideSecondaryTaskbars);
+    WindowPreviewPopup::SetNcmCdpSyncEnabled(m_config.Config().enableNcmCdpSync);
     // 同步开机自启状态（以系统注册表或配置为准）
     if (m_config.Config().autoStart != DesktopHelper::IsAutoStartEnabled()) {
         DesktopHelper::SetAutoStartEnabled(m_config.Config().autoStart);
@@ -174,7 +175,11 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
         return false;
     }
 
-    m_media.Initialize(m_graphics, m_hostHwnd, m_config.Config().onlineLyricsEnabled);
+    m_media.Initialize(
+        m_graphics,
+        m_hostHwnd,
+        m_config.Config().onlineLyricsEnabled,
+        m_config.Config().enableNcmCdpSync);
     m_preview.Initialize(*this);
     m_wtsRegistered = WTSRegisterSessionNotification(m_hostHwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
     m_powerNotify = RegisterPowerSettingNotification(m_hostHwnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -303,12 +308,8 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
         PostMessageW(m_hostHwnd, kMsgDeferredHideTaskbar, 0, 0);
     }
 
-    // 注册全局热键 Alt+Space 呼出极速应用搜索
-    RegisterHotKey(m_hostHwnd, kHotKeyLauncher, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
-    // Win+Insert 召出 / 收起 Dock（对齐 Lume SummonMode）
-    RegisterHotKey(m_hostHwnd, kHotKeyDock, MOD_WIN | MOD_NOREPEAT, VK_INSERT);
-    // Ctrl+Shift+G 开关 LiquidGlass 2.0 实时调参浮层
-    RegisterHotKey(m_hostHwnd, kHotKeyGlassTuner, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'G');
+    // 注册可配置的全局热键并记录冲突状态
+    RebindHotKeys();
 
     return true;
 }
@@ -473,6 +474,118 @@ void AppContext::SetExcludeFromCapture(bool excluded) {
         mod->OnDisplayChanged();
     }
     RequestFrame();
+}
+
+void AppContext::SetWinKeyLucentFirst(bool enabled) {
+    if (m_config.Config().winKeyLucentFirst == enabled) {
+        return;
+    }
+    m_config.Config().winKeyLucentFirst = enabled;
+    m_config.Save();
+}
+
+void AppContext::SetReserveBarWorkArea(bool enabled) {
+    if (m_config.Config().reserveBarWorkArea == enabled) {
+        return;
+    }
+    m_config.Config().reserveBarWorkArea = enabled;
+    m_config.Save();
+    DesktopHelper::SetWorkAreaReserveDip(enabled ? 68 : 0);
+    for (auto& mod : m_modules) {
+        mod->OnDisplayChanged();
+    }
+    RequestFrame();
+}
+
+void AppContext::SetHideSecondaryTaskbars(bool enabled) {
+    if (m_config.Config().hideSecondaryTaskbars == enabled) {
+        return;
+    }
+    m_config.Config().hideSecondaryTaskbars = enabled;
+    m_config.Save();
+    DesktopHelper::SetHideSecondaryTaskbars(enabled);
+}
+
+void AppContext::SetNcmCdpSyncEnabled(bool enabled) {
+    if (m_config.Config().enableNcmCdpSync == enabled) {
+        return;
+    }
+    m_config.Config().enableNcmCdpSync = enabled;
+    m_config.Save();
+    WindowPreviewPopup::SetNcmCdpSyncEnabled(enabled);
+    m_media.SetNcmCdpSyncEnabled(enabled);
+}
+
+void AppContext::SetHotkeyPreset(int slot, const std::string& preset) {
+    if (slot == 0) {
+        m_config.Config().hotkeyLauncher = preset;
+    } else if (slot == 1) {
+        m_config.Config().hotkeyDock = preset;
+    } else if (slot == 2) {
+        m_config.Config().hotkeyGlassTuner = preset;
+    } else {
+        return;
+    }
+    m_config.Save();
+    RebindHotKeys();
+}
+
+int AppContext::HotkeyStatus(int slot) const {
+    if (slot < 0 || slot >= 3) {
+        return 0;
+    }
+    return m_hotkeyStatus[slot];
+}
+
+void AppContext::RebindHotKeys() {
+    if (!m_hostHwnd) {
+        return;
+    }
+    UnregisterHotKey(m_hostHwnd, kHotKeyLauncher);
+    UnregisterHotKey(m_hostHwnd, kHotKeyDock);
+    UnregisterHotKey(m_hostHwnd, kHotKeyGlassTuner);
+
+    auto bindOne = [this](int slot, int id, const std::string& preset) {
+        if (preset.empty() || preset == "off") {
+            m_hotkeyStatus[slot] = 0;
+            return;
+        }
+        UINT mods = MOD_NOREPEAT;
+        UINT vk = 0;
+        if (preset == "alt+space") {
+            mods |= MOD_ALT;
+            vk = VK_SPACE;
+        } else if (preset == "ctrl+space") {
+            mods |= MOD_CONTROL;
+            vk = VK_SPACE;
+        } else if (preset == "win+shift+space") {
+            mods |= MOD_WIN | MOD_SHIFT;
+            vk = VK_SPACE;
+        } else if (preset == "win+insert") {
+            mods |= MOD_WIN;
+            vk = VK_INSERT;
+        } else if (preset == "alt+d") {
+            mods |= MOD_ALT;
+            vk = 'D';
+        } else if (preset == "ctrl+shift+g") {
+            mods |= MOD_CONTROL | MOD_SHIFT;
+            vk = 'G';
+        } else {
+            m_hotkeyStatus[slot] = 0;
+            return;
+        }
+        const BOOL ok = RegisterHotKey(m_hostHwnd, id, mods, vk);
+        m_hotkeyStatus[slot] = ok ? 1 : 2;
+        if (!ok) {
+            ClickAuditLog::Instance().Log("HOTKEY", "RegisterHotKey conflict slot=%d preset=%s err=%lu",
+                                          slot, preset.c_str(), static_cast<unsigned long>(GetLastError()));
+        }
+    };
+
+    const auto& cfg = m_config.Config();
+    bindOne(0, kHotKeyLauncher, cfg.hotkeyLauncher);
+    bindOne(1, kHotKeyDock, cfg.hotkeyDock);
+    bindOne(2, kHotKeyGlassTuner, cfg.hotkeyGlassTuner);
 }
 
 void AppContext::ApplyCaptureAffinity(HWND hwnd) const {

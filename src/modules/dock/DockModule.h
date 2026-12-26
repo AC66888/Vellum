@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "core/IModule.h"
-#include "modules/dock/DockGenie.h"
 #include "modules/dock/DockWindow.h"
 
 namespace lg {
@@ -71,7 +70,6 @@ private:
 
     AppContext* m_ctx = nullptr;
     DockWindow m_window;
-    DockGenie m_genie;
     std::vector<RunningUnpinnedApp> m_runningUnpinned;
     std::unordered_set<std::wstring> m_dismissedRunningExes;
     std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> m_pwaIconCache;
@@ -84,9 +82,13 @@ private:
         std::atomic<bool> alive{ true };
     };
     std::shared_ptr<RunScanShared> m_runScan = std::make_shared<RunScanShared>();
+    struct RecycleShared {
+        std::atomic<bool> inFlight{ false };
+        std::atomic<int> pendingState{ -1 };
+        std::atomic<bool> alive{ true };
+    };
+    std::shared_ptr<RecycleShared> m_rbShared = std::make_shared<RecycleShared>();
     bool m_recycleBinHasItems = false;
-    std::atomic<bool> m_rbScanInFlight{ false };
-    std::atomic<int> m_rbPendingState{ -1 };
 };
 
 } // namespace lg

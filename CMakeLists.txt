@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LiquidGlass VERSION 1.0.0 LANGUAGES CXX)
+project(Vellum VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,6 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # 强制静态链接 MSVC CRT (/MT) 以输出单文件零依赖便携 exe
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+option(VELLUM_BUILD_TESTS "Build Vellum native C++ unit tests" ON)
 
 set(SOURCES
     src/main.cpp
@@ -26,7 +28,6 @@ set(SOURCES
     src/modules/dock/DockModule.cpp
     src/modules/dock/DockWindow.cpp
     src/modules/dock/DockRenderer.cpp
-    src/modules/dock/DockGenie.cpp
     src/modules/widgets/WidgetBase.cpp
     src/modules/widgets/ClockWidget.cpp
     src/modules/widgets/MusicWidget.cpp
@@ -39,24 +40,28 @@ set(SOURCES
     src/modules/launcher/AppIndex.cpp
     src/modules/launcher/LauncherModule.cpp
     src/modules/statusbar/StatusBarModule.cpp
+    src/modules/statusbar/StatusBarAppTracker.cpp
+    src/modules/statusbar/StatusBarTrayBridge.cpp
+    src/modules/statusbar/StatusBarRenderer.cpp
+    src/modules/statusbar/StatusBarDuoPopup.cpp
     src/modules/wallpaper/WallpaperModule.cpp
     src/modules/settings/SettingsWindow.cpp
     assets/app.rc
 )
 
-add_executable(LiquidGlass WIN32 ${SOURCES})
-set_target_properties(LiquidGlass PROPERTIES OUTPUT_NAME "Vellum")
+add_executable(Vellum WIN32 ${SOURCES})
+set_target_properties(Vellum PROPERTIES OUTPUT_NAME "Vellum")
 
-target_include_directories(LiquidGlass PRIVATE
+target_include_directories(Vellum PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
 # 第三方头文件以 /external:I 隔离编译告警
-target_include_directories(LiquidGlass SYSTEM PRIVATE
+target_include_directories(Vellum SYSTEM PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
 )
 
-target_compile_definitions(LiquidGlass PRIVATE
+target_compile_definitions(Vellum PRIVATE
     UNICODE
     _UNICODE
     WIN32_LEAN_AND_MEAN
@@ -66,7 +71,7 @@ target_compile_definitions(LiquidGlass PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(LiquidGlass PRIVATE
+    target_compile_options(Vellum PRIVATE
         /W4
         /WX
         /permissive-
@@ -77,13 +82,13 @@ if(MSVC)
         /external:W0
         $<$<CONFIG:Release>:/O2 /Oi /GL /Gy /Gw>
     )
-    target_link_options(LiquidGlass PRIVATE
+    target_link_options(Vellum PRIVATE
         /MANIFEST:NO
         $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
     )
 endif()
 
-target_link_libraries(LiquidGlass PRIVATE
+target_link_libraries(Vellum PRIVATE
     d3d11
     d3dcompiler
     dxgi
@@ -145,7 +150,9 @@ if(MSVC)
         $<$<CONFIG:Release>:/O2 /Oi /GL /Gy /Gw>
     )
     target_link_options(TaskbarTap PRIVATE
-        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+        /LTCG
+        /OPT:REF
+        /OPT:ICF
     )
 endif()
 
@@ -158,3 +165,43 @@ target_link_libraries(TaskbarTap PRIVATE
     user32
     dwmapi
 )
+
+if(VELLUM_BUILD_TESTS)
+    enable_testing()
+    add_executable(VellumTests
+        tests/vellum_unit_tests.cpp
+        src/core/ConfigManager.cpp
+    )
+    target_include_directories(VellumTests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_include_directories(VellumTests SYSTEM PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+    )
+    target_compile_definitions(VellumTests PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        WINVER=0x0A00
+        _WIN32_WINNT=0x0A00
+    )
+    if(MSVC)
+        target_compile_options(VellumTests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /utf-8
+            /EHsc
+            /external:anglebrackets
+            /external:W0
+        )
+    endif()
+    target_link_libraries(VellumTests PRIVATE
+        shlwapi
+        shell32
+        ole32
+        user32
+    )
+    add_test(NAME VellumCoreUnitTests COMMAND VellumTests)
+endif()

@@ -689,6 +689,24 @@ LRESULT CALLBACK ControlCenterModule::OverlayWndProc(HWND hwnd, UINT msg, WPARAM
 
 LRESULT ControlCenterModule::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_DPICHANGED: {
+        const UINT newDpi = HIWORD(wParam);
+        if (newDpi >= 72) {
+            m_dpiScale = static_cast<float>(newDpi) / 96.0f;
+            m_widthPx = static_cast<int>(std::lround(kPanelW * m_dpiScale));
+            m_heightPx = static_cast<int>(std::lround(kPanelH * m_dpiScale));
+            if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                m_baseX = suggested->left;
+                m_baseY = suggested->top;
+            }
+            ReleaseRenderResources();
+            if (CreateRenderResources()) {
+                SyncWindowBounds(0.0f);
+                if (m_ctx) m_ctx->RequestFrame();
+            }
+        }
+        return 0;
+    }
     case kMsgAudioChanged:
         m_audio.SyncFromEndpoint();
         if (m_ctx) {

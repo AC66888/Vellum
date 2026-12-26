@@ -13,6 +13,8 @@
 #include "modules/control_center/AudioController.h"
 #include "modules/control_center/BrightnessController.h"
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -362,8 +364,8 @@ private:
     static constexpr UINT_PTR kTimerPwaIconRecheck = 5208;
     static constexpr UINT kMsgBarSnapshotReady = WM_APP + 220;
     static constexpr UINT kMsgTrayOverflowReady = WM_APP + 221;
-    std::atomic<bool> m_trayOverflowScanInFlight{ false };
-    std::atomic<bool> m_asyncBarRefreshInFlight{ false };
+    std::shared_ptr<std::atomic<bool>> m_trayOverflowScanInFlight = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> m_asyncBarRefreshInFlight = std::make_shared<std::atomic<bool>>(false);
     int m_pwaRecheckCount = 0;
     static LRESULT CALLBACK DuoHitWndProc(HWND, UINT, WPARAM, LPARAM);
     bool m_trackingLeave = false;

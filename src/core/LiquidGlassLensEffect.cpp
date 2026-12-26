@@ -1,4 +1,6 @@
 #include "core/LiquidGlassLensEffect.h"
+#include "core/AppPaths.h"
+#include "core/ClickAuditLog.h"
 
 #include <d3dcompiler.h>
 #include <shlobj.h>
@@ -138,17 +140,14 @@ bool FileExists(const std::wstring& path) {
 } // namespace
 
 void LiquidGlassLensEffect::LogShaderEvent(const std::string& msg) {
-    OutputDebugStringA(("[LiquidGlassLens] " + msg + "\n").c_str());
-    PWSTR localApp = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
-        std::filesystem::path dir = std::filesystem::path(localApp) / L"LiquidGlass";
-        CoTaskMemFree(localApp);
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        std::ofstream ofs(dir / L"shader_reload.log", std::ios::app);
-        if (ofs.is_open()) {
-            ofs << "[LiquidGlassLens] " << msg << "\n";
-        }
+    OutputDebugStringA(("[VellumLens] " + msg + "\n").c_str());
+    if (!ClickAuditLog::Instance().IsEnabled()) {
+        return;
+    }
+    const auto dir = AppPaths::GetLogDir();
+    std::ofstream ofs(dir / L"shader_reload.log", std::ios::app);
+    if (ofs.is_open()) {
+        ofs << "[VellumLens] " << msg << "\n";
     }
 }
 
@@ -438,9 +437,12 @@ bool LiquidGlassLensEffect::SaveProfile() const {
     }
 }
 
-bool LiquidGlassLensEffect::TryHotReload() {
+bool LiquidGlassLensEffect::TryHotReload(bool force) {
+    if (!force && !m_autoHotReloadEnabled) {
+        return false;
+    }
     const ULONGLONG now = GetTickCount64();
-    if (now - m_lastHotCheckMs < 250) {
+    if (!force && (now - m_lastHotCheckMs < 1000)) {
         return false;
     }
     m_lastHotCheckMs = now;

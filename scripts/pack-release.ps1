@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.1.0",
     [switch]$CleanBuild
 )
 
@@ -21,26 +21,45 @@ if (-not $CmakeExe) {
     }
 }
 
-Write-Host "[1/4] 停止运行中的 Vellum / LiquidGlass 实例..." -ForegroundColor Cyan
-Get-Process Vellum,LiquidGlass -ErrorAction SilentlyContinue | Stop-Process -Force
+Write-Host "[1/5] 优雅退出运行中的 Vellum / LiquidGlass 实例并保障原生任务栏恢复..." -ForegroundColor Cyan
+$running = Get-Process Vellum,LiquidGlass -ErrorAction SilentlyContinue
+if ($running) {
+    foreach ($p in $running) {
+        try { $null = $p.CloseMainWindow() } catch {}
+    }
+    Start-Sleep -Milliseconds 600
+    $still = Get-Process Vellum,LiquidGlass -ErrorAction SilentlyContinue
+    if ($still) {
+        $still | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+    $existingExe = Join-Path $BuildDir "Release\Vellum.exe"
+    if (Test-Path $existingExe) {
+        Start-Process -FilePath $existingExe -ArgumentList "--restore-taskbar" -WindowStyle Hidden -Wait
+    }
+}
 
 if ($CleanBuild -and (Test-Path $BuildDir)) {
     Remove-Item -Path $BuildDir -Recurse -Force
 }
 
-Write-Host "[2/4] 配置并构建 Release x64（静态链接 /MT + /W4 /WX）..." -ForegroundColor Cyan
-& $CmakeExe -S $RootDir -B $BuildDir -G "Visual Studio 17 2022" -A x64
+Write-Host "[2/5] 配置并构建 Release x64（静态链接 /MT + /W4 /WX）..." -ForegroundColor Cyan
+& $CmakeExe -S $RootDir -B $BuildDir -G "Visual Studio 17 2022" -A x64 -DVELLUM_BUILD_TESTS=ON
 if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败。" }
 
 & $CmakeExe --build $BuildDir --config Release -- /m /nologo
 if ($LASTEXITCODE -ne 0) { throw "Release 编译失败。" }
+
+Write-Host "[3/5] 运行原生单元测试（CTest）..." -ForegroundColor Cyan
+$CtestExe = Join-Path (Split-Path -Parent $CmakeExe) "ctest.exe"
+& $CtestExe --test-dir $BuildDir -C Release --output-on-failure
+if ($LASTEXITCODE -ne 0) { throw "单元测试未通过。" }
 
 $ExePath = Join-Path $BuildDir "Release\Vellum.exe"
 if (-not (Test-Path $ExePath)) {
     throw "未找到编译产物：$ExePath"
 }
 
-Write-Host "[3/4] 组装干净绿色便携发布目录..." -ForegroundColor Cyan
+Write-Host "[4/5] 组装干净绿色便携发布目录..." -ForegroundColor Cyan
 if (Test-Path $StageDir) { Remove-Item -Path $StageDir -Recurse -Force }
 if (Test-Path $ZipPath) { Remove-Item -Path $ZipPath -Force }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
@@ -60,17 +79,25 @@ if (Test-Path (Join-Path $RootDir "shaders")) {
     Copy-Item -Path (Join-Path $RootDir "shaders") -Destination (Join-Path $StageDir "shaders") -Recurse -Force
     Copy-Item -Path (Join-Path $RootDir "shaders") -Destination (Join-Path $BuildDir "Release\shaders") -Recurse -Force
 }
+# 绿色便携模式标记文件（存在时优先写入同目录，只读安装目录自动回退 %LOCALAPPDATA%\Vellum）
+[System.IO.File]::WriteAllText((Join-Path $StageDir "portable.flag"), "portable=1`n", [System.Text.UTF8Encoding]::new($false))
 
 $DefaultConfig = @'
 {
   "dockEnabled": true,
   "statusBarEnabled": true,
   "hideSystemTaskbar": true,
+  "reserveBarWorkArea": true,
+  "hideSecondaryTaskbars": false,
   "unifiedBarMode": true,
   "themePreset": "obsidian",
   "bulgeEffect": true,
   "excludeFromCapture": false,
   "winKeyLucentFirst": false,
+  "enableNcmCdpSync": false,
+  "hotkeyLauncher": "alt+space",
+  "hotkeyDock": "win+insert",
+  "hotkeyGlassTuner": "ctrl+shift+g",
   "dockOpacity": 1.0,
   "dockCornerRadius": 24.0,
   "iconSize": 48.0,
@@ -97,7 +124,7 @@ $DefaultConfig = @'
 '@
 [System.IO.File]::WriteAllText((Join-Path $StageDir "config.json"), $DefaultConfig, [System.Text.UTF8Encoding]::new($false))
 
-Write-Host "[4/4] 压缩便携发布包..." -ForegroundColor Cyan
+Write-Host "[5/5] 压缩便携发布包..." -ForegroundColor Cyan
 Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
 
 $ExeSizeKB = [math]::Round((Get-Item $ExePath).Length / 1KB, 1)

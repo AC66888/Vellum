@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <string_view>
 
 namespace lg {
@@ -18,7 +19,10 @@ public:
     virtual void OnDesktopShown() {}
     virtual void OnRunningAppsChanged() {}
     virtual void OnThemeChanged(bool /*isLightTheme*/) {}
+    virtual void OnThemePresetChanged(const std::string& /*preset*/) {}
     virtual void OnDisplayChanged() {}
+    virtual void OnExplorerRestarted() {}
+    virtual void OnSessionPowerChanged(bool /*sessionPaused*/, bool /*onBattery*/) {}
     virtual void OnDeviceLost() {}
     virtual void OnDeviceRestored() {}
     virtual bool OnRenderFrame(float /*dt*/) { return false; }

@@ -37,7 +37,9 @@ public:
     void OnFullscreenChanged(bool isFullscreen) override;
     void OnDesktopShown() override;
     void OnThemeChanged(bool isLightTheme) override;
+    void OnThemePresetChanged(const std::string& preset) override;
     void OnDisplayChanged() override;
+    void OnExplorerRestarted() override;
     void OnDeviceLost() override;
     void OnDeviceRestored() override;
     bool OnRenderFrame(float dt) override;
@@ -65,6 +67,9 @@ private:
     static constexpr UINT_PTR kTimerDuoHoverGuard = 5210;
     static constexpr UINT_PTR kTimerTrayOverflowCleanup = 5211;
     static constexpr UINT_PTR kTimerPreviewGuard = 5212;
+    static constexpr UINT_PTR kTimerAsyncBarRefresh = 5220;
+    static constexpr UINT_PTR kTimerPwaIconRecheck = 5221;
+    static constexpr UINT_PTR kTimerAutoHidePoll = 5222;
 
     static LRESULT CALLBACK GlassBgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK BarHitWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -191,6 +196,7 @@ private:
     D2D1_RECT_F m_mediaPrevLocal{};
     D2D1_RECT_F m_mediaPlayLocal{};
     D2D1_RECT_F m_mediaNextLocal{};
+    D2D1_RECT_F m_metricsPillLocal{};
     D2D1_RECT_F m_volumePillLocal{};
     D2D1_RECT_F m_trayChevronLocal{};
     int m_unifiedHoverZone = 0; // 0=无, 1=搜索, 2=上一首, 3=播放, 4=下一首, 5=音量, 6=托盘^, 7=时钟
@@ -225,9 +231,8 @@ private:
     int m_lastDuoHitW = 0;
     int m_lastDuoHitH = 0;
 
-    // ===== 中岛 Fluent 字体、悬停反馈与 Core Audio + WMI/DDC 亮度就地快捷浮层 =====
-    AudioController m_audio;
-    BrightnessController m_brightness;
+    // ===== 中岛 Fluent 字体、悬停反馈（音频/亮度统一共享 AppContext 全局单例，绝不重复实例化）=====
+    void SyncRealImeState();
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_duoFluentFormat;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_duoLightningFormat;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_badgeFormat;
@@ -265,10 +270,15 @@ private:
     void UpdateFullscreenHooks();
 
     HWND m_duoPopupHwnd = nullptr;
-    int m_duoPopupMode = 0; // 0=关闭, 1=亮度+音量控制浮层, 2=电池信息, 3=UIA 托盘自绘液态玻璃列表
+    int m_duoPopupMode = 0; // 0=关闭, 1=亮度+音量控制浮层, 2=电池信息, 3=UIA 托盘自绘液态玻璃列表, 4=液态玻璃月历浮窗
     int m_duoPopupDragSlider = 0; // 0=无, 1=亮度滑块, 2=音量滑块
     int m_duoPopupW = 0;
     int m_duoPopupH = 0;
+    int m_calYear = 0;
+    int m_calMonth = 0;
+    bool m_autoHideHidden = false;
+    ULONGLONG m_autoHideLeaveMs = 0;
+    void UpdateAutoHideState();
     Microsoft::WRL::ComPtr<IDXGISwapChain1> m_popupSwapChain;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_popupD2d;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_popupTargetBmp;
@@ -360,8 +370,6 @@ private:
     void StartDuoAnimation(bool expand);
     void ShowNativeTrayOverflow();
     static constexpr UINT_PTR kTimerDuoAutoCollapse = 5206;
-    static constexpr UINT_PTR kTimerAsyncBarRefresh = 5207;
-    static constexpr UINT_PTR kTimerPwaIconRecheck = 5208;
     static constexpr UINT kMsgBarSnapshotReady = WM_APP + 220;
     static constexpr UINT kMsgTrayOverflowReady = WM_APP + 221;
     std::shared_ptr<std::atomic<bool>> m_trayOverflowScanInFlight = std::make_shared<std::atomic<bool>>(false);

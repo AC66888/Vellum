@@ -2,23 +2,24 @@
 #include "core/AppPaths.h"
 #include "core/ClickAuditLog.h"
 #include "core/DesktopHelper.h"
+#include "core/HotkeyUtils.h"
 
 #include <psapi.h>
 #include <shlobj.h>
 #include <wtsapi32.h>
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 namespace lg {
 
 namespace {
-constexpr wchar_t kHostClassName[] = L"LiquidGlassHostWindow";
-constexpr int kHotKeyLauncher = 9001;
-constexpr int kHotKeyDock = 9002;
-constexpr int kHotKeyGlassTuner = 9003;
+constexpr wchar_t kHostClassName[] = L"VellumHostWindow";
+constexpr int kHotKeyBaseId = 9001;
 
 std::wstring QueryExeNameLowerByHwnd(HWND hwnd) {
     if (!hwnd) return {};
@@ -39,7 +40,16 @@ std::wstring QueryExeNameLowerByHwnd(HWND hwnd) {
     CloseHandle(hp);
     return out;
 }
+
 } // namespace
+
+bool AppContext::ParseHotkeySpec(const std::string& spec, UINT& outMods, UINT& outVk) {
+    return lg::ParseHotkeySpec(spec, outMods, outVk);
+}
+
+std::wstring AppContext::FormatHotkeyLabel(const std::string& spec) {
+    return lg::FormatHotkeyLabel(spec);
+}
 
 void AppContext::LogStartupMilestone(const char* stage) {
     LARGE_INTEGER now{};
@@ -138,14 +148,21 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
 
     m_config.Load();
     DesktopHelper::InstallTaskbarSafetyHooks();
-    DesktopHelper::SetWorkAreaReserveDip(m_config.Config().reserveBarWorkArea ? 68 : 0);
+    const bool needWorkArea = m_config.Config().reserveBarWorkArea &&
+                              m_config.Config().statusBarEnabled &&
+                              m_config.Config().statusBarAutoHide == 0;
+    DesktopHelper::SetWorkAreaReserveDip(needWorkArea ? 68 : 0);
     DesktopHelper::SetHideSecondaryTaskbars(m_config.Config().hideSecondaryTaskbars);
     WindowPreviewPopup::SetNcmCdpSyncEnabled(m_config.Config().enableNcmCdpSync);
-    // 同步开机自启状态（以系统注册表或配置为准）
+
+    // 同步开机自启状态，并在便携目录移动后自动更新指向当前 exePath
     if (m_config.Config().autoStart != DesktopHelper::IsAutoStartEnabled()) {
         DesktopHelper::SetAutoStartEnabled(m_config.Config().autoStart);
+    } else if (m_config.Config().autoStart) {
+        DesktopHelper::SyncAutoStartExecutablePath();
     }
-    m_isLightTheme = DesktopHelper::IsSystemLightTheme();
+    m_isLightTheme = CurrentThemePalette().isLight;
+    UpdateBatteryState();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -156,11 +173,10 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
         return false;
     }
 
-    // 不可见顶层宿主窗（接收 WM_SETTINGCHANGE / WM_DISPLAYCHANGE / 托盘回调 / VSync 帧消息）
     m_hostHwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         kHostClassName,
-        L"LiquidGlassHost",
+        L"VellumHost",
         WS_POPUP,
         0, 0, 0, 0,
         nullptr,
@@ -180,10 +196,19 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
         m_hostHwnd,
         m_config.Config().onlineLyricsEnabled,
         m_config.Config().enableNcmCdpSync);
+    m_media.SetLyricsWhitelistBrowsers(m_config.Config().lyricsWhitelistBrowsers);
+    m_media.SetLyricsShowTranslation(m_config.Config().lyricsShowTranslation);
+    m_media.SetLyricsOffsetMs(m_config.Config().lyricsOffsetMs);
+
+    // 全局单一共享硬件控制器：彻底消灭多模块各自实例化音频/亮度导致的数值脱节
+    m_audio.Initialize(m_hostHwnd, kMsgAudioNotify);
+    m_brightness.Initialize(m_hostHwnd, kMsgBrightnessNotify);
+
     m_preview.Initialize(*this);
     m_wtsRegistered = WTSRegisterSessionNotification(m_hostHwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
     m_powerNotify = RegisterPowerSettingNotification(m_hostHwnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     m_msgShellHook = RegisterWindowMessageW(L"SHELLHOOK");
+    m_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     m_shellHookRegistered = RegisterShellHookWindow(m_hostHwnd) != FALSE;
 
     if (!m_scheduler.Initialize(m_hostHwnd, kRenderFrameMsg)) {
@@ -192,7 +217,7 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
 
     SystemEventMonitor::Callbacks monCb;
     monCb.onFullscreenChanged = [this](bool isFullscreen) {
-        m_scheduler.SetSuspended(isFullscreen);
+        m_scheduler.SetSuspended(isFullscreen || IsSessionPaused());
         m_hasLastFrameTime = false;
         for (auto& mod : m_modules) {
             mod->OnFullscreenChanged(isFullscreen);
@@ -200,7 +225,8 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
     };
     monCb.onScreenshotOverlayChanged = [this](HWND screenshotHwnd) {
         m_activeScreenshotOverlay = screenshotHwnd;
-        for (const auto& [owner, fn] : m_screenshotYieldHandlers) {
+        auto handlersCopy = m_screenshotYieldHandlers;
+        for (const auto& [owner, fn] : handlersCopy) {
             if (fn) fn(screenshotHwnd);
         }
     };
@@ -235,7 +261,6 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
         if (!m_config.Config().winKeyLucentFirst) {
             return false;
         }
-        // 已打开琉光统一菜单时再按 Win：关闭琉光菜单并放行给原生 Windows 开始菜单（Lucent first, Windows second）
         if (IsLauncherOpen()) {
             if (m_hostHwnd) {
                 PostMessageW(m_hostHwnd, kMsgWinKeyTap, 1, 0);
@@ -248,18 +273,26 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
         return true;
     };
     m_monitor.Initialize(std::move(monCb));
+    m_monitor.SetWinKeyInterceptWanted(m_config.Config().winKeyLucentFirst);
 
     TrayIcon::Callbacks trayCb;
+    trayCb.launcherHotkeyLabel = [this]() {
+        return FormatHotkeyLabel(m_config.Config().hotkeyLauncher);
+    };
     trayCb.onOpenSettings = [this]() { ToggleSettings(); };
     trayCb.onOpenControlCenter = [this]() { ToggleControlCenter(); };
     trayCb.onOpenLauncher = [this]() { ToggleLauncher(); };
+    trayCb.isDockEnabled = [this]() {
+        return m_isDockEnabled ? m_isDockEnabled() : m_config.Config().dockEnabled;
+    };
+    trayCb.onToggleDock = [this]() {
+        if (m_onToggleDockEnabled) m_onToggleDockEnabled();
+    };
     trayCb.isStatusBarEnabled = [this]() {
         return m_isStatusBarEnabled ? m_isStatusBarEnabled() : false;
     };
     trayCb.onToggleStatusBar = [this]() {
-        if (m_onToggleStatusBar) {
-            m_onToggleStatusBar();
-        }
+        if (m_onToggleStatusBar) m_onToggleStatusBar();
     };
     trayCb.isClockWidgetEnabled = [this]() {
         return m_isClockWidgetEnabled ? m_isClockWidgetEnabled() : false;
@@ -267,15 +300,29 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
     trayCb.isMusicWidgetEnabled = [this]() {
         return m_isMusicWidgetEnabled ? m_isMusicWidgetEnabled() : false;
     };
+    trayCb.isLyricWidgetEnabled = [this]() {
+        return m_isLyricWidgetEnabled ? m_isLyricWidgetEnabled() : false;
+    };
+    trayCb.isSysMonitorWidgetEnabled = [this]() {
+        return m_isSysMonitorWidgetEnabled ? m_isSysMonitorWidgetEnabled() : false;
+    };
+    trayCb.isNoteWidgetEnabled = [this]() {
+        return m_isNoteWidgetEnabled ? m_isNoteWidgetEnabled() : false;
+    };
     trayCb.onToggleClockWidget = [this]() {
-        if (m_onToggleClockWidget) {
-            m_onToggleClockWidget();
-        }
+        if (m_onToggleClockWidget) m_onToggleClockWidget();
     };
     trayCb.onToggleMusicWidget = [this]() {
-        if (m_onToggleMusicWidget) {
-            m_onToggleMusicWidget();
-        }
+        if (m_onToggleMusicWidget) m_onToggleMusicWidget();
+    };
+    trayCb.onToggleLyricWidget = [this]() {
+        if (m_onToggleLyricWidget) m_onToggleLyricWidget();
+    };
+    trayCb.onToggleSysMonitorWidget = [this]() {
+        if (m_onToggleSysMonitorWidget) m_onToggleSysMonitorWidget();
+    };
+    trayCb.onToggleNoteWidget = [this]() {
+        if (m_onToggleNoteWidget) m_onToggleNoteWidget();
     };
     trayCb.onToggleDesktopIcons = []() {
         DesktopHelper::ToggleDesktopIcons();
@@ -301,21 +348,17 @@ bool AppContext::Initialize(HINSTANCE hInstance) {
     };
     m_tray.Initialize(m_hostHwnd, std::move(trayCb));
 
-    // 隐藏系统任务栏放到最后异步执行。ShowWindow 作用于 Shell_TrayWnd 时会同步等
-    // explorer 应答，而此时 TaskbarTap 的视觉树回调正挂在同一个 explorer 上，
-    // 两边互等会让进程停在初始化早期（实测内存卡在 10.6MB 不动）。
     if (m_config.Config().hideSystemTaskbar) {
         PostMessageW(m_hostHwnd, kMsgDeferredHideTaskbar, 0, 0);
     }
 
-    // 注册可配置的全局热键并记录冲突状态
     RebindHotKeys();
-
+    // 独立轻保活（仅在已有媒体会话且未暂停时每 3s 校准 SMTC，不依赖 MusicWidget 存活）
+    SetTimer(m_hostHwnd, kTimerMediaKeepAlive, 3000, nullptr);
     return true;
 }
 
 void AppContext::Shutdown() {
-    // 退出前无条件恢复系统任务栏，确保绝不丢失任务栏
     DesktopHelper::RestoreSystemTaskbar();
 
     m_scheduler.Shutdown();
@@ -329,6 +372,8 @@ void AppContext::Shutdown() {
 
     m_icons.Clear();
     m_preview.Shutdown();
+    m_brightness.Shutdown();
+    m_audio.Shutdown();
     m_media.Shutdown();
     m_graphics.Shutdown();
 
@@ -337,6 +382,8 @@ void AppContext::Shutdown() {
         m_powerNotify = nullptr;
     }
     if (m_hostHwnd) {
+        KillTimer(m_hostHwnd, kTimerDeviceRetry);
+        KillTimer(m_hostHwnd, kTimerMediaKeepAlive);
         if (m_shellHookRegistered) {
             DeregisterShellHookWindow(m_hostHwnd);
             m_shellHookRegistered = false;
@@ -345,9 +392,9 @@ void AppContext::Shutdown() {
             WTSUnRegisterSessionNotification(m_hostHwnd);
             m_wtsRegistered = false;
         }
-        UnregisterHotKey(m_hostHwnd, kHotKeyLauncher);
-        UnregisterHotKey(m_hostHwnd, kHotKeyDock);
-        UnregisterHotKey(m_hostHwnd, kHotKeyGlassTuner);
+        for (int i = 0; i < kHotkeySlotCount; ++i) {
+            UnregisterHotKey(m_hostHwnd, kHotKeyBaseId + i);
+        }
         DestroyWindow(m_hostHwnd);
         m_hostHwnd = nullptr;
     }
@@ -368,11 +415,23 @@ void AppContext::SetWidgetTrayHandlers(
     std::function<bool()> isClockEnabled,
     std::function<bool()> isMusicEnabled,
     std::function<void()> onToggleClock,
-    std::function<void()> onToggleMusic) {
+    std::function<void()> onToggleMusic,
+    std::function<bool()> isLyricEnabled,
+    std::function<void()> onToggleLyric,
+    std::function<bool()> isSysMonEnabled,
+    std::function<void()> onToggleSysMon,
+    std::function<bool()> isNoteEnabled,
+    std::function<void()> onToggleNote) {
     m_isClockWidgetEnabled = std::move(isClockEnabled);
     m_isMusicWidgetEnabled = std::move(isMusicEnabled);
     m_onToggleClockWidget = std::move(onToggleClock);
     m_onToggleMusicWidget = std::move(onToggleMusic);
+    m_isLyricWidgetEnabled = std::move(isLyricEnabled);
+    m_onToggleLyricWidget = std::move(onToggleLyric);
+    m_isSysMonitorWidgetEnabled = std::move(isSysMonEnabled);
+    m_onToggleSysMonitorWidget = std::move(onToggleSysMon);
+    m_isNoteWidgetEnabled = std::move(isNoteEnabled);
+    m_onToggleNoteWidget = std::move(onToggleNote);
 }
 
 void AppContext::SetStatusBarTrayHandlers(
@@ -380,6 +439,13 @@ void AppContext::SetStatusBarTrayHandlers(
     std::function<void()> onToggleStatusBar) {
     m_isStatusBarEnabled = std::move(isStatusBarEnabled);
     m_onToggleStatusBar = std::move(onToggleStatusBar);
+}
+
+void AppContext::SetDockTrayHandlers(
+    std::function<bool()> isDockEnabled,
+    std::function<void()> onToggleDockEnabled) {
+    m_isDockEnabled = std::move(isDockEnabled);
+    m_onToggleDockEnabled = std::move(onToggleDockEnabled);
 }
 
 void AppContext::SetQuickPanelHandlers(
@@ -392,21 +458,15 @@ void AppContext::SetQuickPanelHandlers(
 }
 
 void AppContext::ToggleControlCenter() {
-    if (m_onToggleControlCenter) {
-        m_onToggleControlCenter();
-    }
+    if (m_onToggleControlCenter) m_onToggleControlCenter();
 }
 
 void AppContext::ToggleLauncher() {
-    if (m_onToggleLauncher) {
-        m_onToggleLauncher();
-    }
+    if (m_onToggleLauncher) m_onToggleLauncher();
 }
 
 void AppContext::ToggleSettings() {
-    if (m_onToggleSettings) {
-        m_onToggleSettings();
-    }
+    if (m_onToggleSettings) m_onToggleSettings();
 }
 
 void AppContext::SetDockSummonHandler(std::function<void()> onToggleDock) {
@@ -420,6 +480,26 @@ void AppContext::SetDockEnabledHandler(std::function<void(bool)> onSetDockEnable
 void AppContext::SetLauncherStateHandlers(std::function<bool()> isOpen, std::function<void()> closeNow) {
     m_isLauncherOpen = std::move(isOpen);
     m_closeLauncherNow = std::move(closeNow);
+}
+
+void AppContext::SetGlassTunerHandlers(
+    std::function<void()> onToggleGlassTuner,
+    std::function<void()> onDisplayChanged,
+    std::function<void()> onDeviceLost) {
+    m_onToggleGlassTuner = std::move(onToggleGlassTuner);
+    m_onGlassTunerDisplayChanged = std::move(onDisplayChanged);
+    m_onGlassTunerDeviceLost = std::move(onDeviceLost);
+}
+
+void AppContext::SetGlassTunerHandler(std::function<void()> onToggleGlassTuner) {
+    m_onToggleGlassTuner = std::move(onToggleGlassTuner);
+}
+
+void AppContext::SetLyricsHotkeyHandlers(
+    std::function<void()> onToggleLyrics,
+    std::function<void(int deltaMs)> onAdjustOffset) {
+    m_onToggleLyricsHotkey = std::move(onToggleLyrics);
+    m_onAdjustLyricsOffset = std::move(onAdjustOffset);
 }
 
 bool AppContext::IsLauncherOpen() const {
@@ -437,8 +517,10 @@ void AppContext::SetThemePreset(const std::string& preset) {
     m_config.Config().themePreset = preset;
     m_config.Save();
     const ThemePalette pal = CurrentThemePalette();
+    m_isLightTheme = pal.isLight;
     for (auto& mod : m_modules) {
         mod->OnThemeChanged(pal.isLight);
+        mod->OnThemePresetChanged(preset);
     }
     RequestFrame();
 }
@@ -449,10 +531,7 @@ void AppContext::SetUnifiedBarMode(bool enabled) {
     }
     m_config.Config().unifiedBarMode = enabled;
     m_config.Save();
-    for (auto& mod : m_modules) {
-        mod->OnDisplayChanged();
-    }
-    RequestFrame();
+    NotifyDisplayGeometryChanged();
 }
 
 void AppContext::SetBulgeEffect(bool enabled) {
@@ -470,10 +549,11 @@ void AppContext::SetExcludeFromCapture(bool excluded) {
     }
     m_config.Config().excludeFromCapture = excluded;
     m_config.Save();
-    for (auto& mod : m_modules) {
-        mod->OnDisplayChanged();
+    m_preview.OnDisplayChanged();
+    if (m_onGlassTunerDisplayChanged) {
+        m_onGlassTunerDisplayChanged();
     }
-    RequestFrame();
+    NotifyDisplayGeometryChanged();
 }
 
 void AppContext::SetWinKeyLucentFirst(bool enabled) {
@@ -482,6 +562,7 @@ void AppContext::SetWinKeyLucentFirst(bool enabled) {
     }
     m_config.Config().winKeyLucentFirst = enabled;
     m_config.Save();
+    m_monitor.SetWinKeyInterceptWanted(enabled);
 }
 
 void AppContext::SetReserveBarWorkArea(bool enabled) {
@@ -490,11 +571,9 @@ void AppContext::SetReserveBarWorkArea(bool enabled) {
     }
     m_config.Config().reserveBarWorkArea = enabled;
     m_config.Save();
-    DesktopHelper::SetWorkAreaReserveDip(enabled ? 68 : 0);
-    for (auto& mod : m_modules) {
-        mod->OnDisplayChanged();
-    }
-    RequestFrame();
+    const bool need = enabled && m_config.Config().statusBarEnabled && m_config.Config().statusBarAutoHide == 0;
+    DesktopHelper::SetWorkAreaReserveDip(need ? 68 : 0);
+    NotifyDisplayGeometryChanged();
 }
 
 void AppContext::SetHideSecondaryTaskbars(bool enabled) {
@@ -517,75 +596,64 @@ void AppContext::SetNcmCdpSyncEnabled(bool enabled) {
 }
 
 void AppContext::SetHotkeyPreset(int slot, const std::string& preset) {
-    if (slot == 0) {
-        m_config.Config().hotkeyLauncher = preset;
-    } else if (slot == 1) {
-        m_config.Config().hotkeyDock = preset;
-    } else if (slot == 2) {
-        m_config.Config().hotkeyGlassTuner = preset;
-    } else {
-        return;
+    auto& cfg = m_config.Config();
+    switch (slot) {
+    case 0: cfg.hotkeyLauncher = preset; break;
+    case 1: cfg.hotkeyDock = preset; break;
+    case 2: cfg.hotkeyGlassTuner = preset; break;
+    case 3: cfg.hotkeyControlCenter = preset; break;
+    case 4: cfg.hotkeySettings = preset; break;
+    case 5: cfg.hotkeyLyricsToggle = preset; break;
+    case 6: cfg.hotkeyLyricsOffsetMinus = preset; break;
+    case 7: cfg.hotkeyLyricsOffsetPlus = preset; break;
+    default: return;
     }
     m_config.Save();
     RebindHotKeys();
 }
 
+std::string AppContext::HotkeySpec(int slot) const {
+    const auto& cfg = m_config.Config();
+    switch (slot) {
+    case 0: return cfg.hotkeyLauncher;
+    case 1: return cfg.hotkeyDock;
+    case 2: return cfg.hotkeyGlassTuner;
+    case 3: return cfg.hotkeyControlCenter;
+    case 4: return cfg.hotkeySettings;
+    case 5: return cfg.hotkeyLyricsToggle;
+    case 6: return cfg.hotkeyLyricsOffsetMinus;
+    case 7: return cfg.hotkeyLyricsOffsetPlus;
+    default: return "off";
+    }
+}
+
 int AppContext::HotkeyStatus(int slot) const {
-    if (slot < 0 || slot >= 3) {
+    if (slot < 0 || slot >= kHotkeySlotCount) {
         return 0;
     }
-    return m_hotkeyStatus[slot];
+    return m_hotkeyStatus[static_cast<size_t>(slot)];
 }
 
 void AppContext::RebindHotKeys() {
     if (!m_hostHwnd) {
         return;
     }
-    UnregisterHotKey(m_hostHwnd, kHotKeyLauncher);
-    UnregisterHotKey(m_hostHwnd, kHotKeyDock);
-    UnregisterHotKey(m_hostHwnd, kHotKeyGlassTuner);
-
-    auto bindOne = [this](int slot, int id, const std::string& preset) {
-        if (preset.empty() || preset == "off") {
-            m_hotkeyStatus[slot] = 0;
-            return;
-        }
-        UINT mods = MOD_NOREPEAT;
+    for (int i = 0; i < kHotkeySlotCount; ++i) {
+        UnregisterHotKey(m_hostHwnd, kHotKeyBaseId + i);
+        const std::string spec = HotkeySpec(i);
+        UINT mods = 0;
         UINT vk = 0;
-        if (preset == "alt+space") {
-            mods |= MOD_ALT;
-            vk = VK_SPACE;
-        } else if (preset == "ctrl+space") {
-            mods |= MOD_CONTROL;
-            vk = VK_SPACE;
-        } else if (preset == "win+shift+space") {
-            mods |= MOD_WIN | MOD_SHIFT;
-            vk = VK_SPACE;
-        } else if (preset == "win+insert") {
-            mods |= MOD_WIN;
-            vk = VK_INSERT;
-        } else if (preset == "alt+d") {
-            mods |= MOD_ALT;
-            vk = 'D';
-        } else if (preset == "ctrl+shift+g") {
-            mods |= MOD_CONTROL | MOD_SHIFT;
-            vk = 'G';
-        } else {
-            m_hotkeyStatus[slot] = 0;
-            return;
+        if (!ParseHotkeySpec(spec, mods, vk)) {
+            m_hotkeyStatus[static_cast<size_t>(i)] = 0;
+            continue;
         }
-        const BOOL ok = RegisterHotKey(m_hostHwnd, id, mods, vk);
-        m_hotkeyStatus[slot] = ok ? 1 : 2;
+        const BOOL ok = RegisterHotKey(m_hostHwnd, kHotKeyBaseId + i, mods, vk);
+        m_hotkeyStatus[static_cast<size_t>(i)] = ok ? 1 : 2;
         if (!ok) {
-            ClickAuditLog::Instance().Log("HOTKEY", "RegisterHotKey conflict slot=%d preset=%s err=%lu",
-                                          slot, preset.c_str(), static_cast<unsigned long>(GetLastError()));
+            ClickAuditLog::Instance().Log("HOTKEY", "RegisterHotKey conflict slot=%d spec=%s err=%lu",
+                                          i, spec.c_str(), static_cast<unsigned long>(GetLastError()));
         }
-    };
-
-    const auto& cfg = m_config.Config();
-    bindOne(0, kHotKeyLauncher, cfg.hotkeyLauncher);
-    bindOne(1, kHotKeyDock, cfg.hotkeyDock);
-    bindOne(2, kHotKeyGlassTuner, cfg.hotkeyGlassTuner);
+    }
 }
 
 void AppContext::ApplyCaptureAffinity(HWND hwnd) const {
@@ -594,10 +662,6 @@ void AppContext::ApplyCaptureAffinity(HWND hwnd) const {
     }
     const DWORD aff = m_config.Config().excludeFromCapture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE;
     SetWindowDisplayAffinity(hwnd, aff);
-}
-
-void AppContext::SetGlassTunerHandler(std::function<void()> onToggleGlassTuner) {
-    m_onToggleGlassTuner = std::move(onToggleGlassTuner);
 }
 
 void AppContext::SetDockExternalDragHandlers(
@@ -614,9 +678,7 @@ bool AppContext::NotifyDockExternalDragMove(POINT screenPt) {
 }
 
 void AppContext::NotifyDockExternalDragLeave() {
-    if (m_onDockExtDragLeave) {
-        m_onDockExtDragLeave();
-    }
+    if (m_onDockExtDragLeave) m_onDockExtDragLeave();
 }
 
 bool AppContext::NotifyDockExternalDragDrop(
@@ -662,25 +724,24 @@ void AppContext::UnregisterScreenshotYieldHandler(void* owner) {
 }
 
 void AppContext::ToggleDock() {
-    if (m_onToggleDock) {
-        m_onToggleDock();
-    }
+    if (m_onToggleDock) m_onToggleDock();
 }
 
 void AppContext::SetSystemTaskbarHidden(bool hidden) {
     m_config.Config().hideSystemTaskbar = hidden;
     DesktopHelper::SetSystemTaskbarHidden(hidden);
     m_config.Save();
-    for (auto& mod : m_modules) {
-        mod->OnDisplayChanged();
-    }
-    RequestFrame();
+    NotifyDisplayGeometryChanged();
 }
 
 void AppContext::ForceRestoreSystemTaskbar() {
     m_config.Config().hideSystemTaskbar = false;
     DesktopHelper::RestoreSystemTaskbar();
     m_config.Save();
+    NotifyDisplayGeometryChanged();
+}
+
+void AppContext::NotifyDisplayGeometryChanged() {
     for (auto& mod : m_modules) {
         mod->OnDisplayChanged();
     }
@@ -688,6 +749,7 @@ void AppContext::ForceRestoreSystemTaskbar() {
 }
 
 void AppContext::RequestFrame() {
+    m_frameRequestedDuringDispatch = true;
     if (m_scheduler.CurrentState() == VSyncScheduler::State::Idle) {
         m_hasLastFrameTime = false;
     }
@@ -700,18 +762,58 @@ void AppContext::TrimProcessMemory() {
 }
 
 void AppContext::HandleDeviceLost() {
+    if (m_recoveringDeviceLost) {
+        return;
+    }
+    m_recoveringDeviceLost = true;
+    if (m_onGlassTunerDeviceLost) {
+        m_onGlassTunerDeviceLost();
+    }
     for (auto& mod : m_modules) {
         mod->OnDeviceLost();
     }
     m_icons.Clear();
     m_preview.OnDeviceLost();
     m_media.OnDeviceLost();
+    m_deviceRetryCount = 0;
+    AttemptDeviceRecreate();
+}
+
+void AppContext::AttemptDeviceRecreate() {
     if (m_graphics.Recreate()) {
+        if (m_hostHwnd) {
+            KillTimer(m_hostHwnd, kTimerDeviceRetry);
+        }
         m_media.OnDeviceRestored();
         m_preview.OnDeviceRestored();
         for (auto& mod : m_modules) {
             mod->OnDeviceRestored();
         }
+        m_recoveringDeviceLost = false;
+        m_deviceRetryCount = 0;
+        RequestFrame();
+    } else if (m_hostHwnd && m_deviceRetryCount < 6) {
+        ++m_deviceRetryCount;
+        SetTimer(m_hostHwnd, kTimerDeviceRetry, 500, nullptr);
+    } else {
+        m_recoveringDeviceLost = false;
+    }
+}
+
+void AppContext::UpdateBatteryState() {
+    SYSTEM_POWER_STATUS sps{};
+    if (GetSystemPowerStatus(&sps)) {
+        m_onBattery = (sps.ACLineStatus == 0) || (sps.SystemStatusFlag != 0);
+    }
+}
+
+void AppContext::BroadcastSessionPowerState() {
+    const bool paused = IsSessionPaused();
+    m_scheduler.SetSuspended(paused || m_monitor.IsFullscreen());
+    for (auto& mod : m_modules) {
+        mod->OnSessionPowerChanged(paused, m_onBattery);
+    }
+    if (!paused && !m_monitor.IsFullscreen()) {
         RequestFrame();
     }
 }
@@ -745,44 +847,95 @@ LRESULT AppContext::HandleHostMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         m_media.OnHostMessage();
         return 0;
 
+    case kMsgAudioNotify:
+        m_audio.HandleHostNotify(wParam);
+        return 0;
+
+    case kMsgBrightnessNotify:
+        m_brightness.HandleHostNotify();
+        return 0;
+
     case kMsgDeferredHideTaskbar:
-        // 后台线程异步隐藏系统任务栏并调整工作区，主 UI 线程 0ms 返回，彻底杜绝启动卡死
         DesktopHelper::HideSystemTaskbarAsync(m_hostHwnd, kMsgDeferredHideTaskbarDone);
         return 0;
 
     case kMsgDeferredHideTaskbarDone:
         DesktopHelper::EnsureTaskbarHookInstalled();
-        for (auto& mod : m_modules) {
-            mod->OnDisplayChanged();
-        }
-        RequestFrame();
+        NotifyDisplayGeometryChanged();
         return 0;
 
     case kMsgWinKeyTap:
         if (wParam == 1) {
-            if (m_closeLauncherNow) {
-                m_closeLauncherNow();
-            }
+            if (m_closeLauncherNow) m_closeLauncherNow();
         } else {
             ToggleLauncher();
         }
         return 0;
 
+    case WM_TIMER:
+        if (wParam == kTimerDeviceRetry) {
+            KillTimer(m_hostHwnd, kTimerDeviceRetry);
+            AttemptDeviceRecreate();
+            return 0;
+        }
+        if (wParam == kTimerMediaKeepAlive) {
+            if (!IsSessionPaused() && !m_monitor.IsFullscreen() && m_media.State().hasSession) {
+                m_media.PollSessionState();
+            }
+            return 0;
+        }
+        return 0;
+
     case WM_WTSSESSION_CHANGE:
+        if (wParam == WTS_SESSION_LOCK) {
+            m_sessionLocked = true;
+            BroadcastSessionPowerState();
+        } else if (wParam == WTS_SESSION_UNLOCK) {
+            m_sessionLocked = false;
+            if (m_config.Config().hideSystemTaskbar) {
+                DesktopHelper::SyncWorkAreaForHiddenTaskbar();
+            }
+            BroadcastSessionPowerState();
+        }
         return 0;
 
     case WM_POWERBROADCAST:
+        if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
+            const auto* setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
+            if (setting->PowerSetting == GUID_CONSOLE_DISPLAY_STATE && setting->DataLength >= sizeof(DWORD)) {
+                const DWORD st = *reinterpret_cast<const DWORD*>(setting->Data);
+                m_displayOff = (st == 0);
+                BroadcastSessionPowerState();
+            }
+        } else if (wParam == PBT_APMPOWERSTATUSCHANGE) {
+            UpdateBatteryState();
+            BroadcastSessionPowerState();
+        } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+            m_displayOff = false;
+            UpdateBatteryState();
+            m_brightness.RefreshDisplaysAsync();
+            if (m_config.Config().hideSystemTaskbar) {
+                DesktopHelper::OnExplorerRestarted();
+            }
+            BroadcastSessionPowerState();
+        }
         return TRUE;
 
-    case WM_HOTKEY:
-        if (static_cast<int>(wParam) == kHotKeyLauncher) {
-            ToggleLauncher();
-        } else if (static_cast<int>(wParam) == kHotKeyDock) {
-            ToggleDock();
-        } else if (static_cast<int>(wParam) == kHotKeyGlassTuner && m_onToggleGlassTuner) {
-            m_onToggleGlassTuner();
+    case WM_HOTKEY: {
+        const int slot = static_cast<int>(wParam) - kHotKeyBaseId;
+        switch (slot) {
+        case 0: ToggleLauncher(); break;
+        case 1: ToggleDock(); break;
+        case 2: if (m_onToggleGlassTuner) m_onToggleGlassTuner(); break;
+        case 3: ToggleControlCenter(); break;
+        case 4: ToggleSettings(); break;
+        case 5: if (m_onToggleLyricsHotkey) m_onToggleLyricsHotkey(); break;
+        case 6: if (m_onAdjustLyricsOffset) m_onAdjustLyricsOffset(-200); break;
+        case 7: if (m_onAdjustLyricsOffset) m_onAdjustLyricsOffset(200); break;
+        default: break;
         }
         return 0;
+    }
 
     case kRenderFrameMsg:
         ProcessRenderFrame();
@@ -793,21 +946,8 @@ LRESULT AppContext::HandleHostMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             m_graphics.RefreshBlurredWallpaper();
             RequestFrame();
         }
-        // 任务栏高度/位置变化、自动隐藏开关、任务栏移到别的屏幕边界时，
-        // 工作区会变。不重算就会出现 Dock 被任务栏盖住、贴边悬空或干脆看不见。
         if (wParam == SPI_SETWORKAREA) {
-            for (auto& mod : m_modules) {
-                mod->OnDisplayChanged();
-            }
-            RequestFrame();
-        }
-        bool nowLight = DesktopHelper::IsSystemLightTheme();
-        if (nowLight != m_isLightTheme) {
-            m_isLightTheme = nowLight;
-            for (auto& mod : m_modules) {
-                mod->OnThemeChanged(m_isLightTheme);
-            }
-            RequestFrame();
+            NotifyDisplayGeometryChanged();
         }
         return 0;
     }
@@ -823,19 +963,35 @@ LRESULT AppContext::HandleHostMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_DISPLAYCHANGE:
+        DesktopHelper::SyncSecondaryTaskbarsOnDisplayChange();
         DesktopHelper::SyncWorkAreaForHiddenTaskbar();
+        m_brightness.RefreshDisplaysAsync();
         m_graphics.RefreshBlurredWallpaper();
-        for (auto& mod : m_modules) {
-            mod->OnDisplayChanged();
+        m_preview.OnDisplayChanged();
+        if (m_onGlassTunerDisplayChanged) {
+            m_onGlassTunerDisplayChanged();
         }
-        RequestFrame();
+        NotifyDisplayGeometryChanged();
         return 0;
 
     default:
+        // Explorer 重启自愈：恢复托盘图标、重注册 ShellHook、重绑隐藏任务栏钩子并通知所有模块
+        if (m_msgTaskbarCreated != 0 && msg == m_msgTaskbarCreated) {
+            m_tray.RestoreAfterExplorerRestart();
+            if (m_shellHookRegistered) {
+                DeregisterShellHookWindow(m_hostHwnd);
+            }
+            m_shellHookRegistered = RegisterShellHookWindow(m_hostHwnd) != FALSE;
+            DesktopHelper::OnExplorerRestarted();
+            for (auto& mod : m_modules) {
+                mod->OnExplorerRestarted();
+            }
+            RequestFrame();
+            return 0;
+        }
         if (m_msgShellHook != 0 && msg == m_msgShellHook) {
             const UINT ev = static_cast<UINT>(wParam);
             HWND target = reinterpret_cast<HWND>(lParam);
-            // HSHELL_FLASH (0x8006) / HSHELL_REDRAW | 0x8000 -> 后台窗口新消息闪烁提醒
             if (ev == HSHELL_FLASH || ev == (HSHELL_REDRAW | 0x8000)) {
                 MarkHwndFlashing(target);
             } else if (ev == HSHELL_WINDOWACTIVATED || ev == HSHELL_RUDEAPPACTIVATED) {
@@ -860,6 +1016,7 @@ LRESULT AppContext::HandleHostMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
 void AppContext::ProcessRenderFrame() {
     m_scheduler.NotifyFrameHandled();
+    m_frameRequestedDuringDispatch = false;
 
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
@@ -886,7 +1043,7 @@ void AppContext::ProcessRenderFrame() {
         }
     }
 
-    if (!anyStillAnimating) {
+    if (!anyStillAnimating && !m_frameRequestedDuringDispatch) {
         m_scheduler.StopAnimating();
         m_hasLastFrameTime = false;
     }

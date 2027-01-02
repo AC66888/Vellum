@@ -7,20 +7,18 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Media.Control.h>
 
+#include "core/LrcParser.h"
+
 namespace lg {
 
 class GraphicsDevice;
-
-struct LyricLine {
-    double timeSec = 0.0;
-    std::wstring text;
-};
 
 struct MediaState {
     std::wstring title = L"未在播放媒体";
@@ -56,6 +54,18 @@ public:
     bool IsOnlineLyricsEnabled() const { return m_onlineLyricsEnabled; }
     void SetNcmCdpSyncEnabled(bool enabled);
     bool IsNcmCdpSyncEnabled() const { return m_enableNcmCdpSync; }
+    void SetLyricsWhitelistBrowsers(bool enabled);
+    bool IsLyricsWhitelistBrowsers() const { return m_lyricsWhitelistBrowsers; }
+    void SetLyricsShowTranslation(bool enabled);
+    bool IsLyricsShowTranslation() const { return m_lyricsShowTranslation; }
+    void SetLyricsOffsetMs(int offsetMs);
+    int LyricsOffsetMs() const { return m_lyricsOffsetMs; }
+    int ClearLyricsCache();
+    void ForceRefetchLyrics();
+
+    // 公开静态解析器供单元测试与模块调用（支持 [offset:ms]、增强逐字清洗及双语合并）
+    static std::vector<LyricLine> ParseLrc(const std::string& lrcUtf8);
+    static void MergeTranslationLrc(std::vector<LyricLine>& baseLyrics, const std::string& tlyricUtf8);
 
     void OnHostMessage();
     void OnDeviceLost();
@@ -81,7 +91,8 @@ public:
         std::wstring& outCurr,
         std::wstring& outNext,
         int& outCurrIndex,
-        double& outLineProgress) const;
+        double& outLineProgress,
+        std::wstring* outCurrTranslation = nullptr) const;
     // 返回 5 行级联歌词：[curr-2, curr-1, curr, curr+1, curr+2] 及本句扫光进度
     bool GetLyricStage5(
         double posSec,
@@ -96,7 +107,10 @@ public:
     void PollSessionState();
     int SessionCount() const;
     void CycleNextSession();
+    void UnlockPinnedSession();
+    bool IsSessionPinned() const { return !m_pinnedAppId.empty(); }
     std::wstring CurrentSourceLabel() const;
+    bool ActivateCurrentPlayerWindow();
 
 private:
     struct Bridge;
@@ -119,8 +133,8 @@ private:
         UINT& outH,
         D2D1_COLOR_F& outAccent,
         bool& outHasAccent);
-    void FetchLyricsAsync(const std::wstring& title, const std::wstring& artist);
-    static std::vector<LyricLine> ParseLrc(const std::string& lrcUtf8);
+    void FetchLyricsAsync(const std::wstring& title, const std::wstring& artist, bool bypassCache = false);
+    void StopNcmCdpSyncThread();
     void NotifyListeners();
 
     GraphicsDevice* m_graphics = nullptr;
@@ -129,6 +143,12 @@ private:
     LARGE_INTEGER m_qpcFreq{};
     bool m_onlineLyricsEnabled = true;
     bool m_enableNcmCdpSync = false;
+    bool m_lyricsWhitelistBrowsers = false;
+    bool m_lyricsShowTranslation = true;
+    int m_lyricsOffsetMs = 0;
+    double m_playbackRate = 1.0;
+    uint64_t m_lyricFetchGen = 0;
+    std::thread m_cdpThread;
 
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_decodeContext;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_coverBitmap;

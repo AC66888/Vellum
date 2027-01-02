@@ -11,6 +11,7 @@ public:
     static bool ToggleDesktopIcons();
 
     static bool IsAutoStartEnabled();
+    static void SyncAutoStartExecutablePath();
     static bool SetAutoStartEnabled(bool enable);
 
     static bool IsSystemLightTheme();
@@ -21,6 +22,8 @@ public:
     static void SetSystemTaskbarHidden(bool hide);
     static void HideSystemTaskbarAsync(HWND notifyHwnd, UINT notifyMsg);
     static void EnsureTaskbarHookInstalled();
+    static void OnExplorerRestarted();
+    static void SyncSecondaryTaskbarsOnDisplayChange();
     static void RestoreSystemTaskbar();
     static void ForceRestoreAllTaskbarsAndWorkArea(const RECT* explicitWorkArea = nullptr);
     static void SyncWorkAreaForHiddenTaskbar();

@@ -29,6 +29,7 @@ public:
     void OnDesktopShown() override;
     void OnRunningAppsChanged() override;
     void OnThemeChanged(bool isLightTheme) override;
+    void OnThemePresetChanged(const std::string& preset) override;
     void OnDisplayChanged() override;
     void OnDeviceLost() override;
     void OnDeviceRestored() override;
@@ -36,7 +37,8 @@ public:
 
     bool IsEnabled() const;
     void SetEnabled(bool enabled);
-    void ApplyAppearanceConfig();
+    void ApplyAppearanceConfig(bool saveConfig = true);
+    void RebuildItems();
 
 private:
     struct RunningUnpinnedApp {
@@ -49,7 +51,6 @@ private:
         bool isDedicatedPwa = false;
     };
 
-    void RebuildItems();
     void RefreshRunningIndicators();
     void ApplyPendingRunningIndicators();
     void RefreshRecycleBinState();

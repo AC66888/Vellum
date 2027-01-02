@@ -310,12 +310,24 @@ void StatusBarModule::DrawUnifiedSegments() {
         drawMediaBtn(m_mediaPlayLocal, 3, true);
         drawMediaBtn(m_mediaNextLocal, 4, false);
     }
+    // 2.5 可选实时系统性能迷你胶囊（CPU / RAM）
+    if (m_metricsPillLocal.right > m_metricsPillLocal.left + 40.0f) {
+        const float r = (m_metricsPillLocal.bottom - m_metricsPillLocal.top) * 0.5f;
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(m_metricsPillLocal, r, r);
+        if (pillBg) m_d2dContext->FillRoundedRectangle(rr, pillBg.Get());
+        if (pillStroke) m_d2dContext->DrawRoundedRectangle(rr, pillStroke.Get(), 0.85f);
+        if (m_unifiedSubFmt && priBr) {
+            wchar_t mbuf[48]{};
+            swprintf_s(mbuf, L"CPU %d%% · RAM %d%%", m_cpuPercent, m_ramPercent);
+            m_unifiedSubFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_d2dContext->DrawTextW(mbuf, static_cast<UINT32>(wcslen(mbuf)), m_unifiedSubFmt.Get(), m_metricsPillLocal, priBr.Get());
+            m_unifiedSubFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+    }
 }
 
-// 左岛宽度：唯一尺寸源，与 DrawBarItems 的排布完全同源
+// 左岛宽度：唯一尺寸源，与 DrawBarItems 的排布完全同源（加入窄屏/多应用安全上限防压盖 Duo）
 float StatusBarModule::LeftIslandWidthDip() const {
-    // 只数左侧项：右岛那几项由 DrawTrayMorph 接管，不占左岛空间。
-    // 用总项数算宽度会让左岛变宽、图标被推到右边，就是截图里那个偏挤。
     size_t n = 0;
     for (const auto& it : m_barItems) {
         if (!it.onRightSide) {
@@ -326,8 +338,13 @@ float StatusBarModule::LeftIslandWidthDip() const {
         return 28.0f;
     }
     const float block = static_cast<float>(n) * m_barItemSizeDip
-                      + static_cast<float>(n - 1) * 8.0f;   // 与 DrawBarItems 的 kGap 一致
-    return 14.0f + block + 14.0f;
+                      + static_cast<float>(n - 1) * 8.0f;
+    float desired = 14.0f + block + 14.0f;
+    const float screenWDip = (m_monitorRect.right > m_monitorRect.left && m_dpiScale > 0.1f)
+        ? (static_cast<float>(m_monitorRect.right - m_monitorRect.left) / m_dpiScale)
+        : 1600.0f;
+    const float maxAllowed = std::max(260.0f, screenWDip - m_duoW - 140.0f);
+    return std::min(desired, maxAllowed);
 }
 
 void StatusBarModule::StartDuoAnimation(bool expand) {
@@ -885,15 +902,19 @@ void StatusBarModule::DrawTrayMorph(float /*t*/) {
     const float exWifi    = slotCenter(4);
     const float exBattery = slotCenter(5);
 
+    const ThemePalette palMorph = m_ctx->CurrentThemePalette();
     auto lerp = [](float a, float b, float k) { return a + (b - a) * k; };
     auto strokeBrush = [&](float a) -> ComPtr<ID2D1SolidColorBrush> {
         ComPtr<ID2D1SolidColorBrush> b;
-        m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, std::clamp(a, 0.0f, 1.0f)), &b);
+        D2D1_COLOR_F c = palMorph.textPrimary;
+        c.a = std::clamp(c.a * a, 0.0f, 1.0f);
+        m_d2dContext->CreateSolidColorBrush(c, &b);
         return b;
     };
     auto shadowBrush = [&](float a) -> ComPtr<ID2D1SolidColorBrush> {
         ComPtr<ID2D1SolidColorBrush> b;
-        m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, std::clamp(a, 0.0f, 1.0f)), &b);
+        const float shA = palMorph.isLight ? (a * 0.14f) : a;
+        m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, std::clamp(shA, 0.0f, 1.0f)), &b);
         return b;
     };
     // 逆时针（CCW）圆弧绘制：aStartDeg 逆时针扫向 aEndDeg（要求 aEndDeg <= aStartDeg）
@@ -1065,8 +1086,9 @@ void StatusBarModule::DrawTrayMorph(float /*t*/) {
     {
         const float baseY = cy + 5.0f;
         const float slotXs[4] = { exTray, exIme, exBright, exVolume };
-        const wchar_t volGlyph = m_audio.IsMuted() ? L'\uE74F'
-            : (m_audio.Volume() <= 0.01f ? L'\uE992' : (m_audio.Volume() <= 0.33f ? L'\uE993' : (m_audio.Volume() <= 0.66f ? L'\uE994' : L'\uE995')));
+        auto& audio = m_ctx->Audio();
+        const wchar_t volGlyph = audio.IsMuted() ? L'\uE74F'
+            : (audio.Volume() <= 0.01f ? L'\uE992' : (audio.Volume() <= 0.33f ? L'\uE993' : (audio.Volume() <= 0.66f ? L'\uE994' : L'\uE995')));
 
         for (int i = 0; i < 4; ++i) {
             // 从右到左错峰 25ms（25 / 1400 ≈ 0.01786）：i=3 先动，i=0 最后
@@ -1155,12 +1177,9 @@ void StatusBarModule::DrawTrayMorph(float /*t*/) {
             if (tb) m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(tip, 0.8f, 0.8f), tb.Get());
 
             SYSTEM_POWER_STATUS ps{};
-            int pct = 85;
-            bool charging = false;
-            if (GetSystemPowerStatus(&ps) && ps.BatteryLifePercent != 255) {
-                pct = std::clamp(static_cast<int>(ps.BatteryLifePercent), 0, 100);
-                charging = (ps.ACLineStatus == 1) || ((ps.BatteryFlag & 8) != 0);
-            }
+            const bool hasBat = GetSystemPowerStatus(&ps) && (ps.BatteryFlag & 128) == 0 && ps.BatteryLifePercent != 255;
+            int pct = hasBat ? std::clamp(static_cast<int>(ps.BatteryLifePercent), 0, 100) : 100;
+            bool charging = !hasBat || (ps.ACLineStatus == 1) || ((ps.BatteryFlag & 8) != 0);
             if (pct > 0 && bw > 9.0f) {
                 const float inset = 2.05f;
                 const float innerMaxW = std::max(0.0f, (body.right - body.left) - inset * 2.0f);
@@ -1229,8 +1248,6 @@ void StatusBarModule::DrawBarItems() {
     using Microsoft::WRL::ComPtr;
     const float pillH = m_leftPillLocal.bottom - m_leftPillLocal.top;
     const float iconSize = m_barItemSizeDip;   // 唯一尺寸源
-    // gap 已改为局部 kGap = 8.0f（见下方左岛排布）
-    const float y = m_leftPillLocal.top + (pillH - iconSize) * 0.5f;
 
     // ===== 左岛：按岛中心反推起点，左右留白恒等、间距完全均匀 =====
     std::vector<int> leftIdx;
@@ -1245,14 +1262,24 @@ void StatusBarModule::DrawBarItems() {
     constexpr float kPadX = 14.0f;
     constexpr float kGap = 8.0f;
     const int nLeft = static_cast<int>(leftIdx.size());
-    const float contentW = static_cast<float>(nLeft) * iconSize
-                         + static_cast<float>(std::max(0, nLeft - 1)) * kGap;
+    const float availW = std::max(40.0f, (m_leftPillLocal.right - m_leftPillLocal.left) - kPadX * 2.0f);
+    const float rawContentW = static_cast<float>(nLeft) * iconSize
+                            + static_cast<float>(std::max(0, nLeft - 1)) * kGap;
+    float effSize = iconSize;
+    float effGap = kGap;
+    if (rawContentW > availW && nLeft > 0) {
+        const float shrink = availW / rawContentW;
+        effSize = std::max(24.0f, iconSize * shrink);
+        effGap = std::max(2.0f, kGap * shrink);
+    }
+    const float effY = m_leftPillLocal.top + (pillH - effSize) * 0.5f;
+    const float contentW = static_cast<float>(nLeft) * effSize
+                         + static_cast<float>(std::max(0, nLeft - 1)) * effGap;
     float x = (m_leftPillLocal.left + m_leftPillLocal.right - contentW) * 0.5f;
-    (void)kPadX;   // 宽度由 LeftIslandWidthDip 保证与 contentW + 2*padX 相等
     for (int i : leftIdx) {
         auto& item = m_barItems[i];
-        item.rect = D2D1::RectF(x, y, x + iconSize, y + iconSize);
-        x += iconSize + kGap;
+        item.rect = D2D1::RectF(x, effY, x + effSize, effY + effSize);
+        x += effSize + effGap;
     }
 
     // ===== 右岛：右边缘锚定，时钟位置固定不动 =====
@@ -1642,21 +1669,29 @@ void StatusBarModule::RenderBarFrame() {
 
         float searchW = 0.0f;
         float mediaW = 0.0f;
-        if (extraAvail >= 148.0f + 190.0f + 16.0f) {
+        float metricsW = 0.0f;
+        const bool wantMetrics = m_ctx->ConfigMgr().Config().statusBarShowMetrics;
+        float remainAvail = extraAvail;
+        if (wantMetrics && remainAvail >= 118.0f + 8.0f) {
+            metricsW = 118.0f;
+            remainAvail -= (metricsW + 8.0f);
+        }
+        if (remainAvail >= 148.0f + 190.0f + 16.0f) {
             searchW = 148.0f;
             mediaW = 190.0f;
-        } else if (extraAvail >= 92.0f + 128.0f + 16.0f) {
-            const float usable = extraAvail - 16.0f;
+        } else if (remainAvail >= 92.0f + 128.0f + 16.0f) {
+            const float usable = remainAvail - 16.0f;
             searchW = std::clamp(usable * 0.42f, 92.0f, 148.0f);
             mediaW = std::clamp(usable - searchW, 128.0f, 190.0f);
-        } else if (extraAvail >= 120.0f + 8.0f) {
-            mediaW = std::min(190.0f, extraAvail - 8.0f);
-        } else if (extraAvail >= 84.0f + 8.0f) {
-            searchW = std::min(148.0f, extraAvail - 8.0f);
+        } else if (remainAvail >= 120.0f + 8.0f) {
+            mediaW = std::min(190.0f, remainAvail - 8.0f);
+        } else if (remainAvail >= 84.0f + 8.0f) {
+            searchW = std::min(148.0f, remainAvail - 8.0f);
         }
 
         const float extrasW = (searchW > 0.0f ? (8.0f + searchW) : 0.0f)
-                            + (mediaW > 0.0f ? (8.0f + mediaW) : 0.0f);
+                            + (mediaW > 0.0f ? (8.0f + mediaW) : 0.0f)
+                            + (metricsW > 0.0f ? (8.0f + metricsW) : 0.0f);
         const float totalW = std::min(maxTotalW, leftW + extrasW + 8.0f + duoSlotsW + 6.0f + clockW + 10.0f);
         const float startX = padDip + (pillWDip - totalW) * 0.5f;
 
@@ -1686,6 +1721,14 @@ void StatusBarModule::RenderBarFrame() {
             m_mediaPrevLocal = D2D1::RectF(0, 0, 0, 0);
             m_mediaPlayLocal = D2D1::RectF(0, 0, 0, 0);
             m_mediaNextLocal = D2D1::RectF(0, 0, 0, 0);
+        }
+
+        if (metricsW > 0.0f) {
+            curX += 8.0f;
+            m_metricsPillLocal = D2D1::RectF(curX, midY - 14.0f, curX + metricsW, midY + 14.0f);
+            curX = m_metricsPillLocal.right;
+        } else {
+            m_metricsPillLocal = D2D1::RectF(0, 0, 0, 0);
         }
 
         const float duoL = curX + 8.0f;
@@ -1739,7 +1782,6 @@ void StatusBarModule::RenderBarFrame() {
             }
         }
     }
-    m_ctx->ApplyCaptureAffinity(m_glassBgHwnd);
     SyncBarHitWindow();
 
     m_rightPillScreen.left = m_bgWinX + static_cast<LONG>(std::lround(m_rightPillLocal.left * m_dpiScale));

@@ -30,6 +30,7 @@ public:
     bool IsFullscreen() const { return m_isFullscreen; }
     void ReevaluateFullscreen();
     void HoldWinSummon();
+    void SetWinKeyInterceptWanted(bool wanted);
     static bool IsStartMenuOrSearchWindow(HWND hwnd);
     static bool DismissStartMenuIfOpen();
 
@@ -46,6 +47,7 @@ private:
     void HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG idChild);
     static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK DebounceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    void SyncKeyboardHookState();
     void ApplyFullscreenState(bool nowFullscreen, bool rawFullscreen);
     bool DetectFullscreenState() const;
     static bool IsGameWindow(HWND hwnd, DWORD pid);
@@ -73,6 +75,7 @@ private:
     ULONGLONG m_winSummonedAtMs = 0;
     bool m_winKeyDown = false;
     bool m_winComboUsed = false;
+    bool m_winKeyInterceptWanted = false;
     HWND m_screenshotOverlay = nullptr;
 };
 

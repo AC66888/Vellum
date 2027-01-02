@@ -1,6 +1,7 @@
 #include "core/DesktopHelper.h"
 #include "core/WorkerPool.h"
 
+#include <shellscalingapi.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -9,6 +10,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+
+#pragma comment(lib, "shcore.lib")
 
 namespace lg {
 
@@ -26,16 +29,18 @@ struct SavedTrayState {
 
 std::atomic<bool> g_taskbarHiddenByUs{ false };
 std::atomic<bool> g_trayTempUnlocked{ false };
-std::atomic<bool> g_updatingWorkArea{ false };
+std::mutex g_workAreaMtx;
 std::atomic<bool> g_safetyHooksInstalled{ false };
 std::atomic<bool> g_hideSecondaryTaskbars{ false };
 std::atomic<int> g_workAreaReserveDip{ kDefaultReserveBarDip };
-std::atomic<ULONGLONG> g_lastInterceptTick{ 0 };
 std::mutex g_trayStateMtx;
 std::unordered_map<HWND, SavedTrayState> g_savedTrayStates;
+std::unordered_map<HWND, ULONGLONG> g_lastInterceptByHwnd;
 RECT g_savedWorkArea{};
+RECT g_savedMonitorRect{};
 bool g_hasSavedWorkArea = false;
 HWINEVENTHOOK g_trayWinEventHook = nullptr;
+DWORD g_hookedExplorerPid = 0;
 
 // 外部看门狗子进程控制句柄（正常退出时置位 g_watchdogCleanEvent 让子进程静默退出）
 std::mutex g_watchdogMtx;
@@ -134,23 +139,36 @@ void CALLBACK TaskbarWinEventProc(
         return;
     }
     const ULONGLONG now = GetTickCount64();
-    const ULONGLONG prev = g_lastInterceptTick.load(std::memory_order_relaxed);
-    if (now - prev < 50) {
-        return;
+    {
+        std::lock_guard<std::mutex> lock(g_trayStateMtx);
+        auto& prev = g_lastInterceptByHwnd[hwnd];
+        if (now - prev < 50) {
+            return;
+        }
+        prev = now;
     }
-    g_lastInterceptTick.store(now, std::memory_order_relaxed);
     WorkerPool::Instance().Post([hwnd]() {
+        // 二次检查，防止退出或刚恢复原生任务栏后被延迟任务重新隐藏
+        if (!g_taskbarHiddenByUs.load(std::memory_order_acquire) ||
+            g_trayTempUnlocked.load(std::memory_order_acquire)) {
+            return;
+        }
         HideSingleTrayWindow(hwnd);
     });
 }
 
 void InstallTrayWinEventHook() {
-    if (g_trayWinEventHook) {
-        return;
-    }
     DWORD explorerPid = 0;
     if (HWND mainTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
         GetWindowThreadProcessId(mainTray, &explorerPid);
+    }
+    if (g_trayWinEventHook && g_hookedExplorerPid == explorerPid && explorerPid != 0) {
+        return;
+    }
+    if (g_trayWinEventHook) {
+        UnhookWinEvent(g_trayWinEventHook);
+        g_trayWinEventHook = nullptr;
+        g_hookedExplorerPid = 0;
     }
     g_trayWinEventHook = SetWinEventHook(
         EVENT_OBJECT_SHOW,
@@ -160,6 +178,9 @@ void InstallTrayWinEventHook() {
         explorerPid,
         0,
         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    if (g_trayWinEventHook) {
+        g_hookedExplorerPid = explorerPid;
+    }
 }
 
 void UninstallTrayWinEventHook() {
@@ -167,50 +188,64 @@ void UninstallTrayWinEventHook() {
         UnhookWinEvent(g_trayWinEventHook);
         g_trayWinEventHook = nullptr;
     }
+    g_hookedExplorerPid = 0;
+}
+
+bool SameRect(const RECT& a, const RECT& b) {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+UINT QueryMonitorDpi(HMONITOR hMon) {
+    UINT dpiX = 96;
+    UINT dpiY = 96;
+    if (hMon && SUCCEEDED(GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX >= 72) {
+        return dpiX;
+    }
+    const UINT sysDpi = GetDpiForSystem();
+    return sysDpi >= 72 ? sysDpi : 96;
 }
 
 void UpdatePrimaryWorkAreaForHiddenTaskbar() {
-    if (g_updatingWorkArea.exchange(true)) {
-        return;
-    }
-    HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
     RECT savedForWatchdog{};
     bool needSpawnWatchdog = false;
-    if (GetMonitorInfoW(hMon, &mi)) {
-        {
-            std::lock_guard<std::mutex> lock(g_trayStateMtx);
-            if (!g_hasSavedWorkArea) {
-                g_savedWorkArea = mi.rcWork;
-                g_hasSavedWorkArea = true;
+    {
+        std::lock_guard<std::mutex> waLock(g_workAreaMtx);
+        if (!g_taskbarHiddenByUs.load(std::memory_order_acquire)) {
+            return;
+        }
+        HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            {
+                std::lock_guard<std::mutex> lock(g_trayStateMtx);
+                // 仅在首次记录或主屏分辨率发生变化时刷新原始工作区基线，避免退出时写回旧分辨率坐标
+                if (!g_hasSavedWorkArea || !SameRect(g_savedMonitorRect, mi.rcMonitor)) {
+                    g_savedMonitorRect = mi.rcMonitor;
+                    g_savedWorkArea = mi.rcWork;
+                    g_hasSavedWorkArea = true;
+                }
+                savedForWatchdog = g_savedWorkArea;
+                needSpawnWatchdog = true;
             }
-            savedForWatchdog = g_savedWorkArea;
-            needSpawnWatchdog = true;
-        }
 
-        const int reserveDip = std::clamp(g_workAreaReserveDip.load(std::memory_order_acquire), 0, 140);
-        UINT sysDpi = GetDpiForSystem();
-        if (sysDpi == 0) {
-            sysDpi = 96;
-        }
-        const float dpiScale = static_cast<float>(sysDpi) / 96.0f;
-        const LONG reservePx = (reserveDip > 0)
-            ? static_cast<LONG>(std::lround(static_cast<float>(reserveDip) * dpiScale))
-            : 0;
+            const int reserveDip = std::clamp(g_workAreaReserveDip.load(std::memory_order_acquire), 0, 140);
+            const float dpiScale = static_cast<float>(QueryMonitorDpi(hMon)) / 96.0f;
+            const LONG reservePx = (reserveDip > 0)
+                ? static_cast<LONG>(std::lround(static_cast<float>(reserveDip) * dpiScale))
+                : 0;
 
-        RECT targetRc = mi.rcMonitor;
-        if (reservePx > 0 && (targetRc.bottom - targetRc.top) > reservePx + 200) {
-            targetRc.bottom -= reservePx;
-        }
+            RECT targetRc = mi.rcMonitor;
+            if (reservePx > 0 && (targetRc.bottom - targetRc.top) > reservePx + 200) {
+                targetRc.bottom -= reservePx;
+            }
 
-        if (mi.rcWork.left != targetRc.left || mi.rcWork.top != targetRc.top ||
-            mi.rcWork.right != targetRc.right || mi.rcWork.bottom != targetRc.bottom) {
-            SystemParametersInfoW(SPI_SETWORKAREA, 0, &targetRc, 0);
-            PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+            if (!SameRect(mi.rcWork, targetRc)) {
+                SystemParametersInfoW(SPI_SETWORKAREA, 0, &targetRc, 0);
+                PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+            }
         }
     }
-    g_updatingWorkArea.store(false);
 
     if (needSpawnWatchdog && g_taskbarHiddenByUs.load(std::memory_order_acquire)) {
         DesktopHelper::EnsureExternalTaskbarWatchdog(savedForWatchdog);
@@ -218,49 +253,56 @@ void UpdatePrimaryWorkAreaForHiddenTaskbar() {
 }
 
 void RestoreSavedWorkArea(const RECT* explicitWorkArea = nullptr) {
-    if (g_updatingWorkArea.exchange(true)) {
-        return;
-    }
+    std::lock_guard<std::mutex> waLock(g_workAreaMtx);
+    HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    const bool hasMon = GetMonitorInfoW(hMon, &mi) != FALSE;
+
+    auto fitsCurrentMonitor = [&](const RECT& rc) -> bool {
+        if (rc.right <= rc.left || rc.bottom <= rc.top) {
+            return false;
+        }
+        if (!hasMon) {
+            return true;
+        }
+        return rc.left >= mi.rcMonitor.left && rc.top >= mi.rcMonitor.top &&
+               rc.right <= mi.rcMonitor.right && rc.bottom <= mi.rcMonitor.bottom;
+    };
+
     RECT restoreRc{};
     bool hasSaved = false;
-    if (explicitWorkArea && explicitWorkArea->right > explicitWorkArea->left &&
-        explicitWorkArea->bottom > explicitWorkArea->top) {
+    if (explicitWorkArea && fitsCurrentMonitor(*explicitWorkArea)) {
         restoreRc = *explicitWorkArea;
         hasSaved = true;
     } else {
         std::lock_guard<std::mutex> lock(g_trayStateMtx);
-        if (g_hasSavedWorkArea) {
+        if (g_hasSavedWorkArea && (!hasMon || SameRect(g_savedMonitorRect, mi.rcMonitor)) && fitsCurrentMonitor(g_savedWorkArea)) {
             restoreRc = g_savedWorkArea;
-            g_hasSavedWorkArea = false;
             hasSaved = true;
         }
+        g_hasSavedWorkArea = false;
     }
 
-    if (!hasSaved) {
-        // 兜底：若由独立 --restore-taskbar 进程调用且无记忆坐标，根据当前 Shell_TrayWnd 高度推算标准工作区
-        HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(hMon, &mi)) {
-            restoreRc = mi.rcMonitor;
-            if (HWND mainTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
-                RECT tr{};
-                if (GetWindowRect(mainTray, &tr) && tr.bottom > tr.top) {
-                    const LONG th = tr.bottom - tr.top;
-                    if (th > 20 && th < 160 && tr.bottom >= mi.rcMonitor.bottom - 4) {
-                        restoreRc.bottom = mi.rcMonitor.bottom - th;
-                        hasSaved = true;
-                    }
+    if (!hasSaved && hasMon) {
+        // 兜底：若分辨率已切换或由独立 --restore-taskbar 进程调用，按当前屏尺寸 + 原生 Shell_TrayWnd 高度推算合法工作区
+        restoreRc = mi.rcMonitor;
+        if (HWND mainTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+            RECT tr{};
+            if (GetWindowRect(mainTray, &tr) && tr.bottom > tr.top) {
+                const LONG th = tr.bottom - tr.top;
+                if (th > 20 && th < 160 && tr.bottom >= mi.rcMonitor.bottom - 4) {
+                    restoreRc.bottom = mi.rcMonitor.bottom - th;
                 }
             }
         }
+        hasSaved = true;
     }
 
     if (hasSaved && restoreRc.right > restoreRc.left && restoreRc.bottom > restoreRc.top) {
         SystemParametersInfoW(SPI_SETWORKAREA, 0, &restoreRc, 0);
         PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
     }
-    g_updatingWorkArea.store(false);
 }
 
 void ApplyTaskbarVisibility(bool show) {
@@ -295,7 +337,20 @@ void ApplyTaskbarVisibility(bool show) {
 void EmergencyRestoreTaskbar() noexcept {
     if (g_taskbarHiddenByUs.exchange(false)) {
         g_trayTempUnlocked.store(false);
-        ApplyTaskbarVisibility(true);
+        // 崩溃/信号回调上下文不碰 std::mutex 与跨线程 UnhookWinEvent，避免死锁，直接尽力恢复窗口可见
+        if (HWND mainTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+            SetLayeredWindowAttributes(mainTray, 0, 255, LWA_ALPHA);
+            const LONG_PTR ex = GetWindowLongPtrW(mainTray, GWL_EXSTYLE);
+            SetWindowLongPtrW(mainTray, GWL_EXSTYLE, ex & ~(WS_EX_LAYERED | WS_EX_TRANSPARENT));
+            ShowWindowAsync(mainTray, SW_SHOW);
+        }
+        HWND secTray = nullptr;
+        while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+            SetLayeredWindowAttributes(secTray, 0, 255, LWA_ALPHA);
+            const LONG_PTR ex = GetWindowLongPtrW(secTray, GWL_EXSTYLE);
+            SetWindowLongPtrW(secTray, GWL_EXSTYLE, ex & ~(WS_EX_LAYERED | WS_EX_TRANSPARENT));
+            ShowWindowAsync(secTray, SW_SHOW);
+        }
     }
 }
 
@@ -365,6 +420,14 @@ bool DesktopHelper::IsAutoStartEnabled() {
     const bool enabled = hasValue(kRunValueName) || hasValue(kLegacyRunValueName);
     RegCloseKey(hKey);
     return enabled;
+}
+
+void DesktopHelper::SyncAutoStartExecutablePath() {
+    if (!IsAutoStartEnabled()) {
+        return;
+    }
+    // 移动便携目录后自动将 HKCU Run 指向当前 Vellum.exe 绝对路径并清理旧 LiquidGlass 键
+    SetAutoStartEnabled(true);
 }
 
 bool DesktopHelper::SetAutoStartEnabled(bool enable) {
@@ -489,6 +552,33 @@ void DesktopHelper::HideSystemTaskbarAsync(HWND notifyHwnd, UINT notifyMsg) {
 void DesktopHelper::EnsureTaskbarHookInstalled() {
     if (g_taskbarHiddenByUs.load(std::memory_order_acquire)) {
         InstallTrayWinEventHook();
+    }
+}
+
+void DesktopHelper::OnExplorerRestarted() {
+    {
+        std::lock_guard<std::mutex> lock(g_trayStateMtx);
+        g_savedTrayStates.clear();
+        g_lastInterceptByHwnd.clear();
+    }
+    UninstallTrayWinEventHook();
+    if (g_taskbarHiddenByUs.load(std::memory_order_acquire)) {
+        ApplyTaskbarVisibility(false);
+    }
+}
+
+void DesktopHelper::SyncSecondaryTaskbarsOnDisplayChange() {
+    if (!g_taskbarHiddenByUs.load(std::memory_order_acquire)) {
+        return;
+    }
+    const bool hideSecondary = g_hideSecondaryTaskbars.load(std::memory_order_acquire);
+    HWND secTray = nullptr;
+    while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        if (hideSecondary) {
+            HideSingleTrayWindow(secTray);
+        } else {
+            RestoreSingleTrayWindow(secTray);
+        }
     }
 }
 
@@ -625,12 +715,16 @@ void DesktopHelper::SignalCleanExitWatchdog() {
     std::lock_guard<std::mutex> lock(g_watchdogMtx);
     if (g_watchdogCleanEvent) {
         SetEvent(g_watchdogCleanEvent);
-        CloseHandle(g_watchdogCleanEvent);
-        g_watchdogCleanEvent = nullptr;
     }
+    // 稍作等待让看门狗子进程优雅退出后再关闭句柄，消除 OpenEventW 竞态导致误判崩溃
     if (g_watchdogProcess) {
+        WaitForSingleObject(g_watchdogProcess, 150);
         CloseHandle(g_watchdogProcess);
         g_watchdogProcess = nullptr;
+    }
+    if (g_watchdogCleanEvent) {
+        CloseHandle(g_watchdogCleanEvent);
+        g_watchdogCleanEvent = nullptr;
     }
 }
 

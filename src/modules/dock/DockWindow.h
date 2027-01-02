@@ -141,6 +141,7 @@ public:
     void RefreshTheme(bool isLightTheme);
     void RefreshDisplayGeometry();
     void ApplyAppearanceConfig();
+    void ToggleSummon();
     bool IsCreated() const { return m_overlayHwnd != nullptr; }
 
     void OnDeviceLost();
@@ -191,6 +192,7 @@ private:
     static constexpr UINT_PTR kTimerDockPeekShow = 6102;
     static constexpr UINT_PTR kTimerSmartEdgePoll = 6103;
     static constexpr UINT_PTR kTimerSmartLeave = 6104;
+    static constexpr UINT_PTR kTimerAutoHidePoll = 6105;
     void InstallSmartHideHooks();
     void UninstallSmartHideHooks();
     void EvaluateSmartHide();

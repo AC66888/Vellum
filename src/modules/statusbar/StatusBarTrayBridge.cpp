@@ -346,12 +346,34 @@ LRESULT CALLBACK StatusBarModule::PopupOutsideMouseHookProc(int nCode, WPARAM wP
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
+static bool g_fsWinKeyDown = false;
+static bool g_fsWinComboUsed = false;
+
 LRESULT CALLBACK StatusBarModule::FullscreenWinKeyHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    if (nCode == HC_ACTION && g_fullscreenHookGlassHwnd &&
-        (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
+    if (nCode == HC_ACTION && g_fullscreenHookGlassHwnd) {
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-        if (kb && (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN)) {
-            PostMessageW(g_fullscreenHookGlassHwnd, kMsgFullscreenWinSummon, 0, 0);
+        if (kb && (kb->flags & LLKHF_INJECTED) == 0) {
+            const bool isWin = (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN);
+            if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+                if (isWin) {
+                    if (!g_fsWinKeyDown) {
+                        g_fsWinKeyDown = true;
+                        g_fsWinComboUsed = false;
+                    }
+                } else if (g_fsWinKeyDown) {
+                    g_fsWinComboUsed = true;
+                }
+            } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+                if (isWin) {
+                    const bool pureTap = g_fsWinKeyDown && !g_fsWinComboUsed;
+                    g_fsWinKeyDown = false;
+                    g_fsWinComboUsed = false;
+                    // 仅纯单按 Win 键松开时才钉出全屏底栏，避免 Win+D / Win+Shift+S / Win+Tab 误触发
+                    if (pureTap) {
+                        PostMessageW(g_fullscreenHookGlassHwnd, kMsgFullscreenWinSummon, 0, 0);
+                    }
+                }
+            }
         }
     }
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -384,7 +406,7 @@ LRESULT CALLBACK StatusBarModule::FullscreenDismissMouseHookProc(int nCode, WPAR
 
 void StatusBarModule::UpdateFullscreenHooks() {
     g_fullscreenHookGlassHwnd = m_glassBgHwnd;
-    g_fullscreenHookPreviewHwnd = m_previewHwnd;
+    g_fullscreenHookPreviewHwnd = (m_ctx && m_ctx->Preview().RenderHwnd()) ? m_ctx->Preview().RenderHwnd() : m_previewHwnd;
     // 仅在全屏隐藏期间挂载 Win 键唤出钩子；非全屏时彻底卸载（空闲 0 占用）
     if (m_fullscreenHidden && !m_fullscreenWinPinned && m_glassBgHwnd) {
         if (!m_fullscreenKeyHook) {

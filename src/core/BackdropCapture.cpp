@@ -19,6 +19,7 @@ namespace wgd3d = winrt::Windows::Graphics::DirectX::Direct3D11;
 struct BackdropCapture::WgcSlot {
     HWND capturedHwnd = nullptr;
     RECT windowRect{};
+    winrt::Windows::Graphics::SizeInt32 poolSize{};
     wgd3d::IDirect3DDevice winrtDevice{ nullptr };
     wgc::GraphicsCaptureItem item{ nullptr };
     wgc::Direct3D11CaptureFramePool framePool{ nullptr };
@@ -190,6 +191,7 @@ std::unique_ptr<BackdropCapture::WgcSlot> CreateSlotForWindow(
         auto slot = std::make_unique<BackdropCapture::WgcSlot>();
         slot->capturedHwnd = targetHwnd;
         slot->windowRect = winRect;
+        slot->poolSize = sz;
         slot->winrtDevice = std::move(winrtDev);
         slot->item = std::move(item);
         slot->framePool = std::move(pool);
@@ -235,11 +237,14 @@ void BackdropCapture::Shutdown() {
         m_shared->shuttingDown.store(true, std::memory_order_release);
         StopAllWgcSessions();
     }
+    // 重置一个全新的 SharedState，确保 GPU Device Lost 或模块重建渲染资源后 WGC 实时折射可以无损恢复，绝不永久死锁
+    m_shared = std::make_shared<SharedState>();
     m_rawRTV.Reset();
     m_rawSRV.Reset();
     m_rawTex.Reset();
     m_width = 0;
     m_height = 0;
+    m_lastOverlapScanMs = 0;
 }
 
 bool BackdropCapture::EnsureTarget(ID3D11Device* d3dDevice, UINT widthPx, UINT heightPx) {
@@ -391,6 +396,17 @@ void BackdropCapture::TryCompositeOverlappingWindows(
         }
         try {
             if (auto frame = slot->framePool.TryGetNextFrame()) {
+                const auto contentSz = frame.ContentSize();
+                if (contentSz.Width > 0 && contentSz.Height > 0 &&
+                    (contentSz.Width != slot->poolSize.Width || contentSz.Height != slot->poolSize.Height) &&
+                    slot->winrtDevice) {
+                    slot->poolSize = contentSz;
+                    slot->framePool.Recreate(
+                        slot->winrtDevice,
+                        wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        1,
+                        contentSz);
+                }
                 auto surf = frame.Surface();
                 auto access = surf.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
                 Microsoft::WRL::ComPtr<ID3D11Texture2D> frameTex;

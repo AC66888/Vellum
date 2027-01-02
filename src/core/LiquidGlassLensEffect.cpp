@@ -165,7 +165,7 @@ void LiquidGlassLensEffect::ResolveAssetPaths() {
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     std::filesystem::path exeDir = std::filesystem::path(exePath).parent_path();
 
-    // Check executable directory first (portable), then parent repo root (D:\LiquidGlass)
+    // 外部覆盖着色器优先查找 exeDir 及源码目录；无外部文件时自动加载内嵌 RCDATA(201) 满血光学着色器
     const std::filesystem::path candidates[] = {
         exeDir,
         exeDir.parent_path(),
@@ -182,15 +182,18 @@ void LiquidGlassLensEffect::ResolveAssetPaths() {
         m_shaderPath = (exeDir / L"shaders" / L"liquid_glass_lens.hlsl").wstring();
     }
 
-    for (const auto& base : candidates) {
-        const auto pp = (base / L"glass_profile.json").wstring();
-        if (FileExists(pp)) {
-            m_profilePath = pp;
-            break;
+    // 参数配置统一读写可写数据目录（支持 Program Files 只读安装目录）；首次缺失时从程序目录预置模板继承
+    const auto writableProfile = AppPaths::GetGlassProfilePath();
+    m_profilePath = writableProfile.wstring();
+    if (!FileExists(m_profilePath)) {
+        for (const auto& base : candidates) {
+            const auto seed = base / L"glass_profile.json";
+            if (FileExists(seed.wstring())) {
+                std::error_code ec;
+                std::filesystem::copy_file(seed, writableProfile, std::filesystem::copy_options::skip_existing, ec);
+                break;
+            }
         }
-    }
-    if (m_profilePath.empty()) {
-        m_profilePath = (exeDir / L"glass_profile.json").wstring();
     }
 }
 
@@ -266,13 +269,26 @@ bool LiquidGlassLensEffect::Initialize(ID3D11Device* d3dDevice) {
     m_device->CreateQuery(&qd, &m_qStart);
     m_device->CreateQuery(&qd, &m_qEnd);
 
-    if (!CompileShadersFromFile(m_shaderPath)) {
-        LogShaderEvent("Falling back to embedded HLSL shader.");
+    bool shaderLoaded = CompileShadersFromFile(m_shaderPath);
+    if (shaderLoaded) {
+        GetFileWriteTime(m_shaderPath, m_lastShaderFt);
+    } else {
+        // 优先加载 RCDATA(201) 内嵌的完整 liquid_glass_lens.hlsl，确保单文件便携 exe 仍拥有 100% 满血光学折射画质
+        if (HRSRC hRes = FindResourceW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(201), RT_RCDATA)) {
+            if (HGLOBAL hMem = LoadResource(GetModuleHandleW(nullptr), hRes)) {
+                const DWORD sz = SizeofResource(GetModuleHandleW(nullptr), hRes);
+                const auto* ptr = static_cast<const char*>(LockResource(hMem));
+                if (ptr && sz > 0) {
+                    shaderLoaded = CompileShadersFromSource(ptr, static_cast<size_t>(sz), "rcdata_liquid_glass_lens.hlsl");
+                }
+            }
+        }
+    }
+    if (!shaderLoaded) {
+        LogShaderEvent("Falling back to minimal embedded HLSL shader.");
         if (!CompileShadersFromSource(kFallbackHlsl, sizeof(kFallbackHlsl) - 1, "embedded_liquid_glass_lens.hlsl")) {
             return false;
         }
-    } else {
-        GetFileWriteTime(m_shaderPath, m_lastShaderFt);
     }
 
     return true;
@@ -537,12 +553,15 @@ bool LiquidGlassLensEffect::UpdatePhysics(float dt, std::optional<LensTarget> ta
     m_velX = m_x.velocity;
     m_alpha = std::clamp(m_alphaSpring.value, 0.0f, 1.0f);
 
-    auto settled = [](const Spring1D& s) {
+    auto settledPx = [](const Spring1D& s) {
         return std::fabs(s.velocity) < 0.01f && std::fabs(s.target - s.value) < 0.05f;
     };
+    auto settledUnit = [](const Spring1D& s) {
+        return std::fabs(s.velocity) < 0.002f && std::fabs(s.target - s.value) < 0.002f;
+    };
 
-    const bool allSettled = settled(m_x) && settled(m_y) && settled(m_w) &&
-                            settled(m_h) && settled(m_scale) && settled(m_alphaSpring);
+    const bool allSettled = settledPx(m_x) && settledPx(m_y) && settledPx(m_w) &&
+                            settledPx(m_h) && settledUnit(m_scale) && settledUnit(m_alphaSpring);
     if (allSettled) {
         m_x.Snap(m_x.target);
         m_y.Snap(m_y.target);
@@ -556,6 +575,7 @@ bool LiquidGlassLensEffect::UpdatePhysics(float dt, std::optional<LensTarget> ta
         m_curH = m_h.value;
         m_velX = 0.0f;
         m_alpha = std::clamp(m_alphaSpring.value, 0.0f, 1.0f);
+        m_accumDt = 0.0f;
         m_animating = false;
         return false;
     }
@@ -568,11 +588,11 @@ bool LiquidGlassLensEffect::EnsureKawaseTargets(UINT width, UINT height) {
     if (!m_device || width == 0 || height == 0) {
         return false;
     }
-    if (m_kawaseBaseW == width && m_kawaseBaseH == height && m_kawaseTex[0]) {
+    if (m_kawaseBaseW == width && m_kawaseBaseH == height && m_kawaseTex[kKawaseLevels - 1]) {
         return true;
     }
-    m_kawaseBaseW = width;
-    m_kawaseBaseH = height;
+    m_kawaseBaseW = 0;
+    m_kawaseBaseH = 0;
 
     UINT w = width;
     UINT h = height;
@@ -597,9 +617,16 @@ bool LiquidGlassLensEffect::EnsureKawaseTargets(UINT width, UINT height) {
         if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_kawaseTex[i])) ||
             FAILED(m_device->CreateShaderResourceView(m_kawaseTex[i].Get(), nullptr, &m_kawaseSRV[i])) ||
             FAILED(m_device->CreateRenderTargetView(m_kawaseTex[i].Get(), nullptr, &m_kawaseRTV[i]))) {
+            for (int k = 0; k < kKawaseLevels; ++k) {
+                m_kawaseRTV[k].Reset();
+                m_kawaseSRV[k].Reset();
+                m_kawaseTex[k].Reset();
+            }
             return false;
         }
     }
+    m_kawaseBaseW = width;
+    m_kawaseBaseH = height;
     return true;
 }
 
@@ -618,7 +645,7 @@ void LiquidGlassLensEffect::RunDualKawaseBlur(
     }
 
     auto drawPass = [&](ID3D11PixelShader* ps, ID3D11ShaderResourceView* inSrv,
-                        ID3D11RenderTargetView* outRtv, UINT dstW, UINT dstH, float offset) {
+                        ID3D11RenderTargetView* outRtv, UINT srcW, UINT srcH, UINT dstW, UINT dstH, float offset) {
         ID3D11ShaderResourceView* nullSrv[2] = { nullptr, nullptr };
         ctx->PSSetShaderResources(0, 2, nullSrv);
         ctx->OMSetRenderTargets(1, &outRtv, nullptr);
@@ -635,8 +662,9 @@ void LiquidGlassLensEffect::RunDualKawaseBlur(
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(ctx->Map(m_kawaseCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
             auto* cb = static_cast<KawaseCBData*>(mapped.pData);
-            cb->invTexSize[0] = 1.0f / static_cast<float>(std::max(1u, dstW));
-            cb->invTexSize[1] = 1.0f / static_cast<float>(std::max(1u, dstH));
+            // 传入源纹理半像素步长 1/srcW, 1/srcH，消除降采样双倍步长混叠与升采样半步长欠模糊
+            cb->invTexSize[0] = 1.0f / static_cast<float>(std::max(1u, srcW));
+            cb->invTexSize[1] = 1.0f / static_cast<float>(std::max(1u, srcH));
             cb->offset = offset;
             cb->pad0 = 0.0f;
             ctx->Unmap(m_kawaseCB.Get(), 0);
@@ -651,14 +679,14 @@ void LiquidGlassLensEffect::RunDualKawaseBlur(
     };
 
     // 3-level downsample
-    drawPass(m_psKawaseDown.Get(), srcSRV, m_kawaseRTV[0].Get(), m_kawaseW[0], m_kawaseH[0], 1.25f);
-    drawPass(m_psKawaseDown.Get(), m_kawaseSRV[0].Get(), m_kawaseRTV[1].Get(), m_kawaseW[1], m_kawaseH[1], 1.5f);
-    drawPass(m_psKawaseDown.Get(), m_kawaseSRV[1].Get(), m_kawaseRTV[2].Get(), m_kawaseW[2], m_kawaseH[2], 1.75f);
+    drawPass(m_psKawaseDown.Get(), srcSRV, m_kawaseRTV[0].Get(), width, height, m_kawaseW[0], m_kawaseH[0], 1.25f);
+    drawPass(m_psKawaseDown.Get(), m_kawaseSRV[0].Get(), m_kawaseRTV[1].Get(), m_kawaseW[0], m_kawaseH[0], m_kawaseW[1], m_kawaseH[1], 1.5f);
+    drawPass(m_psKawaseDown.Get(), m_kawaseSRV[1].Get(), m_kawaseRTV[2].Get(), m_kawaseW[1], m_kawaseH[1], m_kawaseW[2], m_kawaseH[2], 1.75f);
 
     // 3-level upsample back to full resolution dstRTV
-    drawPass(m_psKawaseUp.Get(), m_kawaseSRV[2].Get(), m_kawaseRTV[1].Get(), m_kawaseW[1], m_kawaseH[1], 1.5f);
-    drawPass(m_psKawaseUp.Get(), m_kawaseSRV[1].Get(), m_kawaseRTV[0].Get(), m_kawaseW[0], m_kawaseH[0], 1.25f);
-    drawPass(m_psKawaseUp.Get(), m_kawaseSRV[0].Get(), dstRTV, width, height, 1.0f);
+    drawPass(m_psKawaseUp.Get(), m_kawaseSRV[2].Get(), m_kawaseRTV[1].Get(), m_kawaseW[2], m_kawaseH[2], m_kawaseW[1], m_kawaseH[1], 1.5f);
+    drawPass(m_psKawaseUp.Get(), m_kawaseSRV[1].Get(), m_kawaseRTV[0].Get(), m_kawaseW[1], m_kawaseH[1], m_kawaseW[0], m_kawaseH[0], 1.25f);
+    drawPass(m_psKawaseUp.Get(), m_kawaseSRV[0].Get(), dstRTV, m_kawaseW[0], m_kawaseH[0], width, height, 1.0f);
     ID3D11RenderTargetView* nullRtv[1] = { nullptr };
     ctx->OMSetRenderTargets(1, nullRtv, nullptr);
 }
@@ -678,7 +706,7 @@ void LiquidGlassLensEffect::RunLightLiquidBlur(
     }
 
     auto drawPass = [&](ID3D11PixelShader* ps, ID3D11ShaderResourceView* inSrv,
-                        ID3D11RenderTargetView* outRtv, UINT dstW, UINT dstH, float offset) {
+                        ID3D11RenderTargetView* outRtv, UINT srcW, UINT srcH, UINT dstW, UINT dstH, float offset) {
         ID3D11ShaderResourceView* nullSrv[2] = { nullptr, nullptr };
         ctx->PSSetShaderResources(0, 2, nullSrv);
         ctx->OMSetRenderTargets(1, &outRtv, nullptr);
@@ -695,8 +723,8 @@ void LiquidGlassLensEffect::RunLightLiquidBlur(
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(ctx->Map(m_kawaseCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
             auto* cb = static_cast<KawaseCBData*>(mapped.pData);
-            cb->invTexSize[0] = 1.0f / static_cast<float>(std::max(1u, dstW));
-            cb->invTexSize[1] = 1.0f / static_cast<float>(std::max(1u, dstH));
+            cb->invTexSize[0] = 1.0f / static_cast<float>(std::max(1u, srcW));
+            cb->invTexSize[1] = 1.0f / static_cast<float>(std::max(1u, srcH));
             cb->offset = offset;
             cb->pad0 = 0.0f;
             ctx->Unmap(m_kawaseCB.Get(), 0);
@@ -710,9 +738,9 @@ void LiquidGlassLensEffect::RunLightLiquidBlur(
         ctx->PSSetShaderResources(0, 2, nullSrv);
     };
 
-    // 仅 1 级极轻半分辨率连续柔化（约 3px 丝滑光学微柔，精准对标 admin_page_v13.py blur=4，零马赛克、零重影、绝不成毛玻璃）
-    drawPass(m_psKawaseDown.Get(), srcSRV, m_kawaseRTV[0].Get(), m_kawaseW[0], m_kawaseH[0], 0.25f);
-    drawPass(m_psKawaseUp.Get(), m_kawaseSRV[0].Get(), dstRTV, width, height, 0.20f);
+    // 仅 1 级极轻半分辨率连续柔化（约 3px 丝滑光学微柔）
+    drawPass(m_psKawaseDown.Get(), srcSRV, m_kawaseRTV[0].Get(), width, height, m_kawaseW[0], m_kawaseH[0], 0.25f);
+    drawPass(m_psKawaseUp.Get(), m_kawaseSRV[0].Get(), dstRTV, m_kawaseW[0], m_kawaseH[0], width, height, 0.20f);
     ID3D11RenderTargetView* nullRtv[1] = { nullptr };
     ctx->OMSetRenderTargets(1, nullRtv, nullptr);
 }

@@ -45,12 +45,18 @@ public:
     void PutCachedByAppKey(const std::wstring& appKey, Microsoft::WRL::ComPtr<ID2D1Bitmap1> bmp);
     void EvictByAppKey(const std::wstring& appKey);
     void Clear();
+    size_t Size() const { return m_cache.size(); }
+
+    static std::wstring MakeCacheKey(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex, UINT targetSize = 64);
 
 private:
-    static std::wstring MakeCacheKey(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex);
-    static HICON ExtractHighResIcon(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex);
+    static constexpr size_t kMaxCacheEntries = 256;
+    static HICON ExtractHighResIcon(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex, bool& outIsFallback);
+    void TrimIfNeeded();
 
     std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> m_cache;
+    std::unordered_map<std::wstring, uint64_t> m_lastUsed;
+    uint64_t m_accessSeq = 0;
 };
 
 } // namespace lg

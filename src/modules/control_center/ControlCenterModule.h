@@ -6,11 +6,13 @@
 #include <dxgi1_2.h>
 #include <dcomp.h>
 #include <wrl/client.h>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 #include "core/IModule.h"
 #include "modules/dock/SpringAnimator.h"
-#include "modules/control_center/AudioController.h"
-#include "modules/control_center/BrightnessController.h"
 #include "modules/control_center/NetworkHelper.h"
 
 namespace lg {
@@ -26,6 +28,8 @@ public:
 
     void OnFullscreenChanged(bool isFullscreen) override;
     void OnThemeChanged(bool isLightTheme) override;
+    void OnThemePresetChanged(const std::string& preset) override;
+    void OnDisplayChanged() override;
     void OnDeviceLost() override;
     void OnDeviceRestored() override;
     bool OnRenderFrame(float dt) override;
@@ -34,14 +38,21 @@ public:
     void CloseAnimated();
 
 private:
-    static constexpr UINT kMsgAudioChanged = WM_APP + 301;
-    static constexpr UINT kMsgBrightnessChanged = WM_APP + 302;
-    static constexpr float kPanelW = 356.0f;
-    static constexpr float kPanelH = 446.0f;
+    static constexpr UINT kMsgAsyncStatusReady = WM_APP + 303;
+    static constexpr float kPanelW = 368.0f;
+    static constexpr float kPanelH = 520.0f;
     static constexpr float kCornerRadius = 22.0f;
 
+    struct AsyncStatusData {
+        std::atomic<bool> alive{ true };
+        std::mutex mtx;
+        WifiStatusInfo wifi;
+        std::vector<WifiNetworkItem> wifiList;
+        int powerMode = 1;
+        HWND notifyHwnd = nullptr;
+    };
+
     static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-    static LRESULT CALLBACK BackdropWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool OpenPanel();
@@ -50,15 +61,14 @@ private:
     void ReleaseRenderResources();
     bool BindBackBuffer();
     bool CreateTextFormats();
-    void ApplyBackdropAcrylic(bool isLightTheme);
     void SyncWindowBounds(float slideOffsetDip);
+    void RefreshNetworkAndPowerAsync();
 
     void DrawPanel(ID2D1DeviceContext* dc, float alpha);
     void HandleSliderDrag(float dipX);
     void HandleClick(float dipX, float dipY);
 
     AppContext* m_ctx = nullptr;
-    HWND m_backdropHwnd = nullptr;
     HWND m_overlayHwnd = nullptr;
 
     Microsoft::WRL::ComPtr<IDXGISwapChain1> m_swapChain;
@@ -72,9 +82,11 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_subFmt;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fluentFmt;
 
-    AudioController m_audio;
-    BrightnessController m_brightness;
     WifiStatusInfo m_wifi;
+    std::vector<WifiNetworkItem> m_wifiList;
+    int m_powerMode = 1; // 0=节能, 1=平衡, 2=高性能
+    int m_bottomTab = 0; // 0=音频输出, 1=应用混音, 2=Wi-Fi 列表
+    std::shared_ptr<AsyncStatusData> m_asyncData;
 
     bool m_isOpen = false;
     bool m_closing = false;
@@ -82,14 +94,15 @@ private:
     float m_dpiScale = 1.0f;
     int m_baseX = 0;
     int m_baseY = 0;
-    int m_widthPx = 340;
-    int m_heightPx = 404;
+    int m_widthPx = 368;
+    int m_heightPx = 520;
 
     SpringValue m_openProgress{ 0.0f, 0.0f, 0.0f };
-    int m_draggingSlider = 0; // 0=none, 1=volume, 2=brightness
+    int m_draggingSlider = 0; // 0=none, 1=主音量, 2=主亮度, 100+row=应用混音滑块
+    DWORD m_draggingAppPid = 0;
     float m_mouseDipX = -1.0f;
     float m_mouseDipY = -1.0f;
-    int m_deviceScroll = 0;
+    int m_listScroll = 0;
 };
 
 } // namespace lg

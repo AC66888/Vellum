@@ -52,6 +52,7 @@ private:
     void RefreshTimeText();
     void ScheduleNextAlignedTick();
     void CancelTickTimer();
+    void LoadWeatherCache();
     void FetchWeatherAsync();
     void PromptWeatherCity();
     bool HitTestWeatherArea(float dipX, float dipY) const;
@@ -78,6 +79,7 @@ private:
     bool m_use12Hour = false;
     bool m_hoverWeather = false;
     bool m_pressedWeather = false;
+    int m_weatherFailStreak = 0;
 };
 
 } // namespace lg

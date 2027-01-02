@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "1.1.0",
+    [string]$Version = "1.2.0",
     [switch]$CleanBuild
 )
 
@@ -10,8 +10,22 @@ $BuildDir = Join-Path $RootDir "build"
 $DistDir = Join-Path $RootDir "dist"
 $StageDir = Join-Path $DistDir "Vellum-v$Version-win64-portable"
 $ZipPath = "$StageDir.zip"
+$ShaPath = Join-Path $DistDir "SHA256SUMS.txt"
 
 $CmakeExe = (Get-Command cmake -ErrorAction SilentlyContinue).Source
+if (-not $CmakeExe) {
+    $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $VsWhere) {
+        $vsPaths = & $VsWhere -all -products * -sort -property installationPath
+        foreach ($vp in $vsPaths) {
+            $cand = Join-Path $vp "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+            if (Test-Path $cand) {
+                $CmakeExe = $cand
+                break
+            }
+        }
+    }
+}
 if (-not $CmakeExe) {
     $VsCmake = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
     if (Test-Path $VsCmake) {
@@ -27,7 +41,7 @@ if ($running) {
     foreach ($p in $running) {
         try { $null = $p.CloseMainWindow() } catch {}
     }
-    Start-Sleep -Milliseconds 600
+    Start-Sleep -Milliseconds 700
     $still = Get-Process Vellum,LiquidGlass -ErrorAction SilentlyContinue
     if ($still) {
         $still | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -60,6 +74,7 @@ if (-not (Test-Path $ExePath)) {
 }
 
 Write-Host "[4/5] 组装干净绿色便携发布目录..." -ForegroundColor Cyan
+New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 if (Test-Path $StageDir) { Remove-Item -Path $StageDir -Recurse -Force }
 if (Test-Path $ZipPath) { Remove-Item -Path $ZipPath -Force }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
@@ -79,56 +94,90 @@ if (Test-Path (Join-Path $RootDir "shaders")) {
     Copy-Item -Path (Join-Path $RootDir "shaders") -Destination (Join-Path $StageDir "shaders") -Recurse -Force
     Copy-Item -Path (Join-Path $RootDir "shaders") -Destination (Join-Path $BuildDir "Release\shaders") -Recurse -Force
 }
-# 绿色便携模式标记文件（存在时优先写入同目录，只读安装目录自动回退 %LOCALAPPDATA%\Vellum）
 [System.IO.File]::WriteAllText((Join-Path $StageDir "portable.flag"), "portable=1`n", [System.Text.UTF8Encoding]::new($false))
 
 $DefaultConfig = @'
 {
+  "schemaVersion": 2,
   "dockEnabled": true,
   "statusBarEnabled": true,
   "hideSystemTaskbar": true,
   "reserveBarWorkArea": true,
   "hideSecondaryTaskbars": false,
+  "statusBarAutoHide": 0,
+  "statusBarShowMetrics": false,
   "unifiedBarMode": true,
   "themePreset": "obsidian",
   "bulgeEffect": true,
   "excludeFromCapture": false,
   "winKeyLucentFirst": false,
+  "onlineLyricsEnabled": true,
   "enableNcmCdpSync": false,
+  "lyricsWhitelistBrowsers": false,
+  "lyricsShowTranslation": true,
+  "lyricsOffsetMs": 0,
+  "lyricMode": 0,
+  "lyricMood": 0,
   "hotkeyLauncher": "alt+space",
   "hotkeyDock": "win+insert",
   "hotkeyGlassTuner": "ctrl+shift+g",
+  "hotkeyControlCenter": "off",
+  "hotkeySettings": "off",
+  "hotkeyLyricsToggle": "off",
+  "hotkeyLyricsOffsetMinus": "off",
+  "hotkeyLyricsOffsetPlus": "off",
   "dockOpacity": 1.0,
   "dockCornerRadius": 24.0,
   "iconSize": 48.0,
   "maxScale": 1.45,
   "bottomMargin": 12,
+  "dockAutoHide": 0,
   "autoStart": false,
   "dock_pinned_apps": [
     { "name": "File Explorer", "path": "C:\\Windows\\explorer.exe", "args": "", "iconPath": "", "iconIndex": 0 },
     { "name": "Notepad", "path": "C:\\Windows\\System32\\notepad.exe", "args": "", "iconPath": "", "iconIndex": 0 },
     { "name": "Calculator", "path": "C:\\Windows\\System32\\calc.exe", "args": "", "iconPath": "", "iconIndex": 0 }
   ],
+  "clockShowSeconds": true,
+  "clockUse12Hour": false,
+  "musicShowLyrics": true,
   "widgets": {
-    "clock": { "enabled": true, "locked": false, "x": -1, "y": -1 },
-    "music": { "enabled": true, "locked": false, "x": -1, "y": -1 },
-    "lyric": { "enabled": false, "locked": false, "x": -1, "y": -1 }
+    "clock": { "enabled": true, "locked": false, "hasSavedPos": false, "scale": 1.0, "opacity": 1.0 },
+    "music": { "enabled": true, "locked": false, "hasSavedPos": false, "scale": 1.0, "opacity": 1.0 },
+    "lyric": { "enabled": false, "locked": false, "hasSavedPos": false, "scale": 1.0, "opacity": 1.0 },
+    "sysMonitor": { "enabled": false, "locked": false, "hasSavedPos": false, "scale": 1.0, "opacity": 1.0 },
+    "note": { "enabled": false, "locked": false, "hasSavedPos": false, "scale": 1.0, "opacity": 1.0 }
   },
   "wallpaper": {
     "enabled": false,
     "path": "",
     "fitMode": 0,
-    "volume": 0.0
+    "volume": 0.0,
+    "pauseOnBattery": true,
+    "shaderMode": 0
   }
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $StageDir "config.json"), $DefaultConfig, [System.Text.UTF8Encoding]::new($false))
 
-Write-Host "[5/5] 压缩便携发布包..." -ForegroundColor Cyan
+Write-Host "[5/5] 压缩便携发布包并生成 SHA256SUMS.txt..." -ForegroundColor Cyan
 Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
+
+$zipHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$exeHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+$tapHash = if (Test-Path $TapDllPath) { (Get-FileHash -Path $TapDllPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { "" }
+$shaLines = @(
+    "$zipHash  $(Split-Path -Leaf $ZipPath)",
+    "$exeHash  Vellum.exe"
+)
+if ($tapHash) {
+    $shaLines += "$tapHash  TaskbarTap.dll"
+}
+[System.IO.File]::WriteAllText($ShaPath, ($shaLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
 
 $ExeSizeKB = [math]::Round((Get-Item $ExePath).Length / 1KB, 1)
 $ZipSizeKB = [math]::Round((Get-Item $ZipPath).Length / 1KB, 1)
 Write-Host "打包完成！" -ForegroundColor Green
 Write-Host "  EXE : $ExePath ($ExeSizeKB KB)"
 Write-Host "  ZIP : $ZipPath ($ZipSizeKB KB)"
+Write-Host "  SHA : $ShaPath"

@@ -58,8 +58,12 @@ void VSyncScheduler::SetSuspended(bool suspended) {
     bool prev = m_suspended.exchange(suspended, std::memory_order_acq_rel);
     if (suspended) {
         m_animating.store(false, std::memory_order_release);
-    } else if (prev && m_animating.load(std::memory_order_acquire) && m_wakeEvent) {
-        SetEvent(m_wakeEvent);
+    } else if (prev) {
+        // 退出全屏/唤醒时主动推动一帧让恢复淡入和界面重绘不漏帧
+        m_animating.store(true, std::memory_order_release);
+        if (m_wakeEvent) {
+            SetEvent(m_wakeEvent);
+        }
     }
 }
 
@@ -85,10 +89,16 @@ void VSyncScheduler::WorkerLoop() {
             continue;
         }
 
-        // 与当前显示器刷新率精准同步（60/120/144/240Hz）
+        // 模态菜单或消息阻塞期间主线程尚未消化上一帧时，休眠退避避免以 144/240Hz 空刷 DwmFlush
+        if (m_framePending.load(std::memory_order_acquire)) {
+            Sleep(16);
+            continue;
+        }
+
+        // 与当前显示器刷新率精准同步（60/120/144/240Hz）；息屏/RDP 下 DwmFlush 失败时 33ms 温和退避避免 125Hz 空转
         HRESULT hr = DwmFlush();
         if (FAILED(hr)) {
-            Sleep(8);
+            Sleep(33);
         }
 
         if (m_stop.load(std::memory_order_acquire)) {

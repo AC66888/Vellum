@@ -59,7 +59,7 @@ void DockWindow::LoadAppearanceFromConfig() {
     }
     const auto& cfg = m_ctx->ConfigMgr().Config();
     m_baseIconSize = std::clamp(cfg.iconSize, 32.0f, 72.0f);
-    m_maxScale = std::clamp(cfg.maxScale, 1.15f, 1.8f);
+    m_maxScale = std::clamp(cfg.maxScale, 1.0f, 2.0f);
     m_capsuleRadius = std::clamp(cfg.dockCornerRadius, 8.0f, 28.0f);
     m_userOpacity = std::clamp(cfg.dockOpacity, 0.35f, 1.0f);
     m_iconSpacing = std::clamp(cfg.dockIconSpacing, 4.0f, 24.0f);
@@ -433,6 +433,7 @@ bool DockWindow::Create(AppContext& ctx, Callbacks callbacks) {
         return false;
     }
     ApplyDockFramelessDwm(m_overlayHwnd);
+    ctx.ApplyCaptureAffinity(m_overlayHwnd);
 
     // 2. 纯交互碰撞窗：WS_EX_LAYERED + alpha=1（肉眼全透且 100% 接收鼠标与拖放）+ SetWindowRgn 贴合可见胶囊区
     m_hitHwnd = CreateWindowExW(
@@ -552,6 +553,7 @@ void DockWindow::Destroy() {
     if (m_overlayHwnd) {
         KillTimer(m_overlayHwnd, kTimerSmartEdgePoll);
         KillTimer(m_overlayHwnd, kTimerSmartLeave);
+        KillTimer(m_overlayHwnd, kTimerAutoHidePoll);
     }
     ClosePreview();
     m_renderer.Shutdown();
@@ -652,12 +654,16 @@ void DockWindow::UpdateLayoutMetrics(bool snapGeometry) {
     const float padAcross = vertical ? m_capsulePadX : m_capsulePadY;
 
     const bool taskbarHidden = m_ctx && m_ctx->ConfigMgr().Config().hideSystemTaskbar;
-    // 任务栏被隐藏后 rcWork 会扩展到全屏，dock 就会贴在屏幕最底部，
-    // 和自绘任务栏完全重叠。这里按原生任务栏的高度把底边收回来。
+    // 任务栏被隐藏后 rcWork 会扩展到全屏：优先对齐真实状态栏顶边，无状态栏时回退 48 DIP
     RECT anchorSource = taskbarHidden ? m_monitorArea : m_workArea;
     if (taskbarHidden) {
-        const int nativeBarPx = static_cast<int>(std::lround(48.0f * m_dpiScale));
-        anchorSource.bottom -= nativeBarPx;
+        const int barTopPx = m_ctx ? m_ctx->StatusBarTopPx() : 0;
+        if (barTopPx > m_monitorArea.top + 80) {
+            anchorSource.bottom = std::min(anchorSource.bottom, static_cast<LONG>(barTopPx - 2));
+        } else {
+            const int nativeBarPx = static_cast<int>(std::lround(48.0f * m_dpiScale));
+            anchorSource.bottom -= nativeBarPx;
+        }
     }
     const RECT& anchorRect = anchorSource;
     const int anchorW = anchorRect.right - anchorRect.left;
@@ -825,10 +831,11 @@ void DockWindow::UpdateLayoutMetrics(bool snapGeometry) {
                 cursor += m_dropGap.value;
             }
             if (m_items[i].section != m_items[i - 1].section) {
-                m_separatorXs.push_back(cursor + m_separatorGap * 0.5f);
-                cursor += m_separatorGap;
+                const float sepStep = m_separatorGap * layoutScale;
+                m_separatorXs.push_back(cursor + sepStep * 0.5f);
+                cursor += sepStep;
             } else {
-                cursor += m_iconSpacing;
+                cursor += m_iconSpacing * layoutScale;
             }
         }
         const float scaledSize = effIcon * m_items[i].scale.value;
@@ -903,13 +910,10 @@ void DockWindow::SyncWindowBounds() {
             ? static_cast<float>(m_monitorArea.bottom - m_overlayY)
             : static_cast<float>(m_monitorArea.top - (m_overlayY + m_overlayH));
     }
+    // 贴边自动隐藏：hiddenDist 本身已携带正确符号（Bottom/Right 为正，Top/Left 为负），直接按主/交叉轴平移
     const int hidePx = static_cast<int>(std::lround(m_hideShift.value * hiddenDist));
-    const int shiftX = IsVerticalEdge(m_edge)
-        ? (m_edge == DockEdge::Left ? hidePx : -hidePx)
-        : 0;
-    const int shiftY = IsVerticalEdge(m_edge)
-        ? 0
-        : (m_edge == DockEdge::Bottom ? hidePx : -hidePx);
+    const int shiftX = IsVerticalEdge(m_edge) ? hidePx : 0;
+    const int shiftY = IsVerticalEdge(m_edge) ? 0 : hidePx;
     const int newX = m_overlayX + shiftX;
     const int newY = m_overlayY + shiftY;
     const int newW = m_overlayW;
@@ -1122,7 +1126,14 @@ bool DockWindow::StepAndRender(float dt) {
     state.capsuleRadius = m_capsuleRadius;
     state.baseIconSize = m_baseIconSize * m_layoutIconScale;
     state.globalOpacity = m_opacity.value * m_userOpacity;
-    state.isLightTheme = m_isLightTheme;
+    state.isLightTheme = m_ctx ? m_ctx->CurrentThemePalette().isLight : m_isLightTheme;
+    if (m_ctx) {
+        const ThemePalette pal = m_ctx->CurrentThemePalette();
+        state.themeSurfaceFill = pal.surfaceFill;
+        state.themeAccent = pal.accent;
+        state.themeTextPrimary = pal.textPrimary;
+        state.themeHighlightTop = pal.innerHighlightTop;
+    }
     state.isDragHovering = m_isDragHovering;
     state.reflection = m_reflection;
     state.reflectionRatio = m_reflectionRatio;
@@ -1255,15 +1266,29 @@ void DockWindow::ApplyAppearanceConfig() {
         return;
     }
     LoadAppearanceFromConfig();
+    m_ctx->ApplyCaptureAffinity(m_overlayHwnd);
     m_lastOverlayW = 0;
     m_lastOverlayH = 0;
     m_lastBackdropW = 0;
     m_lastBackdropH = 0;
     UpdateLayoutMetrics(true);
     SyncWindowBounds();
+    UpdateAutoHide(0.0f);
     EvaluateSmartHide();
     m_dirty = true;
     m_ctx->RequestFrame();
+}
+
+void DockWindow::ToggleSummon() {
+    if (!m_ctx || !m_overlayHwnd) return;
+    if (m_autoHide) {
+        m_summoned = !m_summoned;
+        m_leaveGraceMs = 0.0f;
+        m_hideShift.target = m_summoned ? 0.0f : 1.0f;
+        m_lastOverlayW = 0;
+        m_dirty = true;
+        m_ctx->RequestFrame();
+    }
 }
 
 void DockWindow::OnDeviceLost() {
@@ -1548,9 +1573,14 @@ void DockWindow::StartPreview(int iconIndex) {
     auto reqSeq = m_previewReqSeq;
     HWND targetOverlay = m_overlayHwnd;
     std::wstring exeNameStr(exeName);
+    std::wstring groupKeyStr = item.groupKey;
+    std::wstring itemNameLower = item.name;
+    std::transform(itemNameLower.begin(), itemNameLower.end(), itemNameLower.begin(), [](wchar_t c) {
+        return static_cast<wchar_t>(std::towlower(c));
+    });
     auto* req = new PreviewRequest();
     req->owner = this;
-    req->itemKey = L"dock:" + item.targetPath;
+    req->itemKey = L"dock:" + (!groupKeyStr.empty() ? groupKeyStr : item.targetPath);
     req->appPath = item.targetPath;
     req->fallbackTitle = item.name;
     req->anchorCenterX = iconPt.x;
@@ -1565,14 +1595,19 @@ void DockWindow::StartPreview(int iconIndex) {
         }
     };
 
-    // 异步共享线程池枚举目标进程窗口，不捕获裸 this，彻底杜绝 UAF
-    const bool posted = WorkerPool::Instance().Post([reqSeq, targetOverlay, seq, exeNameStr = std::move(exeNameStr), req]() {
+    // 异步共享线程池枚举目标进程窗口（支持 PWA / AUMID 精准分组匹配，不再混入无关浏览器窗口）
+    const bool posted = WorkerPool::Instance().Post([reqSeq, targetOverlay, seq, exeNameStr = std::move(exeNameStr),
+                                                     groupKeyStr = std::move(groupKeyStr), itemNameLower = std::move(itemNameLower), req]() {
         struct EnumCtx {
             const wchar_t* exeName = nullptr;
+            std::wstring groupKey;
+            std::wstring nameLow;
             std::vector<HWND> found;
         };
         EnumCtx ec{};
         ec.exeName = exeNameStr.c_str();
+        ec.groupKey = groupKeyStr;
+        ec.nameLow = itemNameLower;
         EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
             auto* c = reinterpret_cast<EnumCtx*>(lp);
             if (!IsWindowVisible(hwnd)) { return TRUE; }
@@ -1597,6 +1632,46 @@ void DockWindow::StartPreview(int iconIndex) {
             }
             CloseHandle(hProc);
             if (!match) { return TRUE; }
+
+            // 对 PWA（groupKey 为 pwa: 或 aumid:）按窗口属性存储精准过滤，避免匹配到普通浏览器窗口
+            if (c->groupKey.rfind(L"pwa:", 0) == 0 || c->groupKey.rfind(L"aumid:", 0) == 0) {
+                std::wstring aumidLow;
+                Microsoft::WRL::ComPtr<IPropertyStore> ps;
+                if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&ps))) && ps) {
+                    PROPVARIANT pv;
+                    PropVariantInit(&pv);
+                    if (SUCCEEDED(ps->GetValue(PKEY_AppUserModel_ID, &pv))) {
+                        if (pv.vt == VT_LPWSTR && pv.pwszVal) {
+                            aumidLow = pv.pwszVal;
+                            std::transform(aumidLow.begin(), aumidLow.end(), aumidLow.begin(), [](wchar_t ch) {
+                                return static_cast<wchar_t>(std::towlower(ch));
+                            });
+                        }
+                        PropVariantClear(&pv);
+                    }
+                }
+                bool pwaMatched = false;
+                if (c->groupKey.rfind(L"aumid:", 0) == 0) {
+                    pwaMatched = (!aumidLow.empty() && (L"aumid:" + aumidLow) == c->groupKey);
+                } else {
+                    const size_t colon = c->groupKey.rfind(L':');
+                    const std::wstring id = (colon != std::wstring::npos) ? c->groupKey.substr(colon + 1) : L"";
+                    if (!id.empty() && aumidLow.find(id) != std::wstring::npos) {
+                        pwaMatched = true;
+                    } else if (!c->nameLow.empty()) {
+                        wchar_t wt[256]{};
+                        if (GetWindowTextW(hwnd, wt, 256) > 0) {
+                            std::wstring wtl = wt;
+                            std::transform(wtl.begin(), wtl.end(), wtl.begin(), [](wchar_t ch) {
+                                return static_cast<wchar_t>(std::towlower(ch));
+                            });
+                            pwaMatched = (wtl.find(c->nameLow) != std::wstring::npos);
+                        }
+                    }
+                }
+                if (!pwaMatched) { return TRUE; }
+            }
+
             wchar_t title[256]{};
             if (GetWindowTextW(hwnd, title, 256) > 0) {
                 c->found.push_back(hwnd);
@@ -2064,27 +2139,17 @@ void DockWindow::EvaluateSmartHide() {
     if (!m_overlayHwnd || m_autoHide || !m_isVisible || m_externalDragLocked) {
         return;
     }
-    if (m_edge != DockEdge::Bottom) {
-        if (m_smartObstructed) {
-            m_smartObstructed = false;
-            m_smartSummoned = false;
-            m_hideShift.target = 0.0f;
-            KillTimer(m_overlayHwnd, kTimerSmartEdgePoll);
-            if (m_ctx) m_ctx->RequestFrame();
-        }
-        return;
-    }
 
     const LONG safeH = static_cast<LONG>(std::lround((m_capsuleThickness + m_bottomHeadroom + 8.0f) * m_dpiScale));
-    const LONG thresholdY = m_monitorArea.bottom - safeH;
     const DWORD selfPid = GetCurrentProcessId();
 
     struct OverlapCtx {
         RECT mon;
-        LONG thresholdY;
+        DockEdge edge;
+        LONG safeH;
         DWORD selfPid;
         bool obstructed;
-    } octx{ m_monitorArea, thresholdY, selfPid, false };
+    } octx{ m_monitorArea, m_edge, safeH, selfPid, false };
 
     EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
         auto* c = reinterpret_cast<OverlapCtx*>(lp);
@@ -2110,8 +2175,19 @@ void DockWindow::EvaluateSmartHide() {
             if (!GetWindowRect(hwnd, &rc)) return TRUE;
         }
         if (rc.right <= rc.left || rc.bottom <= rc.top) return TRUE;
-        if (rc.right <= c->mon.left || rc.left >= c->mon.right) return TRUE;
-        if (IsZoomed(hwnd) || rc.bottom > c->thresholdY) {
+        if (rc.right <= c->mon.left || rc.left >= c->mon.right ||
+            rc.bottom <= c->mon.top || rc.top >= c->mon.bottom) return TRUE;
+
+        bool overlaps = IsZoomed(hwnd) != FALSE;
+        if (!overlaps) {
+            switch (c->edge) {
+            case DockEdge::Bottom: overlaps = rc.bottom > (c->mon.bottom - c->safeH); break;
+            case DockEdge::Top:    overlaps = rc.top < (c->mon.top + c->safeH); break;
+            case DockEdge::Left:   overlaps = rc.left < (c->mon.left + c->safeH); break;
+            default:               overlaps = rc.right > (c->mon.right - c->safeH); break;
+            }
+        }
+        if (overlaps) {
             c->obstructed = true;
             return FALSE;
         }
@@ -2158,6 +2234,10 @@ void DockWindow::UpdateAutoHide(float dt) {
         if (!want) {
             m_hideShift.value = 0.0f;
             m_hideShift.velocity = 0.0f;
+            if (m_overlayHwnd) KillTimer(m_overlayHwnd, kTimerAutoHidePoll);
+        } else if (m_overlayHwnd) {
+            // 关键修复：隐藏后 VSync 休眠时必须有轻量边缘唤醒定时器，杜绝 dockAutoHide 永久消失死锁
+            SetTimer(m_overlayHwnd, kTimerAutoHidePoll, 90, nullptr);
         }
         m_lastOverlayW = 0;
         m_dirty = true;
@@ -2166,18 +2246,23 @@ void DockWindow::UpdateAutoHide(float dt) {
     if (!m_autoHide) {
         return;
     }
+    if (m_overlayHwnd) {
+        SetTimer(m_overlayHwnd, kTimerAutoHidePoll, 90, nullptr);
+    }
 
     POINT pt{};
     if (!GetCursorPos(&pt)) {
         return;
     }
-    constexpr LONG kEdgePx = 2;
+    constexpr LONG kEdgePx = 3;
+    const bool inH = (pt.x >= m_monitorArea.left && pt.x <= m_monitorArea.right);
+    const bool inV = (pt.y >= m_monitorArea.top && pt.y <= m_monitorArea.bottom);
     bool atEdge = false;
     switch (m_edge) {
-    case DockEdge::Bottom: atEdge = pt.y >= m_workArea.bottom - kEdgePx; break;
-    case DockEdge::Top:    atEdge = pt.y <= m_workArea.top + kEdgePx; break;
-    case DockEdge::Left:   atEdge = pt.x <= m_workArea.left + kEdgePx; break;
-    default:               atEdge = pt.x >= m_workArea.right - kEdgePx; break;
+    case DockEdge::Bottom: atEdge = inH && pt.y >= m_monitorArea.bottom - kEdgePx; break;
+    case DockEdge::Top:    atEdge = inH && pt.y <= m_monitorArea.top + kEdgePx; break;
+    case DockEdge::Left:   atEdge = inV && pt.x <= m_monitorArea.left + kEdgePx; break;
+    default:               atEdge = inV && pt.x >= m_monitorArea.right - kEdgePx; break;
     }
 
     if (atEdge) {
@@ -2191,7 +2276,7 @@ void DockWindow::UpdateAutoHide(float dt) {
         }
     } else if (m_summoned) {
         const bool overDock = m_isHovering || m_previewOpen ||
-                              (m_pressIndex >= 0) || m_isDraggingIcon;
+                              (m_pressIndex >= 0) || m_isDraggingIcon || m_externalDragLocked;
         if (overDock) {
             m_leaveGraceMs = 0.0f;
         } else {
@@ -2217,6 +2302,9 @@ void DockWindow::ShowIconContextMenu(int index, POINT screenPt) {
     if (hasIcon) {
         const size_t uidx = static_cast<size_t>(index);
         const auto kind = m_items[uidx].kind;
+        const bool isVert = IsVerticalEdge(m_edge);
+        const wchar_t* movePrevLabel = isVert ? L"向上移动" : L"向左移动";
+        const wchar_t* moveNextLabel = isVert ? L"向下移动" : L"向右移动";
         if (kind == DockItemKind::RecycleBin) {
             AppendMenuW(hMenu, MF_STRING, kMenuIdOpenRecycle, L"打开回收站");
             AppendMenuW(hMenu, MF_STRING, kMenuIdEmptyRecycle, L"清空回收站");
@@ -2229,8 +2317,8 @@ void DockWindow::ShowIconContextMenu(int index, POINT screenPt) {
         } else if (kind == DockItemKind::PinnedFolder) {
             AppendMenuW(hMenu, MF_STRING, kMenuIdLaunchNew, L"打开文件夹");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(hMenu, MF_STRING, kMenuIdMoveLeft, L"向左移动");
-            AppendMenuW(hMenu, MF_STRING, kMenuIdMoveRight, L"向右移动");
+            AppendMenuW(hMenu, MF_STRING, kMenuIdMoveLeft, movePrevLabel);
+            AppendMenuW(hMenu, MF_STRING, kMenuIdMoveRight, moveNextLabel);
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(hMenu, MF_STRING, kMenuIdUnpin, L"从 Dock 移除");
         } else if (kind == DockItemKind::RunningApp) {
@@ -2241,8 +2329,8 @@ void DockWindow::ShowIconContextMenu(int index, POINT screenPt) {
         } else {
             AppendMenuW(hMenu, MF_STRING, kMenuIdLaunchNew, L"打开新实例");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(hMenu, MF_STRING, kMenuIdMoveLeft, L"向左移动");
-            AppendMenuW(hMenu, MF_STRING, kMenuIdMoveRight, L"向右移动");
+            AppendMenuW(hMenu, MF_STRING, kMenuIdMoveLeft, movePrevLabel);
+            AppendMenuW(hMenu, MF_STRING, kMenuIdMoveRight, moveNextLabel);
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(hMenu, MF_STRING, kMenuIdUnpin, L"从 Dock 移除");
         }
@@ -2678,12 +2766,14 @@ LRESULT DockWindow::HandleOverlayMessage(UINT msg, WPARAM wParam, LPARAM lParam)
         HDROP hDrop = reinterpret_cast<HDROP>(wParam);
         POINT dropPt{};
         DragQueryPoint(hDrop, &dropPt);
-        const float dropDipX = static_cast<float>(dropPt.x) / m_dpiScale;
+        const bool vertDrop = IsVerticalEdge(m_edge);
+        const float dropDipAlong = static_cast<float>(vertDrop ? dropPt.y : dropPt.x) / m_dpiScale;
         int insertAtPinned = -1;
         int pinnedSeen = 0;
         for (const auto& it : m_items) {
             if (it.kind == DockItemKind::PinnedApp) {
-                if (insertAtPinned < 0 && dropDipX < it.centerX) {
+                const float itemAlong = vertDrop ? it.centerY : it.centerX;
+                if (insertAtPinned < 0 && dropDipAlong < itemAlong) {
                     insertAtPinned = pinnedSeen;
                 }
                 ++pinnedSeen;
@@ -2729,6 +2819,14 @@ LRESULT DockWindow::HandleOverlayMessage(UINT msg, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_TIMER: {
+        if (wParam == kTimerAutoHidePoll) {
+            if (!m_autoHide) {
+                KillTimer(m_overlayHwnd, kTimerAutoHidePoll);
+                return 0;
+            }
+            UpdateAutoHide(0.09f);
+            return 0;
+        }
         if (wParam == kTimerSmartEdgePoll) {
             if (!m_smartObstructed || m_smartSummoned || !m_isVisible || m_externalDragLocked) {
                 KillTimer(m_overlayHwnd, kTimerSmartEdgePoll);
@@ -2736,8 +2834,18 @@ LRESULT DockWindow::HandleOverlayMessage(UINT msg, WPARAM wParam, LPARAM lParam)
                 return 0;
             }
             POINT pt{};
-            if (GetCursorPos(&pt) && pt.y >= m_monitorArea.bottom - 2 &&
-                pt.x >= m_monitorArea.left && pt.x <= m_monitorArea.right) {
+            bool edgeHit = false;
+            if (GetCursorPos(&pt)) {
+                const bool inH = (pt.x >= m_monitorArea.left && pt.x <= m_monitorArea.right);
+                const bool inV = (pt.y >= m_monitorArea.top && pt.y <= m_monitorArea.bottom);
+                switch (m_edge) {
+                case DockEdge::Bottom: edgeHit = inH && pt.y >= m_monitorArea.bottom - 2; break;
+                case DockEdge::Top:    edgeHit = inH && pt.y <= m_monitorArea.top + 2; break;
+                case DockEdge::Left:   edgeHit = inV && pt.x <= m_monitorArea.left + 2; break;
+                default:               edgeHit = inV && pt.x >= m_monitorArea.right - 2; break;
+                }
+            }
+            if (edgeHit) {
                 const ULONGLONG now = GetTickCount64();
                 if (m_edgeTouchAt == 0) {
                     m_edgeTouchAt = now;
@@ -2771,7 +2879,14 @@ LRESULT DockWindow::HandleOverlayMessage(UINT msg, WPARAM wParam, LPARAM lParam)
                 ScreenToClient(m_overlayHwnd, &c);
                 const float dx = static_cast<float>(c.x) / m_dpiScale;
                 const float dy = static_cast<float>(c.y) / m_dpiScale;
-                overDock = IsPointInInteractiveArea(dx, dy) || (pt.y >= m_monitorArea.bottom - 4);
+                bool onEdge = false;
+                switch (m_edge) {
+                case DockEdge::Bottom: onEdge = pt.y >= m_monitorArea.bottom - 4; break;
+                case DockEdge::Top:    onEdge = pt.y <= m_monitorArea.top + 4; break;
+                case DockEdge::Left:   onEdge = pt.x <= m_monitorArea.left + 4; break;
+                default:               onEdge = pt.x >= m_monitorArea.right - 4; break;
+                }
+                overDock = IsPointInInteractiveArea(dx, dy) || onEdge;
             }
             if (overDock) {
                 m_smartLeaveAt = 0;

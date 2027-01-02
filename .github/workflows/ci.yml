@@ -3,6 +3,7 @@ name: Windows CI
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
 
@@ -26,7 +27,9 @@ jobs:
       - name: Package Portable Artifact
         shell: pwsh
         run: |
-          $stage = "dist/Vellum-ci-win64-portable"
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "ci" }
+          $stage = "dist/Vellum-v$tag-win64-portable"
+          $zip = "$stage.zip"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "build/Release/Vellum.exe" "$stage/Vellum.exe"
           Copy-Item "build/Release/TaskbarTap.dll" "$stage/TaskbarTap.dll"
@@ -34,11 +37,15 @@ jobs:
           Copy-Item "LICENSE" "$stage/LICENSE"
           if (Test-Path "glass_profile.json") { Copy-Item "glass_profile.json" "$stage/glass_profile.json" }
           if (Test-Path "shaders") { Copy-Item "shaders" "$stage/shaders" -Recurse }
-          New-Item -ItemType File -Force -Path "$stage/portable.flag" | Out-Null
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Vellum-ci-win64-portable.zip" -Force
+          [System.IO.File]::WriteAllText("$stage/portable.flag", "portable=1`n", [System.Text.UTF8Encoding]::new($false))
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("dist/SHA256SUMS.txt", "$hash  $(Split-Path -Leaf $zip)`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: Upload Portable Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Vellum-win64-portable
-          path: dist/Vellum-ci-win64-portable.zip
+          path: |
+            dist/Vellum-*-win64-portable.zip
+            dist/SHA256SUMS.txt

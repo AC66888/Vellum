@@ -294,15 +294,18 @@ bool IconCache::ResolveDroppedFile(const std::wstring& filePath, ResolvedAppInfo
     return true;
 }
 
-std::wstring IconCache::MakeCacheKey(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex) {
+std::wstring IconCache::MakeCacheKey(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex, UINT targetSize) {
     std::wstring key = iconPath.empty() ? appPath : iconPath;
     std::transform(key.begin(), key.end(), key.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     key.push_back(L'|');
     key += std::to_wstring(iconIndex);
+    key.push_back(L'|');
+    key += std::to_wstring(targetSize);
     return key;
 }
 
-HICON IconCache::ExtractHighResIcon(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex) {
+HICON IconCache::ExtractHighResIcon(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex, bool& outIsFallback) {
+    outIsFallback = false;
     HICON hIcon = nullptr;
     UINT iconId = 0;
 
@@ -326,7 +329,28 @@ HICON IconCache::ExtractHighResIcon(const std::wstring& appPath, const std::wstr
         return sfi.hIcon;
     }
 
+    outIsFallback = true;
     return CopyIcon(LoadIconW(nullptr, IDI_APPLICATION));
+}
+
+void IconCache::TrimIfNeeded() {
+    while (m_cache.size() >= kMaxCacheEntries) {
+        auto oldest = m_cache.end();
+        uint64_t oldestSeq = UINT64_MAX;
+        for (auto it = m_cache.begin(); it != m_cache.end(); ++it) {
+            auto lit = m_lastUsed.find(it->first);
+            const uint64_t seq = (lit != m_lastUsed.end()) ? lit->second : 0;
+            if (seq < oldestSeq) {
+                oldestSeq = seq;
+                oldest = it;
+            }
+        }
+        if (oldest == m_cache.end()) {
+            break;
+        }
+        m_lastUsed.erase(oldest->first);
+        m_cache.erase(oldest);
+    }
 }
 
 ComPtr<ID2D1Bitmap1> IconCache::CreateBitmapFromHIcon(
@@ -353,34 +377,51 @@ ComPtr<ID2D1Bitmap1> IconCache::GetIconBitmap(
     const std::wstring& iconPath,
     int iconIndex,
     UINT targetSize) {
-    std::wstring key = MakeCacheKey(appPath, iconPath, iconIndex);
+    std::wstring key = MakeCacheKey(appPath, iconPath, iconIndex, targetSize);
     auto it = m_cache.find(key);
     if (it != m_cache.end() && it->second) {
+        m_lastUsed[key] = ++m_accessSeq;
         return it->second;
     }
 
     ComPtr<ID2D1Bitmap1> bmp;
+    bool isFallback = false;
     // 优先使用 Win10/11 原生 IShellItemImageFactory（完美支持 UWP/Modern/高分图标）
     if (iconPath.empty()) {
         bmp = TryExtractViaShellItemFactory(d2dContext, wicFactory, appPath, targetSize);
     }
 
     if (!bmp) {
-        HICON hIcon = ExtractHighResIcon(appPath, iconPath, iconIndex);
+        HICON hIcon = ExtractHighResIcon(appPath, iconPath, iconIndex, isFallback);
         if (hIcon) {
             bmp = CreateBitmapFromHIcon(d2dContext, wicFactory, hIcon, targetSize);
             DestroyIcon(hIcon);
         }
     }
 
-    if (bmp) {
+    // 提取失败回退到通用 IDI_APPLICATION 时不永久污染缓存，下次允许重试
+    if (bmp && !isFallback) {
+        TrimIfNeeded();
         m_cache[key] = bmp;
+        m_lastUsed[key] = ++m_accessSeq;
     }
     return bmp;
 }
 
 void IconCache::Evict(const std::wstring& appPath, const std::wstring& iconPath, int iconIndex) {
-    m_cache.erase(MakeCacheKey(appPath, iconPath, iconIndex));
+    std::wstring prefix = iconPath.empty() ? appPath : iconPath;
+    std::transform(prefix.begin(), prefix.end(), prefix.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    prefix.push_back(L'|');
+    prefix += std::to_wstring(iconIndex);
+    prefix.push_back(L'|');
+    for (auto it = m_cache.begin(); it != m_cache.end(); ) {
+        if (it->first.rfind(prefix, 0) == 0) {
+            m_lastUsed.erase(it->first);
+            it = m_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 ComPtr<ID2D1Bitmap1> IconCache::GetCachedByAppKey(const std::wstring& appKey) const {
@@ -391,18 +432,24 @@ ComPtr<ID2D1Bitmap1> IconCache::GetCachedByAppKey(const std::wstring& appKey) co
 
 void IconCache::PutCachedByAppKey(const std::wstring& appKey, ComPtr<ID2D1Bitmap1> bmp) {
     if (!appKey.empty() && bmp) {
-        m_cache[L"appkey:" + appKey] = std::move(bmp);
+        TrimIfNeeded();
+        const std::wstring k = L"appkey:" + appKey;
+        m_cache[k] = std::move(bmp);
+        m_lastUsed[k] = ++m_accessSeq;
     }
 }
 
 void IconCache::EvictByAppKey(const std::wstring& appKey) {
     if (!appKey.empty()) {
-        m_cache.erase(L"appkey:" + appKey);
+        const std::wstring k = L"appkey:" + appKey;
+        m_cache.erase(k);
+        m_lastUsed.erase(k);
     }
 }
 
 void IconCache::Clear() {
     m_cache.clear();
+    m_lastUsed.clear();
 }
 
 } // namespace lg

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <functional>
+#include <string>
 
 namespace lg {
 
@@ -12,12 +13,21 @@ public:
         std::function<void()> onOpenSettings;
         std::function<void()> onOpenControlCenter;
         std::function<void()> onOpenLauncher;
+        std::function<std::wstring()> launcherHotkeyLabel;
+        std::function<bool()> isDockEnabled;
+        std::function<void()> onToggleDock;
         std::function<bool()> isStatusBarEnabled;
         std::function<void()> onToggleStatusBar;
         std::function<bool()> isClockWidgetEnabled;
         std::function<bool()> isMusicWidgetEnabled;
+        std::function<bool()> isLyricWidgetEnabled;
+        std::function<bool()> isSysMonitorWidgetEnabled;
+        std::function<bool()> isNoteWidgetEnabled;
         std::function<void()> onToggleClockWidget;
         std::function<void()> onToggleMusicWidget;
+        std::function<void()> onToggleLyricWidget;
+        std::function<void()> onToggleSysMonitorWidget;
+        std::function<void()> onToggleNoteWidget;
         std::function<void()> onToggleDesktopIcons;
         std::function<bool()> isTaskbarHidden;
         std::function<void()> onToggleTaskbarHidden;
@@ -35,6 +45,7 @@ public:
     TrayIcon& operator=(const TrayIcon&) = delete;
 
     bool Initialize(HWND hostHwnd, Callbacks callbacks);
+    bool RestoreAfterExplorerRestart();
     void Shutdown();
     void HandleMessage(LPARAM lParam);
 

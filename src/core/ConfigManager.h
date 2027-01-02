@@ -1,5 +1,6 @@
 #pragma once
 
+#include <climits>
 #include <string>
 #include <vector>
 
@@ -14,20 +15,29 @@ struct DockAppItem {
 };
 
 struct WidgetConfig {
+    static constexpr int kUnsetPos = INT_MIN;
+
     bool enabled = true;
     bool locked = false;
-    int x = -1;
-    int y = -1;
+    bool hasSavedPos = false;
+    int x = kUnsetPos;
+    int y = kUnsetPos;
+    float scale = 1.0f;
+    float opacity = 1.0f;
 };
 
 struct WallpaperConfig {
     bool enabled = false;
     std::wstring path;
-    int fitMode = 0; // 0=Fill, 1=Fit, 2=Center
+    int fitMode = 0;           // 0=Fill, 1=Fit, 2=Center
     float volume = 0.0f;
+    bool pauseOnBattery = true;
+    int shaderMode = 0;        // 0=文件模式, 1=内置HLSL极光流光, 2=内置HLSL深海琉光
 };
 
 struct AppConfig {
+    int schemaVersion = 2;
+
     bool dockEnabled = true;
     bool statusBarEnabled = true;
 
@@ -35,6 +45,11 @@ struct AppConfig {
     std::vector<std::string> taskbarOrder;        // 状态栏应用自定义顺序（归一化路径 UTF-8）
     bool onlineLyricsEnabled = true;
     bool enableNcmCdpSync = false;                // 默认关闭：显式开启才向网易云注入 --remote-debugging-port=9222 并同步进度
+    bool lyricsWhitelistBrowsers = false;         // 允许浏览器音乐网页/本地播放器显示歌词
+    bool lyricsShowTranslation = true;            // 优先显示双语翻译歌词
+    int lyricsOffsetMs = 0;                       // 歌词时间轴微调 (-5000..+5000 ms)
+    int lyricMode = 0;                            // 0=全屏电影PV, 1=桌面底部双行KTV字幕
+    int lyricMood = 0;                            // 持久化花体风格 (0..4)
 
     float dockOpacity = 1.0f;
     float dockCornerRadius = 20.0f;
@@ -56,6 +71,9 @@ struct AppConfig {
     bool hideSystemTaskbar = false;
     bool reserveBarWorkArea = true;    // 隐藏主屏原生任务栏时，保留底栏高度作为工作区安全边距（防止最大化窗口底部被遮挡）
     bool hideSecondaryTaskbars = false;// 默认 false：多显示器副屏保留 Windows 原生任务栏
+    int statusBarAutoHide = 0;         // 0=常显 1=贴边自动隐藏 2=智能避让(Intellihide)
+    bool statusBarShowMetrics = false; // 融合底栏显示 CPU/RAM 迷你状态胶囊
+    bool statusBarSecondaryMonitors = false; // 副屏独立液态玻璃底栏
 
     // 融合体验与外观配置
     std::string themePreset = "frost";       // frost / deep_teal / obsidian / sand / clear
@@ -64,10 +82,15 @@ struct AppConfig {
     bool excludeFromCapture = false;         // 录屏隐藏（WDA_EXCLUDEFROMCAPTURE）
     bool winKeyLucentFirst = false;          // 默认不拦截 Win 键，保持原生开始菜单与启动台独立
 
-    // 全局热键预设（支持关闭与改键防冲突）
-    std::string hotkeyLauncher = "alt+space";     // alt+space / ctrl+space / win+shift+space / off
-    std::string hotkeyDock = "win+insert";        // win+insert / alt+d / off
-    std::string hotkeyGlassTuner = "ctrl+shift+g";// ctrl+shift+g / off
+    // 全局热键（支持任意组合键如 ctrl+alt+space / win+shift+l / off）
+    std::string hotkeyLauncher = "alt+space";
+    std::string hotkeyDock = "win+insert";
+    std::string hotkeyGlassTuner = "ctrl+shift+g";
+    std::string hotkeyControlCenter = "off";
+    std::string hotkeySettings = "off";
+    std::string hotkeyLyricsToggle = "off";
+    std::string hotkeyLyricsOffsetMinus = "off";
+    std::string hotkeyLyricsOffsetPlus = "off";
 
     bool dockShowLaunchpad = true;
     bool dockShowSettings = true;
@@ -81,6 +104,13 @@ struct AppConfig {
     WidgetConfig clockWidget;
     WidgetConfig musicWidget;
     WidgetConfig lyricWidget;
+    WidgetConfig sysMonitorWidget{ false, false, false, WidgetConfig::kUnsetPos, WidgetConfig::kUnsetPos, 1.0f, 1.0f };
+    WidgetConfig noteWidget{ false, false, false, WidgetConfig::kUnsetPos, WidgetConfig::kUnsetPos, 1.0f, 1.0f };
+    bool clockShowSeconds = true;
+    bool clockUse12Hour = false;
+    bool musicShowLyrics = true;
+    std::wstring noteText = L"双击或右键编辑便签\n· 支持番茄钟计时";
+
     std::wstring weatherCity;
     double weatherLat = 0.0;
     double weatherLon = 0.0;
@@ -106,7 +136,8 @@ public:
     static std::wstring Utf8ToWide(const std::string& s);
 
 private:
-    void SeedDefaultApps();
+    bool ParseFromPath(const std::wstring& path, AppConfig& outCfg) const;
+    void SeedDefaultApps(AppConfig& cfg) const;
 
     std::wstring m_configPath;
     AppConfig m_config;

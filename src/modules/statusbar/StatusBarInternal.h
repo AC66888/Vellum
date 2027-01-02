@@ -11,16 +11,19 @@
 
 #include <UIAutomation.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <propkey.h>
 #include <propsys.h>
 #include <shellapi.h>
 #include <windowsx.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <shlwapi.h>
 #include <shellscalingapi.h>
 #include <tlhelp32.h>
 #pragma comment(lib, "Shcore.lib")
 #pragma comment(lib, "OleAut32.lib")
+#pragma comment(lib, "Imm32.lib")
 
 #include <algorithm>
 #include <atomic>

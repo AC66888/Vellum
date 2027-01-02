@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <objbase.h>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -12,11 +13,11 @@
 
 namespace lg {
 
-// 轻量共享后台线程池：收敛零散 std::thread::detach()，空闲阻塞零 CPU，退出可控 join
+// 轻量共享后台线程池：收敛零散 std::thread::detach()，统一初始化 COM MTA，空闲阻塞零 CPU，退出可控 join
 class WorkerPool {
 public:
-    static constexpr size_t kDefaultThreads = 4;
-    static constexpr size_t kMaxQueuedTasks = 256;
+    static constexpr size_t kDefaultThreads = 6;
+    static constexpr size_t kMaxQueuedTasks = 384;
 
     static WorkerPool& Instance() {
         static WorkerPool pool;
@@ -48,6 +49,11 @@ public:
         m_queue.push_back(std::move(task));
         m_cv.notify_one();
         return true;
+    }
+
+    bool IsStopping() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_stopping;
     }
 
     void Shutdown() {
@@ -99,13 +105,14 @@ private:
 
     void WorkerLoop() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         for (;;) {
             std::function<void()> task;
             {
                 std::unique_lock<std::mutex> lock(m_mtx);
                 m_cv.wait(lock, [this]() { return m_stopping || !m_queue.empty(); });
                 if (m_stopping && m_queue.empty()) {
-                    return;
+                    break;
                 }
                 task = std::move(m_queue.front());
                 m_queue.pop_front();
@@ -116,6 +123,9 @@ private:
                 }
             } catch (...) {
             }
+        }
+        if (SUCCEEDED(hrCom)) {
+            CoUninitialize();
         }
     }
 

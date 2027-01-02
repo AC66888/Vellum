@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Vellum VERSION 1.1.0 LANGUAGES CXX)
+project(Vellum VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,6 +32,8 @@ set(SOURCES
     src/modules/widgets/ClockWidget.cpp
     src/modules/widgets/MusicWidget.cpp
     src/modules/widgets/LyricWidget.cpp
+    src/modules/widgets/SystemMonitorWidget.cpp
+    src/modules/widgets/NoteWidget.cpp
     src/modules/widgets/WidgetManager.cpp
     src/modules/control_center/AudioController.cpp
     src/modules/control_center/BrightnessController.cpp
@@ -80,11 +82,11 @@ if(MSVC)
         /await:strict
         /external:anglebrackets
         /external:W0
-        $<$<CONFIG:Release>:/O2 /Oi /GL /Gy /Gw>
+        $<$<CONFIG:Release>:/O2 /Oi /GL /Gy /Gw /Zi>
     )
     target_link_options(Vellum PRIVATE
         /MANIFEST:NO
-        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /DEBUG:FULL>
     )
 endif()
 
@@ -121,6 +123,10 @@ target_link_libraries(Vellum PRIVATE
     psapi
     propsys
     wbemuuid
+    imm32
+    iphlpapi
+    powrprof
+    shcore
 )
 
 # 原生 Windows 11 任务栏 XAML 透明桥接 DLL（官方 InitializeXamlDiagnosticsEx 协议，零挂钩、退出自动还原）
@@ -147,12 +153,10 @@ if(MSVC)
         /EHsc
         /external:anglebrackets
         /external:W0
-        $<$<CONFIG:Release>:/O2 /Oi /GL /Gy /Gw>
+        $<$<CONFIG:Release>:/O2 /Oi /GL /Gy /Gw /Zi>
     )
     target_link_options(TaskbarTap PRIVATE
-        /LTCG
-        /OPT:REF
-        /OPT:ICF
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /DEBUG:FULL>
     )
 endif()
 
@@ -171,6 +175,8 @@ if(VELLUM_BUILD_TESTS)
     add_executable(VellumTests
         tests/vellum_unit_tests.cpp
         src/core/ConfigManager.cpp
+        src/core/IconCache.cpp
+        src/modules/launcher/AppIndex.cpp
     )
     target_include_directories(VellumTests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -201,7 +207,13 @@ if(VELLUM_BUILD_TESTS)
         shlwapi
         shell32
         ole32
+        oleaut32
         user32
+        gdi32
+        comctl32
+        propsys
+        d2d1
+        windowscodecs
     )
     add_test(NAME VellumCoreUnitTests COMMAND VellumTests)
 endif()

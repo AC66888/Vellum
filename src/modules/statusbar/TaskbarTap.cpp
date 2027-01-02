@@ -40,6 +40,7 @@ std::mutex g_traySpyMtx;
 HWND g_subclassedTray = nullptr;
 UINT g_msgTrayRelay = 0;
 UINT g_msgShellHookTap = 0;
+UINT g_msgTapDetach = 0;
 
 // 在 explorer.exe 进程内将 HICON 光栅化为 32x32 预乘 BGRA 像素，杜绝跨进程传递裸 HICON
 bool RasterizeHIconToPremulBgra32(HICON hIcon, uint8_t outPixels[lg::kTrayIconBytes]) {
@@ -297,6 +298,12 @@ LRESULT CALLBACK TraySpySubclassProc(
                 ++g_traySpyMem->lastFlashSeq;
             }
         }
+    } else if (g_msgTapDetach != 0 && msg == g_msgTapDetach) {
+        if (g_subclassedTray == hwnd) {
+            RemoveWindowSubclass(hwnd, &TraySpySubclassProc, kTraySpySubclassId);
+            g_subclassedTray = nullptr;
+        }
+        return 1;
     } else if (g_msgTrayRelay != 0 && msg == g_msgTrayRelay) {
         lg::TrayRelayCmd cmd{};
         {
@@ -354,20 +361,25 @@ inline void ApplyTaskbarAccentInProcess(HWND tray, int state, DWORD color) {
 void ApplyTaskbarAppearance() {
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!tray) {
-        WriteTapStatus("Appearance: tray not found");
         return;
     }
 
-    const LONG_PTR exStyle = GetWindowLongPtrW(tray, GWL_EXSTYLE);
-    if ((exStyle & WS_EX_LAYERED) == 0) {
-        SetWindowLongPtrW(tray, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
+    // 当 Vellum 主动隐藏了原生任务栏（SW_HIDE / Alpha=0）时，绝不覆盖 Alpha=255 或开启亚克力，避免与隐藏策略打架导致任务栏闪现
+    if (IsWindowVisible(tray)) {
+        const LONG_PTR exStyle = GetWindowLongPtrW(tray, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_LAYERED) == 0) {
+            SetWindowLongPtrW(tray, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
+        }
+        BYTE curAlpha = 255;
+        DWORD curFlags = 0;
+        if (!GetLayeredWindowAttributes(tray, nullptr, &curAlpha, &curFlags) ||
+            (curFlags & LWA_ALPHA) == 0 || curAlpha > 0) {
+            SetLayeredWindowAttributes(tray, 0, 255, LWA_ALPHA);
+            const int backdropNone = 1;  // DWMSBT_NONE
+            DwmSetWindowAttribute(tray, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &backdropNone, sizeof(backdropNone));
+            ApplyTaskbarAccentInProcess(tray, 4 /*ACCENT_ENABLE_ACRYLICBLURBEHIND*/, 0x00000000u);
+        }
     }
-    // 255 = 完全不透明，可见度交给 AccentPolicy 的 GradientColor 控制
-    SetLayeredWindowAttributes(tray, 0, 255, LWA_ALPHA);
-
-    const int backdropNone = 1;  // DWMSBT_NONE
-    DwmSetWindowAttribute(tray, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &backdropNone, sizeof(backdropNone));
-    ApplyTaskbarAccentInProcess(tray, 4 /*ACCENT_ENABLE_ACRYLICBLURBEHIND*/, 0x00000000u);
 
     // 无损子类化 Shell_TrayWnd 旁路监听 WM_COPYDATA(dwData == 1) 捕获真实后台托盘图标
     EnsureTraySpySharedMem();
@@ -377,31 +389,46 @@ void ApplyTaskbarAppearance() {
     if (g_msgShellHookTap == 0) {
         g_msgShellHookTap = RegisterWindowMessageW(L"SHELLHOOK");
     }
+    if (g_msgTapDetach == 0) {
+        g_msgTapDetach = RegisterWindowMessageW(L"Vellum_TaskbarTap_Detach");
+    }
     if (g_subclassedTray != tray) {
         if (g_subclassedTray) {
-            RemoveWindowSubclass(g_subclassedTray, &TraySpySubclassProc, kTraySpySubclassId);
+            if (GetWindowThreadProcessId(g_subclassedTray, nullptr) == GetCurrentThreadId()) {
+                RemoveWindowSubclass(g_subclassedTray, &TraySpySubclassProc, kTraySpySubclassId);
+            } else if (g_msgTapDetach != 0) {
+                DWORD_PTR res = 0;
+                SendMessageTimeoutW(g_subclassedTray, g_msgTapDetach, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+            }
+            g_subclassedTray = nullptr;
         }
         if (SetWindowSubclass(tray, &TraySpySubclassProc, kTraySpySubclassId, 0)) {
             g_subclassedTray = tray;
-            // 在后台线程非阻塞广播两次 TaskbarCreated（立即 + 1.5s 后补发一次），确保全部存量后台应用重新推送图标与回调信息
             const UINT msgCreated = RegisterWindowMessageW(L"TaskbarCreated");
             if (msgCreated != 0) {
+                g_moduleRefCount.fetch_add(1, std::memory_order_relaxed);
                 std::thread([msgCreated]() {
                     SendNotifyMessageW(HWND_BROADCAST, msgCreated, 0, 0);
                     Sleep(1500);
                     SendNotifyMessageW(HWND_BROADCAST, msgCreated, 0, 0);
+                    g_moduleRefCount.fetch_sub(1, std::memory_order_acq_rel);
                 }).detach();
             }
         }
     }
-    WriteTapStatus("Appearance: layered + acrylic + tray spy applied in explorer");
 }
 
 void RestoreTaskbarAppearance() {
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (g_subclassedTray) {
-        RemoveWindowSubclass(g_subclassedTray, &TraySpySubclassProc, kTraySpySubclassId);
-        g_subclassedTray = nullptr;
+        // RemoveWindowSubclass 只能在创建 Shell_TrayWnd 的 UI 线程上调用，跨线程委派至 g_msgTapDetach 彻底杜绝竞态崩溃
+        if (GetWindowThreadProcessId(g_subclassedTray, nullptr) == GetCurrentThreadId()) {
+            RemoveWindowSubclass(g_subclassedTray, &TraySpySubclassProc, kTraySpySubclassId);
+            g_subclassedTray = nullptr;
+        } else if (g_msgTapDetach != 0 && IsWindow(g_subclassedTray)) {
+            DWORD_PTR res = 0;
+            SendMessageTimeoutW(g_subclassedTray, g_msgTapDetach, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+        }
     }
     {
         std::lock_guard<std::mutex> lock(g_traySpyMtx);
@@ -433,16 +460,17 @@ struct HiddenUiEntry {
 };
 
 void WriteTapStatus(const char* text) {
+#ifdef _DEBUG
     PWSTR localAppData = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData) {
-        std::wstring dir = std::wstring(localAppData) + L"\\LiquidGlass";
+        std::wstring dir = std::wstring(localAppData) + L"\\Vellum";
         CoTaskMemFree(localAppData);
         CreateDirectoryW(dir.c_str(), nullptr);
         std::wstring path = dir + L"\\tap_status.txt";
         WIN32_FILE_ATTRIBUTE_DATA fad{};
         auto mode = std::ios::app;
         if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
-            if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 256u * 1024u) {
+            if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 64u * 1024u) {
                 mode = std::ios::trunc;
             }
         }
@@ -451,6 +479,9 @@ void WriteTapStatus(const char* text) {
             ofs << text << "\n";
         }
     }
+#else
+    (void)text;
+#endif
 }
 
 class TaskbarTapSite final : public IObjectWithSite, public IVisualTreeServiceCallback2 {
@@ -524,11 +555,13 @@ public:
             StartWatcherThread();
             Microsoft::WRL::ComPtr<IVisualTreeService3> vtsCopy = m_vts;
             Microsoft::WRL::ComPtr<TaskbarTapSite> selfRef(this);
+            g_moduleRefCount.fetch_add(1, std::memory_order_relaxed);
             std::thread([vtsCopy, selfRef]() {
                 Sleep(150);
                 if (!selfRef->m_restored.load(std::memory_order_acquire)) {
                     vtsCopy->AdviseVisualTreeChange(selfRef.Get());
                 }
+                g_moduleRefCount.fetch_sub(1, std::memory_order_acq_rel);
             }).detach();
         }
         return S_OK;

@@ -36,6 +36,7 @@ public:
     void OnDesktopShown();
     void RefreshTheme(bool isLightTheme);
     void RefreshDisplayGeometry();
+    void ApplyCaptureAffinity();
     void OnDeviceLost();
     void OnDeviceRestored();
 
@@ -71,14 +72,11 @@ protected:
 
 private:
     static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-    static LRESULT CALLBACK BackdropWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     LRESULT HandleOverlayMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     bool CreateRenderResources();
     void ReleaseRenderResources();
     bool BindBackBuffer();
-    void ApplyBackdropAcrylic(bool isLightTheme);
-    void UpdateBackdropRoundRegion();
     void SyncBounds(bool elevateAboveDesktop);
     void SampleBackdropLuminance();
     void DrawGlassCapsule(ID2D1DeviceContext* dc);
@@ -88,7 +86,6 @@ private:
     AppContext* m_ctx = nullptr;
     HostCallbacks m_callbacks;
 
-    HWND m_backdropHwnd = nullptr;
     HWND m_overlayHwnd = nullptr;
 
     Microsoft::WRL::ComPtr<IDXGISwapChain1> m_swapChain;
@@ -101,13 +98,13 @@ private:
     float m_heightDip = 110.0f;
     float m_cornerRadiusDip = 22.0f;
     float m_dpiScale = 1.0f;
+    float m_userScale = 1.0f;
+    float m_userOpacity = 1.0f;
 
     int m_posX = 0;
     int m_posY = 0;
     int m_widthPx = 240;
     int m_heightPx = 110;
-    int m_lastRegionW = 0;
-    int m_lastRegionH = 0;
 
     bool m_isLightTheme = false;
     bool m_useDarkInk = false;

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -17,6 +19,8 @@
 #include "core/TrayIcon.h"
 #include "core/VSyncScheduler.h"
 #include "core/WindowPreviewPopup.h"
+#include "modules/control_center/AudioController.h"
+#include "modules/control_center/BrightnessController.h"
 
 namespace lg {
 
@@ -27,6 +31,9 @@ public:
     static constexpr UINT kMsgDeferredHideTaskbar = WM_APP + 108;
     static constexpr UINT kMsgDeferredHideTaskbarDone = WM_APP + 109;
     static constexpr UINT kMsgWinKeyTap = WM_APP + 110;
+    static constexpr UINT kMsgAudioNotify = WM_APP + 111;
+    static constexpr UINT kMsgBrightnessNotify = WM_APP + 112;
+    static constexpr int kHotkeySlotCount = 8;
 
     AppContext() = default;
     ~AppContext();
@@ -42,10 +49,19 @@ public:
         std::function<bool()> isClockEnabled,
         std::function<bool()> isMusicEnabled,
         std::function<void()> onToggleClock,
-        std::function<void()> onToggleMusic);
+        std::function<void()> onToggleMusic,
+        std::function<bool()> isLyricEnabled = {},
+        std::function<void()> onToggleLyric = {},
+        std::function<bool()> isSysMonEnabled = {},
+        std::function<void()> onToggleSysMon = {},
+        std::function<bool()> isNoteEnabled = {},
+        std::function<void()> onToggleNote = {});
     void SetStatusBarTrayHandlers(
         std::function<bool()> isStatusBarEnabled,
         std::function<void()> onToggleStatusBar);
+    void SetDockTrayHandlers(
+        std::function<bool()> isDockEnabled,
+        std::function<void()> onToggleDockEnabled);
     void SetQuickPanelHandlers(
         std::function<void()> onToggleControlCenter,
         std::function<void()> onToggleLauncher,
@@ -53,9 +69,20 @@ public:
     void SetDockSummonHandler(std::function<void()> onToggleDock);
     void SetDockEnabledHandler(std::function<void(bool)> onSetDockEnabled);
     void SetLauncherStateHandlers(std::function<bool()> isOpen, std::function<void()> closeNow);
+    void SetGlassTunerHandlers(
+        std::function<void()> onToggleGlassTuner,
+        std::function<void()> onDisplayChanged = {},
+        std::function<void()> onDeviceLost = {});
     void SetGlassTunerHandler(std::function<void()> onToggleGlassTuner);
+    void SetLyricsHotkeyHandlers(
+        std::function<void()> onToggleLyrics,
+        std::function<void(int deltaMs)> onAdjustOffset);
 
-    // Lucent 风格融合主题与全局开关控制
+    // 通用任意全局组合键解析与可读格式化（支持单元测试）
+    static bool ParseHotkeySpec(const std::string& spec, UINT& outMods, UINT& outVk);
+    static std::wstring FormatHotkeyLabel(const std::string& spec);
+
+    // 融合主题与全局开关控制
     ThemePalette CurrentThemePalette() const;
     void SetThemePreset(const std::string& preset);
     void SetUnifiedBarMode(bool enabled);
@@ -65,8 +92,10 @@ public:
     void SetReserveBarWorkArea(bool enabled);
     void SetHideSecondaryTaskbars(bool enabled);
     void SetNcmCdpSyncEnabled(bool enabled);
-    // slot: 0=Launcher, 1=Dock, 2=GlassTuner; status: 0=off, 1=active, 2=conflict
+    // slot: 0=Launcher, 1=Dock, 2=GlassTuner, 3=ControlCenter, 4=Settings, 5=LyricsToggle, 6=LyricsOffset-, 7=LyricsOffset+
+    // status: 0=off, 1=active, 2=conflict
     void SetHotkeyPreset(int slot, const std::string& preset);
+    std::string HotkeySpec(int slot) const;
     int HotkeyStatus(int slot) const;
     void RebindHotKeys();
     void ApplyCaptureAffinity(HWND hwnd) const;
@@ -80,12 +109,12 @@ public:
     bool NotifyDockExternalDragDrop(const std::wstring& path, const std::wstring& name, const std::wstring& aumid, bool isUwp, POINT screenPt);
     HWND LastExternalForegroundHwnd() const { return m_lastExternalForegroundHwnd; }
 
-    // 全局瞬态浮窗互斥管理器（控制中心 / 托盘浮窗 / Dock预览 / 状态栏预览 / 启动台打开任一即自动关闭其他）
+    // 全局瞬态浮窗互斥管理器
     void RegisterTransientPopupCloser(void* owner, std::function<void()> closer);
     void UnregisterTransientPopupCloser(void* owner);
     void NotifyTransientPopupOpened(void* owner);
 
-    // 截图覆盖窗 Z 序退让（不隐藏 UI，仅让位于截图工具栏下方并暂停 Topmost/底边唤醒）
+    // 截图覆盖窗 Z 序退让
     HWND ActiveScreenshotOverlay() const { return m_activeScreenshotOverlay; }
     void RegisterScreenshotYieldHandler(void* owner, std::function<void(HWND screenshotHwnd)> handler);
     void UnregisterScreenshotYieldHandler(void* owner);
@@ -95,6 +124,7 @@ public:
     void ToggleDock();
     void SetSystemTaskbarHidden(bool hidden);
     void ForceRestoreSystemTaskbar();
+    void NotifyDisplayGeometryChanged();
     void RequestFrame();
     void TrimProcessMemory();
     void HandleDeviceLost();
@@ -105,6 +135,8 @@ public:
     ConfigManager& ConfigMgr() { return m_config; }
     IconCache& Icons() { return m_icons; }
     MediaService& Media() { return m_media; }
+    AudioController& Audio() { return m_audio; }
+    BrightnessController& Brightness() { return m_brightness; }
     VSyncScheduler& Scheduler() { return m_scheduler; }
     WindowPreviewPopup& Preview() { return m_preview; }
     SystemEventMonitor& Monitor() { return m_monitor; }
@@ -121,17 +153,25 @@ public:
     bool HasAnyFlashingApp() const { return !m_flashingExes.empty(); }
     ULONGLONG FlashStartMs(const std::wstring& exeLower) const;
 
-    // 毫秒级 ShellHook 事件分发（HSHELL_WINDOWCREATED / DESTROYED / ACTIVATED / FLASH）
+    // 毫秒级 ShellHook 事件分发
     void RegisterShellWindowListener(void* token, std::function<void(UINT event, HWND hwnd)> cb);
     void UnregisterShellWindowListener(void* token);
 
     bool IsLightTheme() const { return m_isLightTheme; }
     bool IsFullscreen() const { return m_monitor.IsFullscreen(); }
+    bool IsSessionPaused() const { return m_sessionLocked || m_displayOff; }
+    bool IsOnBattery() const { return m_onBattery; }
 
 private:
+    static constexpr UINT_PTR kTimerDeviceRetry = 9101;
+    static constexpr UINT_PTR kTimerMediaKeepAlive = 9102;
+
     static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleHostMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     void ProcessRenderFrame();
+    void BroadcastSessionPowerState();
+    void UpdateBatteryState();
+    void AttemptDeviceRecreate();
 
     HINSTANCE m_hInstance = nullptr;
     HWND m_hostHwnd = nullptr;
@@ -140,6 +180,8 @@ private:
     ConfigManager m_config;
     IconCache m_icons;
     MediaService m_media;
+    AudioController m_audio;
+    BrightnessController m_brightness;
     SystemEventMonitor m_monitor;
     HPOWERNOTIFY m_powerNotify = nullptr;
     bool m_wtsRegistered = false;
@@ -150,6 +192,8 @@ private:
     std::function<int()> m_statusBarTopProvider;
 
     std::vector<std::unique_ptr<IModule>> m_modules;
+    std::function<bool()> m_isDockEnabled;
+    std::function<void()> m_onToggleDockEnabled;
     std::function<bool()> m_isStatusBarEnabled;
     std::function<void()> m_onToggleStatusBar;
     std::function<void()> m_onToggleControlCenter;
@@ -160,6 +204,10 @@ private:
     std::function<bool()> m_isLauncherOpen;
     std::function<void()> m_closeLauncherNow;
     std::function<void()> m_onToggleGlassTuner;
+    std::function<void()> m_onGlassTunerDisplayChanged;
+    std::function<void()> m_onGlassTunerDeviceLost;
+    std::function<void()> m_onToggleLyricsHotkey;
+    std::function<void(int)> m_onAdjustLyricsOffset;
     std::function<bool(POINT)> m_onDockExtDragMove;
     std::function<void()> m_onDockExtDragLeave;
     std::function<bool(const std::wstring&, const std::wstring&, const std::wstring&, bool, POINT)> m_onDockExtDragDrop;
@@ -170,12 +218,25 @@ private:
     std::vector<std::pair<void*, std::function<void(UINT, HWND)>>> m_shellWindowListeners;
     std::function<bool()> m_isClockWidgetEnabled;
     std::function<bool()> m_isMusicWidgetEnabled;
+    std::function<bool()> m_isLyricWidgetEnabled;
+    std::function<bool()> m_isSysMonitorWidgetEnabled;
+    std::function<bool()> m_isNoteWidgetEnabled;
     std::function<void()> m_onToggleClockWidget;
     std::function<void()> m_onToggleMusicWidget;
+    std::function<void()> m_onToggleLyricWidget;
+    std::function<void()> m_onToggleSysMonitorWidget;
+    std::function<void()> m_onToggleNoteWidget;
     bool m_isLightTheme = false;
     bool m_shellHookRegistered = false;
     UINT m_msgShellHook = 0;
-    int m_hotkeyStatus[3] = { 0, 0, 0 };
+    UINT m_msgTaskbarCreated = 0;
+    std::array<int, kHotkeySlotCount> m_hotkeyStatus{};
+    bool m_recoveringDeviceLost = false;
+    int m_deviceRetryCount = 0;
+    bool m_sessionLocked = false;
+    bool m_displayOff = false;
+    bool m_onBattery = false;
+    bool m_frameRequestedDuringDispatch = false;
     std::unordered_set<std::wstring> m_flashingExes;
     std::unordered_map<std::wstring, ULONGLONG> m_flashStartMs;
     LARGE_INTEGER m_startupQpc{};

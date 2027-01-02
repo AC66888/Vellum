@@ -173,6 +173,7 @@ bool LyricWidget::Create(AppContext& ctx) {
     }
 
     SyncBounds(false);
+    m_ctx->ApplyCaptureAffinity(m_hwnd);
 
     // 内存优化：SwapChain / DirectComposition 显存按需延迟创建（仅在真正播放音乐时分配，暂停自动释放）
     IDWriteFactory* dw = m_ctx->Graphics().DWriteFactory();
@@ -180,6 +181,25 @@ bool LyricWidget::Create(AppContext& ctx) {
         Destroy();
         return false;
     }
+
+    auto resolveFontFamily = [&](std::initializer_list<const wchar_t*> candidates) -> const wchar_t* {
+        Microsoft::WRL::ComPtr<IDWriteFontCollection> sysFonts;
+        if (SUCCEEDED(dw->GetSystemFontCollection(&sysFonts)) && sysFonts) {
+            for (const wchar_t* name : candidates) {
+                UINT32 idx = 0;
+                BOOL exists = FALSE;
+                if (SUCCEEDED(sysFonts->FindFamilyName(name, &idx, &exists)) && exists) {
+                    return name;
+                }
+            }
+        }
+        return L"Microsoft YaHei UI";
+    };
+
+    const wchar_t* serifFont = resolveFontFamily({ L"FZXiaoBiaoSong-B05S", L"STSong", L"SimSun", L"Microsoft YaHei UI" });
+    const wchar_t* brushFont = resolveFontFamily({ L"STXingkai", L"STKaiti", L"KaiTi", L"Microsoft YaHei UI" });
+    const wchar_t* monoFont  = resolveFontFamily({ L"Cascadia Mono", L"Consolas", L"Segoe UI" });
+    const wchar_t* kaitiFont = resolveFontFamily({ L"STKaiti", L"KaiTi", L"Microsoft YaHei UI" });
 
     auto makeFmt = [&](const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight,
                        DWRITE_TEXT_ALIGNMENT align,
@@ -195,18 +215,27 @@ bool LyricWidget::Create(AppContext& ctx) {
         return true;
     };
 
-    // 高级优雅衬线（方正小标宋，精准还原参考视频的书卷电影感）+ 华文行楷焦点字 + 等宽时间码
-    if (!makeFmt(L"FZXiaoBiaoSong-B05S", 48.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtSerifS) ||
-        !makeFmt(L"FZXiaoBiaoSong-B05S", 70.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtSerifM) ||
-        !makeFmt(L"FZXiaoBiaoSong-B05S", 94.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtSerifL) ||
-        !makeFmt(L"FZXiaoBiaoSong-B05S", 118.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtSerifXL) ||
-        !makeFmt(L"STXingkai", 116.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtBrushXL) ||
-        !makeFmt(L"Cascadia Mono", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtHudMono) ||
-        !makeFmt(L"STKaiti", 19.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, m_fmtSubKaiti)) {
+    // 高级优雅衬线回退链 + 华文行楷回退链 + KTV 底部双语字幕格式
+    if (!makeFmt(serifFont, 48.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtSerifS) ||
+        !makeFmt(serifFont, 70.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtSerifM) ||
+        !makeFmt(serifFont, 94.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtSerifL) ||
+        !makeFmt(serifFont, 118.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtSerifXL) ||
+        !makeFmt(brushFont, 116.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtBrushXL) ||
+        !makeFmt(monoFont, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtHudMono) ||
+        !makeFmt(kaitiFont, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, m_fmtSubKaiti) ||
+        !makeFmt(L"Microsoft YaHei UI", 28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, m_fmtKtvMain) ||
+        !makeFmt(L"Microsoft YaHei UI", 16.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, m_fmtKtvSub)) {
         Destroy();
         return false;
     }
     m_fmtSubKaiti->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    m_fmtKtvMain->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    m_fmtKtvSub->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    const auto& cfg = m_ctx->ConfigMgr().Config();
+    m_lyricMode = std::clamp(cfg.lyricMode, 0, 1);
+    m_showTranslation = cfg.lyricsShowTranslation;
+    m_mood = static_cast<MoodTheme>(std::clamp(cfg.lyricMood, 0, 4));
 
     ApplyMoodPalette(D2D1::ColorF(0.68f, 0.88f, 1.0f, 1.0f), false);
     m_fullscreenHidden = m_ctx->IsFullscreen();
@@ -227,7 +256,10 @@ void LyricWidget::Destroy() {
     m_prevScene.glyphs.clear();
     m_hudLayout.Reset();
     m_nextLayout.Reset();
+    m_transLayout.Reset();
 
+    m_fmtKtvSub.Reset();
+    m_fmtKtvMain.Reset();
     m_fmtSubKaiti.Reset();
     m_fmtHudMono.Reset();
     m_fmtBrushXL.Reset();
@@ -249,7 +281,29 @@ void LyricWidget::Destroy() {
 void LyricWidget::CycleStyle() {
     m_manualMoodOverride = true;
     m_mood = static_cast<MoodTheme>((static_cast<int>(m_mood) + 1) % 5);
+    if (m_ctx) {
+        m_ctx->ConfigMgr().Config().lyricMood = static_cast<int>(m_mood);
+        m_ctx->ConfigMgr().Save();
+    }
     const MediaState& media = m_ctx ? m_ctx->Media().State() : MediaState{};
+    ApplyMoodPalette(media.coverAccent, media.hasCoverAccent);
+    m_cachedHud.clear();
+    RebuildCurrentScene();
+    if (m_visible) {
+        RenderFrame();
+    }
+}
+
+void LyricWidget::RefreshConfig() {
+    if (!m_ctx) return;
+    const auto& cfg = m_ctx->ConfigMgr().Config();
+    m_lyricMode = std::clamp(cfg.lyricMode, 0, 1);
+    m_showTranslation = cfg.lyricsShowTranslation;
+    m_mood = static_cast<MoodTheme>(std::clamp(cfg.lyricMood, 0, 4));
+    if (m_hwnd) {
+        m_ctx->ApplyCaptureAffinity(m_hwnd);
+    }
+    const MediaState& media = m_ctx->Media().State();
     ApplyMoodPalette(media.coverAccent, media.hasCoverAccent);
     m_cachedHud.clear();
     RebuildCurrentScene();
@@ -625,16 +679,26 @@ void LyricWidget::BuildSceneForText(const std::wstring& text, SceneCut cut, int 
 
     // 按分镜排布坐标
     if (cut == SceneCut::VerticalPoem) {
-        // 东亚诗意竖排：自上而下大小错落
+        // 东亚诗意竖排：自上而下大小错落（带视口高度 72% 钳制防长句溢出上下边界）
         float curY = 0.0f;
         for (auto& g : outScene.glyphs) {
             if (g.ch == L" ") {
-                curY += 26.0f;
+                curY += 22.0f;
+                continue;
+            }
+            curY += g.fontSize * 0.90f;
+        }
+        const float maxH = std::max(240.0f, m_heightDip * 0.72f);
+        const float vSqueeze = (curY > maxH && curY > 1.0f) ? (maxH / curY) : 1.0f;
+        curY = 0.0f;
+        for (auto& g : outScene.glyphs) {
+            if (g.ch == L" ") {
+                curY += 22.0f * vSqueeze;
                 continue;
             }
             g.x = -g.advanceW * 0.5f;
             g.y = curY;
-            curY += g.fontSize * 0.94f;
+            curY += g.fontSize * 0.90f * vSqueeze;
         }
         outScene.totalH = curY;
         for (auto& g : outScene.glyphs) {
@@ -707,6 +771,10 @@ void LyricWidget::RebuildCurrentScene() {
     if (!m_nextText.empty() && m_fmtSubKaiti) {
         dw->CreateTextLayout(m_nextText.c_str(), static_cast<UINT32>(m_nextText.size()), m_fmtSubKaiti.Get(), m_widthDip * 0.56f, 44.0f, &m_nextLayout);
     }
+    m_transLayout.Reset();
+    if (m_showTranslation && !m_currTrans.empty() && m_fmtKtvSub) {
+        dw->CreateTextLayout(m_currTrans.c_str(), static_cast<UINT32>(m_currTrans.size()), m_fmtKtvSub.Get(), m_widthDip * 0.64f, 36.0f, &m_transLayout);
+    }
 }
 
 void LyricWidget::StepAnimation(float dt) {
@@ -766,11 +834,11 @@ void LyricWidget::StepAnimation(float dt) {
     }
 
     if (m_ctx->Media().HasLyrics() && media.hasTimeline) {
-        std::wstring curr, next;
+        std::wstring curr, next, trans;
         int idx = -1;
         double prog = 0.0;
         const double posSec = m_ctx->Media().CurrentPositionSec();
-        m_ctx->Media().GetLyricTiming(posSec, curr, next, idx, prog);
+        m_ctx->Media().GetLyricTiming(posSec, curr, next, idx, prog, &trans);
 
         if (idx != m_lastLyricIdx) {
             if (!curr.empty()) {
@@ -780,6 +848,7 @@ void LyricWidget::StepAnimation(float dt) {
                     m_hasPrevScene = true;
                 }
                 m_currText = curr;
+                m_currTrans = trans;
                 m_nextText = next;
                 m_lastLyricIdx = idx;
                 ++m_cutIndex;
@@ -1023,9 +1092,62 @@ void LyricWidget::DrawMinimalHud(ID2D1DeviceContext* dc, float W, float H, float
         DrawLuminousGlyph(dc, m_hudLayout.Get(), D2D1::Point2F(W * 0.048f + 10.0f, H * 0.056f), m_inkColor, 0.62f * a, 0.0f, 0.0f);
     }
 
+    if (m_transLayout) {
+        const float sideW = W * 0.64f;
+        DrawLuminousGlyph(dc, m_transLayout.Get(), D2D1::Point2F((W - sideW) * 0.5f, H * 0.67f), m_accentColor, 0.78f * a, 0.15f, 0.0f);
+    }
     if (m_nextLayout) {
         const float sideW = W * 0.56f;
         DrawLuminousGlyph(dc, m_nextLayout.Get(), D2D1::Point2F((W - sideW) * 0.5f, H * 0.80f), m_inkColor, 0.36f * a, 0.0f, 0.0f);
+    }
+}
+
+void LyricWidget::DrawBottomKtvBar(ID2D1DeviceContext* dc, float W, float H, float a) {
+    if (!m_ctx || !m_fmtKtvMain || !m_fillBrush) return;
+    IDWriteFactory* dw = m_ctx->Graphics().DWriteFactory();
+    if (!dw || m_currText.empty()) return;
+
+    const bool hasSub = m_showTranslation && !m_currTrans.empty();
+    const std::wstring& subLine = hasSub ? m_currTrans : m_nextText;
+    const float barW = std::min(W * 0.74f, 820.0f);
+    const float barH = subLine.empty() ? 58.0f : 86.0f;
+    const float barL = (W - barW) * 0.5f;
+    // 悬停在底部底栏 / Dock 上方 86 DIP，绝不遮挡操作区
+    const float barT = H - barH - 88.0f;
+    const D2D1_RECT_F pillR = D2D1::RectF(barL, barT, barL + barW, barT + barH);
+
+    // 轻盈液态玻璃字幕底座（高可读且通透）
+    if (m_shadowBrush) {
+        m_shadowBrush->SetOpacity(0.32f * a);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(pillR, 20.0f, 20.0f), m_shadowBrush.Get());
+    }
+    m_fillBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f * a));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(pillR, 20.0f, 20.0f), m_fillBrush.Get(), 0.9f);
+
+    // 主歌词行：底色柔白 + 卡拉 OK 进度裁剪扫光高亮
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> mainLayout;
+    if (SUCCEEDED(dw->CreateTextLayout(m_currText.c_str(), static_cast<UINT32>(m_currText.size()),
+                                       m_fmtKtvMain.Get(), barW - 36.0f, 40.0f, &mainLayout)) && mainLayout) {
+        const float textX = barL + 18.0f;
+        const float textY = barT + (subLine.empty() ? 9.0f : 8.0f);
+        DWRITE_TEXT_METRICS tm{};
+        mainLayout->GetMetrics(&tm);
+
+        DrawLuminousGlyph(dc, mainLayout.Get(), D2D1::Point2F(textX, textY), m_inkColor, 0.58f * a, 0.0f, 0.0f);
+        const float sweepX = textX + tm.left + tm.widthIncludingTrailingWhitespace * std::clamp(m_smoothProgress, 0.0f, 1.0f);
+        dc->PushAxisAlignedClip(D2D1::RectF(barL, barT, sweepX, barT + 50.0f), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        DrawLuminousGlyph(dc, mainLayout.Get(), D2D1::Point2F(textX, textY), m_accentColor, 0.98f * a, 0.45f, 0.0f);
+        dc->PopAxisAlignedClip();
+    }
+
+    // 双语翻译 / 下一句预览行
+    if (!subLine.empty() && m_fmtKtvSub) {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> subLayout;
+        if (SUCCEEDED(dw->CreateTextLayout(subLine.c_str(), static_cast<UINT32>(subLine.size()),
+                                           m_fmtKtvSub.Get(), barW - 44.0f, 28.0f, &subLayout)) && subLayout) {
+            DrawLuminousGlyph(dc, subLayout.Get(), D2D1::Point2F(barL + 22.0f, barT + 50.0f),
+                              m_inkColor, (hasSub ? 0.84f : 0.48f) * a, 0.0f, 0.0f);
+        }
     }
 }
 
@@ -1037,11 +1159,15 @@ void LyricWidget::RenderFrame() {
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-    // 三层电影景深合成：1. 3x3网格漂浮封面 -> 2. 虚化退场旧句 -> 3. 锐利大小字逐字微光前景 -> 4. 极简 HUD
-    DrawFloatingGridCover(dc, m_widthDip, m_heightDip, m_masterAlpha);
-    DrawRecedingPrevScene(dc, m_widthDip, m_heightDip, m_masterAlpha);
-    DrawActiveScene(dc, m_widthDip, m_heightDip, m_masterAlpha);
-    DrawMinimalHud(dc, m_widthDip, m_heightDip, m_masterAlpha);
+    if (m_lyricMode == 1) {
+        DrawBottomKtvBar(dc, m_widthDip, m_heightDip, m_masterAlpha);
+    } else {
+        // 三层电影景深合成：1. 3x3网格漂浮封面 -> 2. 虚化退场旧句 -> 3. 锐利大小字逐字微光前景 -> 4. 极简 HUD
+        DrawFloatingGridCover(dc, m_widthDip, m_heightDip, m_masterAlpha);
+        DrawRecedingPrevScene(dc, m_widthDip, m_heightDip, m_masterAlpha);
+        DrawActiveScene(dc, m_widthDip, m_heightDip, m_masterAlpha);
+        DrawMinimalHud(dc, m_widthDip, m_heightDip, m_masterAlpha);
+    }
 
     HRESULT hr = dc->EndDraw();
     if (SUCCEEDED(hr)) {

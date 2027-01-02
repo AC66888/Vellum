@@ -16,12 +16,6 @@ bool IsScreenshotOrOverlayWindow(HWND hwnd, DWORD pid) {
     if (!hwnd) {
         return false;
     }
-    // 明确排除带有 WS_EX_LAYERED / WS_EX_TOOLWINDOW 的置顶覆盖层（各类截图遮罩、屏幕取色、浮窗）
-    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if ((exStyle & (WS_EX_LAYERED | WS_EX_TOOLWINDOW)) != 0) {
-        return true;
-    }
-
     wchar_t cls[128]{};
     if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0) {
         if (wcsstr(cls, L"ScreenClipping") != nullptr ||
@@ -29,8 +23,7 @@ bool IsScreenshotOrOverlayWindow(HWND hwnd, DWORD pid) {
             wcsstr(cls, L"Snipaste") != nullptr ||
             wcsstr(cls, L"PixPin") != nullptr ||
             wcsstr(cls, L"ScreenShot") != nullptr ||
-            wcsstr(cls, L"CaptureWnd") != nullptr ||
-            wcscmp(cls, L"TXGuiFoundation") == 0) {
+            wcsstr(cls, L"CaptureWnd") != nullptr) {
             return true;
         }
     }
@@ -63,13 +56,16 @@ bool IsScreenshotOrOverlayWindow(HWND hwnd, DWORD pid) {
                     exe == L"flameshot.exe" ||
                     exe == L"greenshot.exe" ||
                     exe == L"picpick.exe" ||
-                    exe == L"lightshot.exe" ||
-                    exe == L"wechat.exe" ||
-                    exe == L"weixin.exe" ||
-                    exe == L"qq.exe" ||
-                    exe == L"tim.exe" ||
-                    exe == L"wxwork.exe") {
+                    exe == L"lightshot.exe") {
                     match = true;
+                } else if (exe == L"wechat.exe" || exe == L"weixin.exe" ||
+                           exe == L"qq.exe" || exe == L"tim.exe" || exe == L"wxwork.exe") {
+                    // 仅将聊天软件置顶无标题栏的截图遮罩层识别为截图浮层，避免误伤普通聊天窗口
+                    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    const LONG_PTR st = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    if ((ex & WS_EX_TOPMOST) != 0 && (st & WS_CAPTION) != WS_CAPTION) {
+                        match = true;
+                    }
                 }
             }
             CloseHandle(hProc);
@@ -130,21 +126,22 @@ bool SystemEventMonitor::Initialize(Callbacks callbacks) {
         0,
         flags);
 
-    // 轻量全局键盘钩子：仅在全屏/游戏模式下监听 Win 键松开，实现「按 Win 键呼出状态栏/Dock/灵动岛」，绝不拦截按键
-    m_hookKeyboard = SetWindowsHookExW(WH_KEYBOARD_LL, &SystemEventMonitor::LowLevelKeyboardProc, nullptr, 0);
+    // 仅在需要拦截 Win 键或处于全屏游戏态时按需挂载 WH_KEYBOARD_LL，常态零全局键盘钩子（大幅降低输入延迟与杀软/反作弊误报）
+    m_hookKeyboard = nullptr;
 
     // 轻量隐藏消息窗用于 180ms 退出全屏防抖定时器，消除切屏 100~133ms 内 0<->1 闪跳
     WNDCLASSEXW dwc{};
     dwc.cbSize = sizeof(dwc);
     dwc.lpfnWndProc = &SystemEventMonitor::DebounceWndProc;
     dwc.hInstance = GetModuleHandleW(nullptr);
-    dwc.lpszClassName = L"LiquidGlassFsDebounce";
+    dwc.lpszClassName = L"VellumFsDebounce";
     RegisterClassExW(&dwc);
-    m_debounceHwnd = CreateWindowExW(0, L"LiquidGlassFsDebounce", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, dwc.hInstance, nullptr);
+    m_debounceHwnd = CreateWindowExW(0, L"VellumFsDebounce", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, dwc.hInstance, nullptr);
 
     m_isFullscreen = DetectFullscreenState();
     m_rawFullscreenCached.store(m_isFullscreen, std::memory_order_release);
     m_winSummonedAtomic.store(false, std::memory_order_release);
+    SyncKeyboardHookState();
     return m_hookForeground != nullptr;
 }
 
@@ -268,6 +265,12 @@ void SystemEventMonitor::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, L
         }
     }
 
+    if (event == EVENT_SYSTEM_MOVESIZEEND) {
+        if (m_callbacks.onRunningAppsChanged) {
+            m_callbacks.onRunningAppsChanged();
+        }
+    }
+
     if (event == EVENT_SYSTEM_FOREGROUND) {
         // 玩家点击切回游戏/全屏窗口时（超过 450ms 避开按 Win 键瞬间焦点抖动），自动取消 Win 键临时呼出并重新隐藏
         if (m_winSummoned && hwnd && (GetTickCount64() - m_winSummonedAtMs) > 450) {
@@ -298,6 +301,25 @@ void SystemEventMonitor::HoldWinSummon() {
     m_winSummoned = true;
     m_winSummonedAtomic.store(true, std::memory_order_release);
     m_winSummonedAtMs = GetTickCount64();
+    SyncKeyboardHookState();
+}
+
+void SystemEventMonitor::SetWinKeyInterceptWanted(bool wanted) {
+    m_winKeyInterceptWanted = wanted;
+    SyncKeyboardHookState();
+}
+
+void SystemEventMonitor::SyncKeyboardHookState() {
+    const bool needHook = m_winKeyInterceptWanted || m_isFullscreen || m_winSummoned ||
+                          m_rawFullscreenCached.load(std::memory_order_acquire);
+    if (needHook && !m_hookKeyboard) {
+        m_hookKeyboard = SetWindowsHookExW(WH_KEYBOARD_LL, &SystemEventMonitor::LowLevelKeyboardProc, nullptr, 0);
+    } else if (!needHook && m_hookKeyboard) {
+        UnhookWindowsHookEx(m_hookKeyboard);
+        m_hookKeyboard = nullptr;
+        m_winKeyDown = false;
+        m_winComboUsed = false;
+    }
 }
 
 bool SystemEventMonitor::IsStartMenuOrSearchWindow(HWND hwnd) {
@@ -400,6 +422,7 @@ void SystemEventMonitor::ApplyFullscreenState(bool nowFullscreen, bool rawFullsc
         return;
     }
     m_isFullscreen = nowFullscreen;
+    SyncKeyboardHookState();
     ClickAuditLog::Instance().Log("FS", "Fullscreen/Game hide state -> %d (raw=%d winSummoned=%d)",
                                   m_isFullscreen ? 1 : 0, rawFullscreen ? 1 : 0, m_winSummoned ? 1 : 0);
     if (m_callbacks.onFullscreenChanged) {
@@ -423,10 +446,12 @@ void SystemEventMonitor::ReevaluateFullscreen() {
     const bool rawFullscreen = DetectFullscreenState();
     const bool nowFullscreen = rawFullscreen && !m_winSummoned;
     if (!rawFullscreen && m_winSummoned) {
-        // 仅在切回真实普通桌面应用时清除临时呼出标记；开始菜单/搜索/桌面期间保留，避免关闭开始菜单瞬间把状态栏吞回游戏隐藏态
+        // 仅在切回真实普通桌面应用时清除临时呼出标记；同步刷新原子状态并更新键盘钩子
         HWND fg = GetForegroundWindow();
         if (fg && !IsShellOrSystemWindow(fg) && !IsDesktopHostWindow(fg)) {
             m_winSummoned = false;
+            m_winSummonedAtomic.store(false, std::memory_order_release);
+            SyncKeyboardHookState();
         }
     }
     if (nowFullscreen) {
@@ -453,7 +478,53 @@ bool SystemEventMonitor::IsGameWindow(HWND hwnd, DWORD pid) {
         return false;
     }
 
-    // 1. 常见游戏引擎窗口类名（覆盖绝大多数 Unity / Unreal / Riot / Valve / SDL / GLFW 游戏，支持无边框与最大化窗口）
+    // 0. 先解析进程路径，第一时间排除浏览器/聊天/IDE/办公/启动器，彻底避免打开含游戏名的网页或文档被误判全屏隐藏
+    std::wstring fullLow;
+    std::wstring exeLow;
+    if (HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t pathBuf[MAX_PATH]{};
+        DWORD sz = MAX_PATH;
+        if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz)) {
+            fullLow.assign(pathBuf, sz);
+            std::transform(fullLow.begin(), fullLow.end(), fullLow.begin(), [](wchar_t c) {
+                return static_cast<wchar_t>(std::towlower(c));
+            });
+            exeLow = std::filesystem::path(fullLow).filename().wstring();
+        }
+        CloseHandle(hProc);
+    }
+
+    const bool isNonGameApp =
+        exeLow == L"chrome.exe" || exeLow == L"msedge.exe" || exeLow == L"firefox.exe" ||
+        exeLow == L"brave.exe" || exeLow == L"opera.exe" || exeLow == L"vivaldi.exe" || exeLow == L"arc.exe" ||
+        exeLow == L"wechat.exe" || exeLow == L"weixin.exe" || exeLow == L"qq.exe" || exeLow == L"wxwork.exe" ||
+        exeLow == L"tim.exe" || exeLow == L"code.exe" || exeLow == L"devenv.exe" || exeLow == L"explorer.exe" ||
+        exeLow == L"antigravity.exe" || exeLow == L"trae.exe" || exeLow == L"cursor.exe" || exeLow == L"obsidian.exe" ||
+        exeLow == L"winword.exe" || exeLow == L"excel.exe" || exeLow == L"powerpnt.exe" || exeLow == L"wps.exe" ||
+        exeLow == L"wegame.exe" || exeLow == L"steam.exe" || exeLow == L"steamwebhelper.exe" ||
+        exeLow == L"epicgameslauncher.exe" || exeLow == L"bilibili.exe";
+    if (isNonGameApp) {
+        return false;
+    }
+
+    // 仅当窗口至少接近最大化或覆盖大半屏幕时才判为游戏模式（避免小窗口工具/Unity 编辑器触发全屏隐藏）
+    RECT rc{};
+    if (GetWindowRect(hwnd, &rc)) {
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) {
+            const LONG mw = std::max(1L, mi.rcMonitor.right - mi.rcMonitor.left);
+            const LONG mh = std::max(1L, mi.rcMonitor.bottom - mi.rcMonitor.top);
+            const LONG ww = rc.right - rc.left;
+            const LONG wh = rc.bottom - rc.top;
+            if (ww * 100 < mw * 75 || wh * 100 < mh * 75) {
+                return false;
+            }
+        }
+    }
+
+    // 1. 常见游戏引擎窗口类名
     wchar_t cls[128]{};
     if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0) {
         if (wcscmp(cls, L"UnityWndClass") == 0 ||
@@ -471,7 +542,28 @@ bool SystemEventMonitor::IsGameWindow(HWND hwnd, DWORD pid) {
         }
     }
 
-    // 2. 窗口标题精准识别热门国服/PC 客户端游戏（如金铲铲之战 PC版等）
+    // 2. 进程路径与文件名识别
+    if (!fullLow.empty()) {
+        if (fullLow.find(L"\\steamapps\\common\\") != std::wstring::npos ||
+            fullLow.find(L"\\wegameapps\\") != std::wstring::npos ||
+            fullLow.find(L"\\riot games\\") != std::wstring::npos ||
+            fullLow.find(L"\\epic games\\") != std::wstring::npos ||
+            fullLow.find(L"\\mihoyo\\") != std::wstring::npos ||
+            fullLow.find(L"\\hoyoverse\\") != std::wstring::npos ||
+            fullLow.find(L"\\kuro games\\") != std::wstring::npos ||
+            exeLow == L"jk.exe" || exeLow.find(L"jcc") != std::wstring::npos ||
+            exeLow == L"league of legends.exe" || exeLow.find(L"valorant") != std::wstring::npos ||
+            exeLow == L"genshinimpact.exe" || exeLow == L"yuanshen.exe" ||
+            exeLow == L"starrail.exe" || exeLow == L"zenlesszonezero.exe" ||
+            exeLow == L"naraka.exe" || exeLow == L"cs2.exe" || exeLow == L"dota2.exe" ||
+            exeLow == L"tslgame.exe" || exeLow.find(L"deltaforce") != std::wstring::npos ||
+            exeLow.find(L"b1-win64") != std::wstring::npos || exeLow == L"r5apex.exe" ||
+            exeLow == L"overwatch.exe" || exeLow == L"eldenring.exe" || exeLow == L"dnf.exe") {
+            return true;
+        }
+    }
+
+    // 3. 窗口标题兜底（已排除全部非游戏应用与非大窗）
     wchar_t title[256]{};
     if (GetWindowTextW(hwnd, title, ARRAYSIZE(title)) > 0) {
         if (wcsstr(title, L"金铲铲之战") != nullptr ||
@@ -487,51 +579,7 @@ bool SystemEventMonitor::IsGameWindow(HWND hwnd, DWORD pid) {
             return true;
         }
     }
-
-    // 3. 进程路径与文件名识别（Steam / WeGame / Riot / Epic / 米哈游 / 库洛等游戏目录）
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) {
-        return false;
-    }
-    wchar_t pathBuf[MAX_PATH]{};
-    DWORD sz = MAX_PATH;
-    bool isGame = false;
-    if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz)) {
-        std::wstring fullLow(pathBuf, sz);
-        std::transform(fullLow.begin(), fullLow.end(), fullLow.begin(), [](wchar_t c) {
-            return static_cast<wchar_t>(std::towlower(c));
-        });
-        const std::wstring exeLow = std::filesystem::path(fullLow).filename().wstring();
-
-        // 明确排除常见聊天/浏览器/办公软件
-        const bool isNonGameApp =
-            exeLow == L"chrome.exe" || exeLow == L"msedge.exe" || exeLow == L"firefox.exe" ||
-            exeLow == L"wechat.exe" || exeLow == L"weixin.exe" || exeLow == L"qq.exe" ||
-            exeLow == L"tim.exe" || exeLow == L"code.exe" || exeLow == L"explorer.exe" ||
-            exeLow == L"wegame.exe" || exeLow == L"steam.exe" || exeLow == L"steamwebhelper.exe";
-
-        if (!isNonGameApp) {
-            if (fullLow.find(L"\\steamapps\\common\\") != std::wstring::npos ||
-                fullLow.find(L"\\wegameapps\\") != std::wstring::npos ||
-                fullLow.find(L"\\riot games\\") != std::wstring::npos ||
-                fullLow.find(L"\\epic games\\") != std::wstring::npos ||
-                fullLow.find(L"\\mihoyo\\") != std::wstring::npos ||
-                fullLow.find(L"\\hoyoverse\\") != std::wstring::npos ||
-                fullLow.find(L"\\kuro games\\") != std::wstring::npos ||
-                exeLow == L"jk.exe" || exeLow.find(L"jcc") != std::wstring::npos ||
-                exeLow == L"league of legends.exe" || exeLow.find(L"valorant") != std::wstring::npos ||
-                exeLow == L"genshinimpact.exe" || exeLow == L"yuanshen.exe" ||
-                exeLow == L"starrail.exe" || exeLow == L"zenlesszonezero.exe" ||
-                exeLow == L"naraka.exe" || exeLow == L"cs2.exe" || exeLow == L"dota2.exe" ||
-                exeLow == L"tslgame.exe" || exeLow.find(L"deltaforce") != std::wstring::npos ||
-                exeLow.find(L"b1-win64") != std::wstring::npos || exeLow == L"r5apex.exe" ||
-                exeLow == L"overwatch.exe" || exeLow == L"eldenring.exe" || exeLow == L"dnf.exe") {
-                isGame = true;
-            }
-        }
-    }
-    CloseHandle(hProc);
-    return isGame;
+    return false;
 }
 
 HWND SystemEventMonitor::DetectScreenshotOverlay() const {
@@ -592,7 +640,14 @@ bool SystemEventMonitor::DetectFullscreenState() const {
         return false;
     }
 
-    // 仅将独占 D3D 全屏视为全屏游戏；严禁把 QUNS_BUSY 判为全屏（Win+Shift+S / 微信截图 / 录屏覆盖层会触发 QUNS_BUSY 导致整个程序消失）
+    // 按显示器隔离全屏判定：仅当前台全屏/游戏窗位于主屏时才隐藏主屏 Vellum，副屏看视频/PPT 绝不误杀主屏底栏与 Dock
+    HMONITOR fgMonitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    HMONITOR primaryMonitor = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    if (fgMonitor != primaryMonitor) {
+        return false;
+    }
+
+    // 仅将独占 D3D 全屏视为全屏游戏；严禁把 QUNS_BUSY 判为全屏
     QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
     if (SUCCEEDED(SHQueryUserNotificationState(&state))) {
         if (state == QUNS_RUNNING_D3D_FULL_SCREEN) {
@@ -600,7 +655,7 @@ bool SystemEventMonitor::DetectFullscreenState() const {
         }
     }
 
-    // 游戏模式自动识别：无论独占全屏、无边框还是窗口最大化（如金铲铲之战 PC 版），一律自动隐藏浮层
+    // 游戏模式自动识别
     if (IsGameWindow(fg, pid)) {
         return true;
     }
@@ -610,10 +665,9 @@ bool SystemEventMonitor::DetectFullscreenState() const {
         return false;
     }
 
-    HMONITOR monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(monitor, &mi)) {
+    if (!GetMonitorInfoW(fgMonitor, &mi)) {
         return false;
     }
 
@@ -624,6 +678,23 @@ bool SystemEventMonitor::DetectFullscreenState() const {
         rc.bottom >= mi.rcMonitor.bottom - 2;
 
     if (!coversMonitor) {
+        return false;
+    }
+
+    // UWP 全屏应用（电影和电视 / Netflix / 照片幻灯片 / Minecraft Bedrock）的 ApplicationFrameWindow 带 WS_THICKFRAME 但覆盖整块显示器
+    wchar_t fgCls[64]{};
+    GetClassNameW(fg, fgCls, ARRAYSIZE(fgCls));
+    if (wcscmp(fgCls, L"ApplicationFrameWindow") == 0) {
+        RECT clientRc{};
+        if (GetClientRect(fg, &clientRc)) {
+            const LONG cw = clientRc.right - clientRc.left;
+            const LONG ch = clientRc.bottom - clientRc.top;
+            const LONG mw = mi.rcMonitor.right - mi.rcMonitor.left;
+            const LONG mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+            if (cw >= mw - 2 && ch >= mh - 2) {
+                return true;
+            }
+        }
         return false;
     }
 
@@ -639,8 +710,6 @@ bool SystemEventMonitor::DetectFullscreenState() const {
     const bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
     const bool isFs = !hasCaption;
     if (isFs) {
-        wchar_t cls[64]{};
-        GetClassNameW(fg, cls, ARRAYSIZE(cls));
         ClickAuditLog::Instance().Log("FS", "Fullscreen detected hwnd=0x%p style=0x%08llX",
                                       static_cast<void*>(fg), static_cast<unsigned long long>(style));
     }
@@ -669,10 +738,11 @@ bool SystemEventMonitor::IsShellOrSystemWindow(HWND hwnd) {
     if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) == 0) {
         return false;
     }
-    return wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-           wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
-           wcscmp(cls, L"ApplicationFrameWindow") == 0;
+    if (wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+        return true;
+    }
+    // 仅排除真正的系统壳层（开始菜单 / 搜索 / 通知中心），不再一刀切排除所有 UWP ApplicationFrameWindow
+    return IsStartMenuOrSearchWindow(hwnd);
 }
 
 } // namespace lg

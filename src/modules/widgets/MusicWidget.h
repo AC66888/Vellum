@@ -50,6 +50,9 @@ private:
     static constexpr UINT kMenuIdToggleLyrics = 42201;
     static constexpr UINT kMenuIdSwitchSource = 42202;
     static constexpr UINT kMenuIdCycleLyricStyle = 42203;
+    static constexpr UINT kMenuIdUnlockSource = 42204;
+    static constexpr UINT kMenuIdActivatePlayer = 42205;
+    static constexpr UINT kMenuIdRefetchLyrics = 42206;
 
     void EnsureAnimRunning();
     void StopAnimIfIdle();
@@ -88,7 +91,7 @@ private:
 
     bool m_showLyrics = true;
     bool m_pressedCover = false;
-    std::unique_ptr<AudioController> m_audio;
+    ULONGLONG m_lastCoverClickMs = 0;
     float m_volumeHudOpacity = 0.0f;
     float m_volumeHudHoldSec = 0.0f;
     float m_lastVolumeScalar = 0.5f;

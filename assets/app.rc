@@ -2,10 +2,11 @@
 
 1 RT_MANIFEST "app.manifest"
 101 ICON "app.ico"
+201 RCDATA "../shaders/liquid_glass_lens.hlsl"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -18,11 +19,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Vellum"
             VALUE "FileDescription", "Vellum - Liquid Glass Desktop Shell"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.2.0.0"
             VALUE "InternalName", "Vellum"
             VALUE "OriginalFilename", "Vellum.exe"
             VALUE "ProductName", "Vellum"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "1.2.0.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -532,12 +532,30 @@ void DockRenderer::DrawTooltip(const DockRenderState& state, float overlayDipW, 
     const float pillW = std::clamp(textW + padX * 2.0f, 52.0f, 210.0f);
     const float pillH = 26.0f;
     const float radius = 9.0f;
+    const float overlayDipH = static_cast<float>(m_pixelHeight) / std::max(0.5f, m_dpiScale);
+    const int edgeNow = std::clamp(state.edge, 0, 3);
 
-    float left = state.tooltipAnchorX - pillW * 0.5f;
-    left = std::clamp(left, 8.0f, std::max(8.0f, overlayDipW - pillW - 8.0f));
-    float bottom = std::max(pillH + 4.0f, state.tooltipAnchorY);
-    float top = bottom - pillH;
-    D2D1_RECT_F pillR = D2D1::RectF(left, top, left + pillW, bottom);
+    float left = 0.0f;
+    float top = 0.0f;
+    if (edgeNow == 0) {
+        // Bottom：气泡在图标上方，尖角朝下
+        left = std::clamp(state.tooltipAnchorX - pillW * 0.5f, 8.0f, std::max(8.0f, overlayDipW - pillW - 8.0f));
+        const float bottom = std::clamp(state.tooltipAnchorY, pillH + 4.0f, std::max(pillH + 4.0f, overlayDipH - 8.0f));
+        top = bottom - pillH;
+    } else if (edgeNow == 1) {
+        // Top：气泡在图标下方，尖角朝上
+        left = std::clamp(state.tooltipAnchorX - pillW * 0.5f, 8.0f, std::max(8.0f, overlayDipW - pillW - 8.0f));
+        top = std::clamp(state.tooltipAnchorY, 4.0f, std::max(4.0f, overlayDipH - pillH - 4.0f));
+    } else if (edgeNow == 2) {
+        // Left：气泡在图标右侧，尖角朝左
+        left = std::clamp(state.tooltipAnchorX, 4.0f, std::max(4.0f, overlayDipW - pillW - 4.0f));
+        top = std::clamp(state.tooltipAnchorY - pillH * 0.5f, 8.0f, std::max(8.0f, overlayDipH - pillH - 8.0f));
+    } else {
+        // Right：气泡在图标左侧，尖角朝右
+        left = std::clamp(state.tooltipAnchorX - pillW, 4.0f, std::max(4.0f, overlayDipW - pillW - 4.0f));
+        top = std::clamp(state.tooltipAnchorY - pillH * 0.5f, 8.0f, std::max(8.0f, overlayDipH - pillH - 8.0f));
+    }
+    D2D1_RECT_F pillR = D2D1::RectF(left, top, left + pillW, top + pillH);
     D2D1_ROUNDED_RECT pillRR = D2D1::RoundedRect(pillR, radius, radius);
 
     // 气泡柔和投影
@@ -550,11 +568,11 @@ void DockRenderer::DrawTooltip(const DockRenderState& state, float overlayDipW, 
     // 磨砂玻璃气泡底色 + 1px 高光描边
     ComPtr<ID2D1SolidColorBrush> bgBr, rimBr, txtBr;
     if (state.isLightTheme) {
-        m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.97f, 0.99f, 0.88f * ta), &bgBr);
+        m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.97f, 0.99f, 0.90f * ta), &bgBr);
         m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.14f * ta), &rimBr);
         m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.10f, 0.12f, 0.16f, 0.96f * ta), &txtBr);
     } else {
-        m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.11f, 0.13f, 0.18f, 0.84f * ta), &bgBr);
+        m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.11f, 0.13f, 0.18f, 0.86f * ta), &bgBr);
         m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.32f * ta), &rimBr);
         m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f * ta), &txtBr);
     }
@@ -569,15 +587,32 @@ void DockRenderer::DrawTooltip(const DockRenderState& state, float overlayDipW, 
             rimBr.Get(), 1.0f);
     }
 
-    // 底部居中指向小三角
-    float tipX = std::clamp(state.tooltipAnchorX, pillR.left + 12.0f, pillR.right - 12.0f);
+    // 随停靠边旋转的指向小三角
     ComPtr<ID2D1PathGeometry> triGeom;
     if (bgBr && SUCCEEDED(m_graphics->D2DFactory()->CreatePathGeometry(&triGeom))) {
         ComPtr<ID2D1GeometrySink> sink;
         if (SUCCEEDED(triGeom->Open(&sink))) {
-            sink->BeginFigure(D2D1::Point2F(tipX - 5.0f, pillR.bottom - 0.5f), D2D1_FIGURE_BEGIN_FILLED);
-            sink->AddLine(D2D1::Point2F(tipX + 5.0f, pillR.bottom - 0.5f));
-            sink->AddLine(D2D1::Point2F(tipX, pillR.bottom + 4.5f));
+            if (edgeNow == 0) {
+                const float tipX = std::clamp(state.tooltipAnchorX, pillR.left + 12.0f, pillR.right - 12.0f);
+                sink->BeginFigure(D2D1::Point2F(tipX - 5.0f, pillR.bottom - 0.5f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(tipX + 5.0f, pillR.bottom - 0.5f));
+                sink->AddLine(D2D1::Point2F(tipX, pillR.bottom + 4.5f));
+            } else if (edgeNow == 1) {
+                const float tipX = std::clamp(state.tooltipAnchorX, pillR.left + 12.0f, pillR.right - 12.0f);
+                sink->BeginFigure(D2D1::Point2F(tipX - 5.0f, pillR.top + 0.5f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(tipX + 5.0f, pillR.top + 0.5f));
+                sink->AddLine(D2D1::Point2F(tipX, pillR.top - 4.5f));
+            } else if (edgeNow == 2) {
+                const float tipY = std::clamp(state.tooltipAnchorY, pillR.top + 8.0f, pillR.bottom - 8.0f);
+                sink->BeginFigure(D2D1::Point2F(pillR.left + 0.5f, tipY - 5.0f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(pillR.left + 0.5f, tipY + 5.0f));
+                sink->AddLine(D2D1::Point2F(pillR.left - 4.5f, tipY));
+            } else {
+                const float tipY = std::clamp(state.tooltipAnchorY, pillR.top + 8.0f, pillR.bottom - 8.0f);
+                sink->BeginFigure(D2D1::Point2F(pillR.right - 0.5f, tipY - 5.0f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(pillR.right - 0.5f, tipY + 5.0f));
+                sink->AddLine(D2D1::Point2F(pillR.right + 4.5f, tipY));
+            }
             sink->EndFigure(D2D1_FIGURE_END_CLOSED);
             sink->Close();
             m_d2dContext->FillGeometry(triGeom.Get(), bgBr.Get());
@@ -733,7 +768,10 @@ HRESULT DockRenderer::Render(const DockRenderState& state) {
                 gp.saturation = 1.22f;
                 gp.frostMix = 0.10f;
                 gp.specularIntensity = state.isDragHovering ? 1.35f : 1.10f;
-                gp.tintR = 1.0f; gp.tintG = 1.0f; gp.tintB = 1.0f; gp.tintA = 0.04f;
+                gp.tintR = state.themeSurfaceFill.r;
+                gp.tintG = state.themeSurfaceFill.g;
+                gp.tintB = state.themeSurfaceFill.b;
+                gp.tintA = std::clamp(state.themeSurfaceFill.a * 0.45f, 0.02f, 0.26f);
                 gp.dpiScale = m_dpiScale;
                 gp.opacity = alpha;
                 gp.highlightAngle = 0.785398f;
@@ -1094,8 +1132,8 @@ HRESULT DockRenderer::Render(const DockRenderState& state) {
             }
         }
 
-        // 5c. 窗口数徽章（深色磨砂玻璃徽章 + 细亮描边）
-        if (!state.vertical) {
+        // 5c. 窗口数徽章（横向与左右竖向 Dock 均完整支持）
+        {
             ComPtr<ID2D1SolidColorBrush> badgeBg, badgeRim, badgeFg;
             m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.10f, 0.13f, 0.19f, 0.88f * alpha), &badgeBg);
             m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.30f * alpha), &badgeRim);

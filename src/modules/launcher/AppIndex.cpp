@@ -1,5 +1,8 @@
 #include "modules/launcher/AppIndex.h"
+#include "core/AppPaths.h"
+#include "core/ConfigManager.h"
 
+#include <nlohmann/json.hpp>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <propsys.h>
@@ -7,9 +10,12 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <unordered_set>
 
 namespace lg {
@@ -106,6 +112,25 @@ static constexpr GbPinyinEntry kGbPinyinTable[] = {
 };
 
 const wchar_t* LookupGbPinyin(wchar_t ch) {
+    // 常用软件名/地名生僻字及高频扩展字补全（GB2312 二级字及 GBK 扩展）
+    struct ExtraPy { wchar_t c; const wchar_t* py; };
+    static constexpr ExtraPy kExtra[] = {
+        { L'琉', L"liu" },  { L'璃', L"li" },   { L'炫', L"xuan" }, { L'酷', L"ku" },
+        { L'鑫', L"xin" },  { L'睿', L"rui" },  { L'梓', L"zi" },   { L'轩', L"xuan" },
+        { L'昊', L"hao" },  { L'琪', L"qi" },   { L'钰', L"yu" },   { L'烨', L"ye" },
+        { L'鲲', L"kun" },  { L'鹏', L"peng" }, { L'鸿', L"hong" }, { L'麟', L"lin" },
+        { L'麒', L"qi" },   { L'玥', L"yue" },  { L'瑶', L"yao" },  { L'璇', L"xuan" },
+        { L'岚', L"lan" },  { L'曦', L"xi" },   { L'曜', L"yao" },  { L'皓', L"hao" },
+        { L'瀚', L"han" },  { L'淼', L"miao" }, { L'焱', L"yan" },  { L'蔚', L"wei" },
+        { L'讯', L"xun" },  { L'咪', L"mi" },   { L'咕', L"gu" },   { L'哔', L"bi" },
+        { L'哩', L"li" },   { L'抖', L"dou" },  { L'钉', L"ding" }, { L'飞', L"fei" },
+        { L'剪', L"jian" }, { L'映', L"ying" }, { L'夸', L"kua" },  { L'迅', L"xun" },
+        { L'搜', L"sou" },  { L'狗', L"gou" },  { L'百', L"bai" },  { L'腾', L"teng" },
+    };
+    for (const auto& e : kExtra) {
+        if (e.c == ch) return e.py;
+    }
+
     char gbk[4]{};
     BOOL usedDefault = FALSE;
     const int len = WideCharToMultiByte(936, 0, &ch, 1, gbk, sizeof(gbk), nullptr, &usedDefault);
@@ -161,31 +186,29 @@ AppIndex::~AppIndex() {
 }
 
 std::wstring AppIndex::LaunchFreqFilePath() const {
-    std::wstring base = GetKnownFolderPath(FOLDERID_LocalAppData);
-    if (base.empty()) {
-        return {};
-    }
-    std::filesystem::path dir = std::filesystem::path(base) / L"LiquidGlass";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    return (dir / L"launch_freq.txt").wstring();
+    return AppPaths::GetLaunchFreqPath();
 }
 
 void AppIndex::LoadLaunchCounts() {
     const std::wstring path = LaunchFreqFilePath();
     if (path.empty()) return;
-    std::wifstream ifs(path);
+    std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
     if (!ifs.is_open()) return;
-    std::wstring line;
-    std::lock_guard<std::mutex> lock(m_mtx);
-    while (std::getline(ifs, line)) {
-        const size_t tab = line.find(L'\t');
-        if (tab == std::wstring::npos || tab == 0) continue;
-        const int cnt = _wtoi(line.c_str());
-        std::wstring key = line.substr(tab + 1);
-        if (cnt > 0 && !key.empty()) {
-            m_launchCounts[key] = cnt;
+    try {
+        nlohmann::json j = nlohmann::json::parse(ifs);
+        if (j.is_object()) {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            for (auto it = j.begin(); it != j.end(); ++it) {
+                if (it.value().is_number_integer()) {
+                    const int cnt = it.value().get<int>();
+                    std::wstring key = ConfigManager::Utf8ToWide(it.key());
+                    if (cnt > 0 && !key.empty()) {
+                        m_launchCounts[key] = cnt;
+                    }
+                }
+            }
         }
+    } catch (...) {
     }
 }
 
@@ -197,13 +220,18 @@ void AppIndex::SaveLaunchCounts() const {
         std::lock_guard<std::mutex> lock(m_mtx);
         snapshot = m_launchCounts;
     }
-    std::wofstream ofs(path, std::ios::trunc);
-    if (!ofs.is_open()) return;
+    nlohmann::json j = nlohmann::json::object();
     for (const auto& [k, v] : snapshot) {
         if (v > 0 && !k.empty()) {
-            ofs << v << L'\t' << k << L'\n';
+            j[ConfigManager::WideToUtf8(k)] = v;
         }
     }
+    const std::wstring tmpPath = path + L".tmp";
+    std::ofstream ofs(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return;
+    ofs << j.dump(2);
+    ofs.close();
+    MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
 void AppIndex::RecordLaunch(const std::wstring& launchKey) {
@@ -233,9 +261,11 @@ void AppIndex::Start() {
             m_watchDirs.emplace_back(std::move(p), recursive);
         }
     };
-    // 仅同步用户桌面与公共桌面，彻底不混入开始菜单或系统内部项
+    // 同步桌面 + 公共桌面 + 用户/系统开始菜单程序目录，全面覆盖已安装应用
     addDir(FOLDERID_Desktop, false);
     addDir(FOLDERID_PublicDesktop, false);
+    addDir(FOLDERID_Programs, true);
+    addDir(FOLDERID_CommonPrograms, true);
 
     m_stop.store(false, std::memory_order_release);
     m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -337,6 +367,22 @@ void AppIndex::ScanDirectory(const std::wstring& dirPath, bool recursive, std::v
         app.name = std::move(displayName);
         app.lowerName = std::move(lower);
         app.exeNameLower = ToLower(p.stem().wstring());
+        // 解析 .lnk 真实目标 exe 名称（搜 "code" 可命中 "Visual Studio Code.lnk"）
+        if (ext == L".lnk") {
+            Microsoft::WRL::ComPtr<IShellLinkW> link;
+            Microsoft::WRL::ComPtr<IPersistFile> pf;
+            if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+                SUCCEEDED(link.As(&pf)) &&
+                SUCCEEDED(pf->Load(fullPath.c_str(), STGM_READ))) {
+                wchar_t targetBuf[MAX_PATH]{};
+                if (SUCCEEDED(link->GetPath(targetBuf, MAX_PATH, nullptr, SLGP_RAWPATH)) && targetBuf[0] != L'\0') {
+                    std::wstring tStem = ToLower(std::filesystem::path(targetBuf).stem().wstring());
+                    if (!tStem.empty()) {
+                        app.exeNameLower = std::move(tStem);
+                    }
+                }
+            }
+        }
         BuildPinyin(app.name, app.pinyinFull, app.pinyinInitials);
         app.launchPath = std::move(fullPath);
         out.push_back(std::move(app));
@@ -362,14 +408,49 @@ void AppIndex::ScanDirectory(const std::wstring& dirPath, bool recursive, std::v
     }
 }
 
+void AppIndex::AppendBuiltinCommands(std::vector<IndexedApp>& out) {
+    struct BuiltinCmd {
+        const wchar_t* name;
+        const wchar_t* alias;
+        const wchar_t* cmdPath;
+    };
+    static constexpr BuiltinCmd kCmds[] = {
+        { L"琉光控制中心", L"controlcenter cc", L"vellum:cmd:control_center" },
+        { L"琉光设置中心", L"vellum settings", L"vellum:cmd:settings" },
+        { L"Windows 系统设置", L"ms-settings winset", L"vellum:cmd:win_settings" },
+        { L"任务管理器", L"taskmgr", L"vellum:cmd:taskmgr" },
+        { L"Windows 终端", L"wt powershell cmd terminal", L"vellum:cmd:terminal" },
+        { L"锁定电脑", L"lock", L"vellum:cmd:lock" },
+        { L"睡眠", L"sleep suspend", L"vellum:cmd:sleep" },
+        { L"重启资源管理器", L"restart explorer", L"vellum:cmd:restart_explorer" },
+        { L"回收站", L"recycle trash", L"vellum:cmd:recycle" },
+        { L"重启电脑", L"reboot restart", L"vellum:cmd:reboot" },
+        { L"关机", L"shutdown poweroff", L"vellum:cmd:shutdown" },
+    };
+    for (const auto& c : kCmds) {
+        IndexedApp app{};
+        app.name = c.name;
+        app.lowerName = ToLower(c.name);
+        app.exeNameLower = c.alias;
+        BuildPinyin(app.name, app.pinyinFull, app.pinyinInitials);
+        app.launchPath = c.cmdPath;
+        app.isCommand = true;
+        out.push_back(std::move(app));
+    }
+}
+
 void AppIndex::RebuildIndex() {
     std::vector<IndexedApp> list;
     for (const auto& [dir, rec] : m_watchDirs) {
         if (m_stop.load(std::memory_order_acquire)) return;
         ScanDirectory(dir, rec, list);
     }
+    if (!m_stop.load(std::memory_order_acquire)) {
+        ScanUwpApps(list);
+    }
+    AppendBuiltinCommands(list);
 
-    // 合并去重
+    // 合并去重（优先保留桌面/开始菜单 .lnk，再补入 UWP 应用与内置系统命令）
     std::unordered_set<std::wstring> seen;
     std::vector<IndexedApp> uniqueList;
     uniqueList.reserve(list.size());
@@ -387,6 +468,9 @@ void AppIndex::RebuildIndex() {
     }
 
     std::sort(uniqueList.begin(), uniqueList.end(), [](const IndexedApp& a, const IndexedApp& b) {
+        if (a.isCommand != b.isCommand) {
+            return !a.isCommand; // 空查询时常规应用优先，内置命令排后
+        }
         if (a.launchCount != b.launchCount) {
             return a.launchCount > b.launchCount;
         }
@@ -461,20 +545,30 @@ void AppIndex::WatcherLoop() {
             waitHandles.push_back(e.hEvent);
         }
 
-        // 挂载 SHChangeNotifyRegister 监听桌面 Shell 变更（与 ReadDirectoryChangesW 双保险，1 秒内同步新图标）
+        // 挂载 SHChangeNotifyRegister 同时监听用户桌面与公共桌面
         constexpr UINT kMsgShellNotify = WM_APP + 401;
         HWND notifyHwnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
         ULONG shRegId = 0;
         PIDLIST_ABSOLUTE desktopPidl = nullptr;
-        if (notifyHwnd && SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_Desktop, 0, nullptr, &desktopPidl)) && desktopPidl) {
-            SHChangeNotifyEntry sne{ desktopPidl, FALSE };
-            shRegId = SHChangeNotifyRegister(
-                notifyHwnd,
-                SHCNRF_ShellLevel | SHCNRF_InterruptLevel,
-                SHCNE_CREATE | SHCNE_DELETE | SHCNE_RENAMEITEM | SHCNE_UPDATEDIR,
-                kMsgShellNotify,
-                1,
-                &sne);
+        PIDLIST_ABSOLUTE pubDesktopPidl = nullptr;
+        SHChangeNotifyEntry sneList[2]{};
+        int sneCount = 0;
+        if (notifyHwnd) {
+            if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_Desktop, 0, nullptr, &desktopPidl)) && desktopPidl) {
+                sneList[sneCount++] = SHChangeNotifyEntry{ desktopPidl, FALSE };
+            }
+            if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_PublicDesktop, 0, nullptr, &pubDesktopPidl)) && pubDesktopPidl) {
+                sneList[sneCount++] = SHChangeNotifyEntry{ pubDesktopPidl, FALSE };
+            }
+            if (sneCount > 0) {
+                shRegId = SHChangeNotifyRegister(
+                    notifyHwnd,
+                    SHCNRF_ShellLevel | SHCNRF_InterruptLevel,
+                    SHCNE_CREATE | SHCNE_DELETE | SHCNE_RENAMEITEM | SHCNE_UPDATEDIR,
+                    kMsgShellNotify,
+                    sneCount,
+                    sneList);
+            }
         }
 
         while (!m_stop.load(std::memory_order_acquire)) {
@@ -516,6 +610,9 @@ void AppIndex::WatcherLoop() {
         }
         if (desktopPidl) {
             CoTaskMemFree(desktopPidl);
+        }
+        if (pubDesktopPidl) {
+            CoTaskMemFree(pubDesktopPidl);
         }
         if (notifyHwnd) {
             DestroyWindow(notifyHwnd);
@@ -646,14 +743,15 @@ std::vector<IndexedApp> AppIndex::Search(const std::wstring& query, size_t maxRe
         }
     }
 
-    if (!q.empty()) {
-        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
-            if (a.first != b.first) {
-                return a.first > b.first;
-            }
-            return a.second.lowerName < b.second.lowerName;
-        });
-    }
+    std::sort(scored.begin(), scored.end(), [&q](const auto& a, const auto& b) {
+        if (q.empty() && a.second.isCommand != b.second.isCommand) {
+            return !a.second.isCommand;
+        }
+        if (a.first != b.first) {
+            return a.first > b.first;
+        }
+        return a.second.lowerName < b.second.lowerName;
+    });
 
     std::vector<IndexedApp> out;
     const size_t n = std::min(maxResults, scored.size());
@@ -662,6 +760,171 @@ std::vector<IndexedApp> AppIndex::Search(const std::wstring& query, size_t maxRe
         out.push_back(std::move(scored[i].second));
     }
     return out;
+}
+
+namespace {
+
+struct ExprParser {
+    std::wstring s;
+    size_t pos = 0;
+    bool ok = true;
+    bool sawOp = false;
+
+    void SkipWs() {
+        while (pos < s.size() && std::iswspace(s[pos])) ++pos;
+    }
+
+    double ParseExpr() {
+        double v = ParseTerm();
+        while (ok) {
+            SkipWs();
+            if (pos < s.size() && (s[pos] == L'+' || s[pos] == L'-')) {
+                const wchar_t op = s[pos++];
+                sawOp = true;
+                const double rhs = ParseTerm();
+                v = (op == L'+') ? (v + rhs) : (v - rhs);
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    double ParseTerm() {
+        double v = ParsePower();
+        while (ok) {
+            SkipWs();
+            if (pos < s.size() && (s[pos] == L'*' || s[pos] == L'/' || s[pos] == L'%')) {
+                const wchar_t op = s[pos++];
+                sawOp = true;
+                const double rhs = ParsePower();
+                if (op == L'*') v *= rhs;
+                else if (op == L'/') {
+                    if (std::fabs(rhs) < 1e-15) { ok = false; return 0.0; }
+                    v /= rhs;
+                } else {
+                    if (std::fabs(rhs) < 1e-15) { ok = false; return 0.0; }
+                    v = std::fmod(v, rhs);
+                }
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    double ParsePower() {
+        double base = ParseUnary();
+        SkipWs();
+        if (ok && pos < s.size() && s[pos] == L'^') {
+            ++pos;
+            sawOp = true;
+            const double expv = ParsePower();
+            base = std::pow(base, expv);
+            if (!std::isfinite(base)) { ok = false; return 0.0; }
+        }
+        return base;
+    }
+
+    double ParseUnary() {
+        SkipWs();
+        if (pos < s.size() && (s[pos] == L'+' || s[pos] == L'-')) {
+            const wchar_t op = s[pos++];
+            const double val = ParseUnary();
+            return (op == L'-') ? -val : val;
+        }
+        return ParsePrimary();
+    }
+
+    double ParsePrimary() {
+        SkipWs();
+        if (pos >= s.size()) { ok = false; return 0.0; }
+        if (s[pos] == L'(') {
+            ++pos;
+            double v = ParseExpr();
+            SkipWs();
+            if (pos >= s.size() || s[pos] != L')') { ok = false; return 0.0; }
+            ++pos;
+            return v;
+        }
+        if (std::iswalpha(s[pos])) {
+            const size_t start = pos;
+            while (pos < s.size() && std::iswalpha(s[pos])) ++pos;
+            std::wstring fn = s.substr(start, pos - start);
+            for (auto& c : fn) c = static_cast<wchar_t>(std::towlower(c));
+            if (fn == L"pi") return 3.14159265358979323846;
+            if (fn == L"e") return 2.71828182845904523536;
+            SkipWs();
+            if (pos >= s.size() || s[pos] != L'(') { ok = false; return 0.0; }
+            ++pos;
+            sawOp = true;
+            const double arg = ParseExpr();
+            SkipWs();
+            if (pos >= s.size() || s[pos] != L')') { ok = false; return 0.0; }
+            ++pos;
+            if (fn == L"sqrt") { if (arg < 0.0) { ok = false; return 0.0; } return std::sqrt(arg); }
+            if (fn == L"abs") return std::fabs(arg);
+            if (fn == L"sin") return std::sin(arg);
+            if (fn == L"cos") return std::cos(arg);
+            if (fn == L"tan") return std::tan(arg);
+            if (fn == L"round") return std::round(arg);
+            ok = false;
+            return 0.0;
+        }
+        if (std::iswdigit(s[pos]) || s[pos] == L'.') {
+            const size_t start = pos;
+            bool hasDot = false;
+            while (pos < s.size() && (std::iswdigit(s[pos]) || (!hasDot && s[pos] == L'.'))) {
+                if (s[pos] == L'.') hasDot = true;
+                ++pos;
+            }
+            try {
+                return std::stod(s.substr(start, pos - start));
+            } catch (...) {
+                ok = false;
+                return 0.0;
+            }
+        }
+        ok = false;
+        return 0.0;
+    }
+};
+
+} // namespace
+
+bool AppIndex::TryEvaluateExpression(const std::wstring& query, std::wstring& outResult) {
+    outResult.clear();
+    if (query.empty() || query.size() > 96) return false;
+    std::wstring expr = query;
+    bool explicitEq = false;
+    size_t lead = 0;
+    while (lead < expr.size() && std::iswspace(expr[lead])) ++lead;
+    if (lead < expr.size() && expr[lead] == L'=') {
+        explicitEq = true;
+        expr = expr.substr(lead + 1);
+    }
+    if (expr.empty()) return false;
+
+    ExprParser p{ expr, 0, true, false };
+    const double val = p.ParseExpr();
+    p.SkipWs();
+    if (!p.ok || p.pos != expr.size() || !std::isfinite(val)) return false;
+    if (!explicitEq && !p.sawOp) return false;
+
+    std::wostringstream oss;
+    const double rounded = std::round(val);
+    if (std::fabs(val - rounded) < 1e-9 && std::fabs(val) < 1e15) {
+        oss << static_cast<long long>(rounded);
+    } else {
+        oss << std::fixed << std::setprecision(6) << val;
+        std::wstring s = oss.str();
+        while (!s.empty() && s.back() == L'0') s.pop_back();
+        if (!s.empty() && s.back() == L'.') s.pop_back();
+        outResult = std::move(s);
+        return !outResult.empty();
+    }
+    outResult = oss.str();
+    return !outResult.empty();
 }
 
 } // namespace lg

@@ -174,11 +174,17 @@ LauncherModule::~LauncherModule() {
 bool LauncherModule::Init(AppContext& ctx) {
     m_ctx = &ctx;
     m_isLightTheme = ctx.IsLightTheme();
+    ctx.RegisterTransientPopupCloser(this, [this]() {
+        if (m_isOpen) DestroyPanelNow();
+    });
     m_index.Start();
     return true;
 }
 
 void LauncherModule::Shutdown() {
+    if (m_ctx) {
+        m_ctx->UnregisterTransientPopupCloser(this);
+    }
     DestroyPanelNow();
     m_index.Stop();
     m_ctx = nullptr;
@@ -241,8 +247,9 @@ bool LauncherModule::OpenPanel() {
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(hMon, &mi);
 
+    m_ctx->NotifyTransientPopupOpened(this);
     m_overlayHwnd = CreateWindowExW(
-        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         kLauncherOverlayClass,
         L"LiquidGlassLaunchpad",
         WS_POPUP,
@@ -425,7 +432,10 @@ void LauncherModule::StartIconWorkers() {
 }
 
 void LauncherModule::StopIconWorkers() {
-    m_stopWorkers.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(m_iconMtx);
+        m_stopWorkers.store(true, std::memory_order_release);
+    }
     m_iconCv.notify_all();
     for (auto& t : m_iconWorkers) {
         if (t.joinable()) {
@@ -1091,7 +1101,6 @@ void LauncherModule::ReleaseRenderResources() {
     m_gpuBlurRTV.Reset();
     m_gpuBlurSRV.Reset();
     m_gpuBlurTex.Reset();
-    m_glassEffect.Shutdown();
     m_lazyIcons.clear();
     m_requestedIcons.clear();
     m_dotIdleBrush.Reset();
@@ -1252,6 +1261,9 @@ void LauncherModule::GoToPage(int page) {
     m_pageOffset.target = static_cast<float>(m_currentPage);
     m_pagePillX.target = static_cast<float>(m_currentPage) * 28.0f;
     m_hoveredIndex = -1;
+    if (!m_results.empty()) {
+        m_selectedIndex = std::clamp(m_currentPage * kAppsPerPage, 0, static_cast<int>(m_results.size()) - 1);
+    }
     m_dirty = true;
     PrioritizePageIcons(m_currentPage);
     if (m_ctx) {
@@ -1310,6 +1322,20 @@ void LauncherModule::CommitLauncherOrder() {
 }
 
 void LauncherModule::UpdateSearchResults() {
+    m_calcResult.clear();
+    m_webSearchLabel.clear();
+    if (!m_query.empty()) {
+        AppIndex::TryEvaluateExpression(m_query, m_calcResult);
+        if (m_query.size() > 2 && m_query[1] == L' ' && (m_query[0] == L'g' || m_query[0] == L'G')) {
+            m_webSearchLabel = L"Google 搜索：" + m_query.substr(2) + L"  ·  回车在浏览器打开";
+        } else if (m_query.size() > 2 && m_query[1] == L' ' && (m_query[0] == L'b' || m_query[0] == L'B')) {
+            m_webSearchLabel = L"必应搜索：" + m_query.substr(2) + L"  ·  回车在浏览器打开";
+        } else if (m_query.size() > 3 && m_query[2] == L' ' &&
+                   ((m_query[0] == L'g' || m_query[0] == L'G') && (m_query[1] == L'h' || m_query[1] == L'H'))) {
+            m_webSearchLabel = L"GitHub 搜索：" + m_query.substr(3) + L"  ·  回车在浏览器打开";
+        }
+    }
+
     const size_t limit = m_query.empty() ? 360 : static_cast<size_t>(kAppsPerPage);
     m_results = m_index.Search(m_query, limit);
     // 仅在未搜索时套用用户自定义排序，搜索结果严格按拼音/前缀/频次得分排序
@@ -1503,16 +1529,169 @@ void LauncherModule::MoveDragGhost(POINT screenPt) {
                  SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
+bool LauncherModule::TryExecuteSpecialQuery() {
+    if (!m_calcResult.empty()) {
+        if (OpenClipboard(m_overlayHwnd)) {
+            EmptyClipboard();
+            const size_t bytes = (m_calcResult.size() + 1) * sizeof(wchar_t);
+            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if (hMem) {
+                if (void* dst = GlobalLock(hMem)) {
+                    std::memcpy(dst, m_calcResult.c_str(), bytes);
+                    GlobalUnlock(hMem);
+                    SetClipboardData(CF_UNICODETEXT, hMem);
+                } else {
+                    GlobalFree(hMem);
+                }
+            }
+            CloseClipboard();
+        }
+        CloseAnimated();
+        return true;
+    }
+
+    if (!m_webSearchLabel.empty()) {
+        auto urlEncodeUtf8 = [](const std::wstring& ws) -> std::wstring {
+            const std::string utf8 = ConfigManager::WideToUtf8(ws);
+            static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
+            std::wstring out;
+            for (unsigned char c : utf8) {
+                if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+                    out.push_back(static_cast<wchar_t>(c));
+                } else if (c == ' ') {
+                    out.push_back(L'+');
+                } else {
+                    out.push_back(L'%');
+                    out.push_back(kHex[c >> 4]);
+                    out.push_back(kHex[c & 0x0F]);
+                }
+            }
+            return out;
+        };
+        std::wstring url;
+        if (m_query.size() > 2 && m_query[1] == L' ' && (m_query[0] == L'g' || m_query[0] == L'G')) {
+            url = L"https://www.google.com/search?q=" + urlEncodeUtf8(m_query.substr(2));
+        } else if (m_query.size() > 2 && m_query[1] == L' ' && (m_query[0] == L'b' || m_query[0] == L'B')) {
+            url = L"https://www.bing.com/search?q=" + urlEncodeUtf8(m_query.substr(2));
+        } else if (m_query.size() > 3 && m_query[2] == L' ') {
+            url = L"https://github.com/search?q=" + urlEncodeUtf8(m_query.substr(3));
+        }
+        if (!url.empty()) {
+            DestroyPanelNow();
+            WorkerPool::Instance().Post([u = std::move(url)]() {
+                ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            });
+            return true;
+        }
+    }
+    return false;
+}
+
+void LauncherModule::ShowAppContextMenu(int index, POINT screenPt) {
+    if (!m_ctx || !m_overlayHwnd || index < 0 || static_cast<size_t>(index) >= m_results.size()) return;
+    const IndexedApp app = m_results[static_cast<size_t>(index)];
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 5101, L"打开");
+    if (!app.isCommand && !app.isUwp) {
+        AppendMenuW(menu, MF_STRING, 5102, L"以管理员身份运行");
+        AppendMenuW(menu, MF_STRING, 5103, L"打开文件所在位置");
+    }
+    if (!app.isCommand) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 5104, L"固定到 Dock");
+    }
+    SetForegroundWindow(m_overlayHwnd);
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, m_overlayHwnd, nullptr);
+    PostMessageW(m_overlayHwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    if (cmd == 5101) {
+        LaunchIndex(index);
+    } else if (cmd == 5102) {
+        DestroyPanelNow();
+        WorkerPool::Instance().Post([p = app.launchPath]() {
+            ShellExecuteW(nullptr, L"runas", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        });
+    } else if (cmd == 5103) {
+        DestroyPanelNow();
+        std::wstring arg = L"/select,\"" + app.launchPath + L"\"";
+        WorkerPool::Instance().Post([a = std::move(arg)]() {
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", a.c_str(), nullptr, SW_SHOWNORMAL);
+        });
+    } else if (cmd == 5104 && m_ctx) {
+        auto& pinned = m_ctx->ConfigMgr().Config().pinnedApps;
+        std::wstring targetPath = app.isUwp && !app.aumid.empty() ? (L"shell:AppsFolder\\" + app.aumid) : app.launchPath;
+        DockAppItem item;
+        item.name = app.name;
+        item.path = targetPath;
+        if (!app.isUwp) {
+            ResolvedAppInfo info{};
+            if (IconCache::ResolveDroppedFile(app.launchPath, info)) {
+                item.path = info.targetPath;
+                item.args = info.args;
+                item.iconPath = info.iconPath;
+                item.iconIndex = info.iconIndex;
+            }
+        }
+        bool dup = false;
+        for (const auto& existing : pinned) {
+            if (_wcsicmp(existing.path.c_str(), item.path.c_str()) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            pinned.push_back(std::move(item));
+            m_ctx->ConfigMgr().Save();
+            m_ctx->NotifyDisplayGeometryChanged();
+        }
+        CloseAnimated();
+    }
+}
+
 void LauncherModule::LaunchIndex(int index) {
     if (index < 0 || static_cast<size_t>(index) >= m_results.size()) {
         return;
     }
     const IndexedApp app = m_results[static_cast<size_t>(index)];
     m_index.RecordLaunch(app.launchPath);
+
+    if (app.isCommand && app.launchPath.rfind(L"vellum:cmd:", 0) == 0) {
+        const std::wstring cmd = app.launchPath.substr(11);
+        AppContext* ctx = m_ctx;
+        DestroyPanelNow();
+        if (cmd == L"control_center" && ctx) { ctx->ToggleControlCenter(); return; }
+        if (cmd == L"settings" && ctx) { ctx->ToggleSettings(); return; }
+        if (cmd == L"lock") { LockWorkStation(); return; }
+        WorkerPool::Instance().Post([cmd]() {
+            if (cmd == L"win_settings") {
+                ShellExecuteW(nullptr, L"open", L"ms-settings:", nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (cmd == L"taskmgr") {
+                ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (cmd == L"terminal") {
+                if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", L"wt.exe", nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+                    ShellExecuteW(nullptr, L"open", L"powershell.exe", nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            } else if (cmd == L"recycle") {
+                ShellExecuteW(nullptr, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (cmd == L"sleep") {
+                ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE);
+            } else if (cmd == L"restart_explorer") {
+                ShellExecuteW(nullptr, L"open", L"cmd.exe", L"/c taskkill /f /im explorer.exe & start explorer.exe", nullptr, SW_HIDE);
+            } else if (cmd == L"reboot") {
+                ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE);
+            } else if (cmd == L"shutdown") {
+                ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE);
+            }
+        });
+        return;
+    }
+
     DestroyPanelNow();
 
-    // 彻底剥离到共享线程池执行 UWP ActivateApplication / ShellExecuteExW，消除 WM_LBUTTONUP 主线程卡死
-    WorkerPool::Instance().Post([app]() {
+    const bool allowNcmCdp = WindowPreviewPopup::IsNcmCdpSyncEnabled();
+    WorkerPool::Instance().Post([app, allowNcmCdp]() {
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         if (app.isUwp && !app.aumid.empty()) {
             Microsoft::WRL::ComPtr<IApplicationActivationManager> aam;
@@ -1524,10 +1703,28 @@ void LauncherModule::LaunchIndex(int index) {
                 }
             }
         }
+        std::wstring fileToOpen = app.launchPath;
+        std::wstring args;
+        if (allowNcmCdp) {
+            ResolvedAppInfo info{};
+            if (IconCache::ResolveDroppedFile(app.launchPath, info)) {
+                std::wstring low = info.targetPath;
+                for (wchar_t& c : low) if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+                if (low.find(L"cloudmusic.exe") != std::wstring::npos) {
+                    fileToOpen = info.targetPath;
+                    args = info.args;
+                    if (args.find(L"remote-debugging-port") == std::wstring::npos) {
+                        if (!args.empty()) args += L" ";
+                        args += L"--remote-debugging-port=9222";
+                    }
+                }
+            }
+        }
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.lpVerb = L"open";
-        sei.lpFile = app.launchPath.c_str();
+        sei.lpFile = fileToOpen.c_str();
+        sei.lpParameters = args.empty() ? nullptr : args.c_str();
         sei.nShow = SW_SHOWDEFAULT;
         ShellExecuteExW(&sei);
         if (SUCCEEDED(hrCo)) CoUninitialize();
@@ -1634,8 +1831,31 @@ void LauncherModule::OnThemeChanged(bool isLightTheme) {
     }
 }
 
+void LauncherModule::OnThemePresetChanged(const std::string&) {
+    if (!m_ctx) return;
+    OnThemeChanged(m_ctx->CurrentThemePalette().isLight);
+}
+
 void LauncherModule::OnDisplayChanged() {
     if (m_isOpen && m_overlayHwnd && m_ctx) {
+        m_dpiScale = static_cast<float>(GetDpiForWindow(m_overlayHwnd)) / 96.0f;
+        const float totalDipW = kPanelW + kShadowPad * 2.0f;
+        const float totalDipH = kPanelH + kShadowPad * 2.0f;
+        m_widthPx = static_cast<int>(std::ceil(totalDipW * m_dpiScale));
+        m_heightPx = static_cast<int>(std::ceil(totalDipH * m_dpiScale));
+        HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            const int workW = mi.rcWork.right - mi.rcWork.left;
+            m_baseX = mi.rcWork.left + (workW - m_widthPx) / 2;
+            const int barLiftPx = static_cast<int>(std::lround(62.0f * m_dpiScale));
+            m_baseY = std::max(static_cast<int>(mi.rcWork.top) + 12,
+                               static_cast<int>(mi.rcMonitor.bottom) - m_heightPx - barLiftPx);
+        }
+        g_launcherShadowPadPx = kShadowPad * m_dpiScale;
+        SyncWindowBounds();
+        CreateRenderResources();
         m_ctx->ApplyCaptureAffinity(m_overlayHwnd);
         m_dirty = true;
         m_ctx->RequestFrame();
@@ -2119,13 +2339,35 @@ void LauncherModule::DrawLaunchpad(ID2D1DeviceContext* dc, float progress) {
         }
     }
 
-    // 4. 应用网格（静止时零 PushAxisAlignedClip 开销，翻页时按面板矩形极速裁剪）
-    if (m_results.empty()) {
-        if (m_hintFmt && m_subBrush) {
-            const wchar_t* msg = L"未找到匹配的应用";
-            dc->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), m_hintFmt.Get(),
-                          D2D1::RectF(l.panelRect.left, l.gridTop + 40.0f, l.panelRect.right, l.gridTop + 80.0f), m_subBrush.Get());
+    // 3b. 内置计算器 / 网页快捷搜索实时结果条
+    if (!m_calcResult.empty() || !m_webSearchLabel.empty()) {
+        const D2D1_RECT_F banR = D2D1::RectF(l.searchRect.left, l.gridTop + 4.0f, l.panelRect.right - 24.0f, l.gridTop + 42.0f);
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> banBg, banRim;
+        D2D1_COLOR_F accFill = pal.accent; accFill.a = 0.22f * alpha;
+        D2D1_COLOR_F accRim = pal.accent; accRim.a = 0.72f * alpha;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(accFill, &banBg))) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(banR, 12.0f, 12.0f), banBg.Get());
         }
+        if (SUCCEEDED(dc->CreateSolidColorBrush(accRim, &banRim))) {
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(banR, 12.0f, 12.0f), banRim.Get(), 1.0f);
+        }
+        if (m_inputFmt && m_fgBrush) {
+            const std::wstring bannerText = !m_calcResult.empty()
+                ? (L"= " + m_calcResult + L"    （回车复制到剪贴板）")
+                : m_webSearchLabel;
+            dc->DrawTextW(bannerText.c_str(), static_cast<UINT32>(bannerText.size()), m_inputFmt.Get(),
+                          D2D1::RectF(banR.left + 14.0f, banR.top, banR.right - 14.0f, banR.bottom), m_fgBrush.Get());
+        }
+    }
+
+    // 4. 应用网格（无匹配时仍完整渲染下部快捷控制与底栏，不再早退留白）
+    if (m_results.empty()) {
+        if (m_calcResult.empty() && m_webSearchLabel.empty() && m_hintFmt && m_subBrush) {
+            const wchar_t* msg = L"未找到匹配的应用（试试输入算式 =128*1.5 或 g 关键词）";
+            dc->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), m_hintFmt.Get(),
+                          D2D1::RectF(l.panelRect.left, l.gridTop + 56.0f, l.panelRect.right, l.gridTop + 96.0f), m_subBrush.Get());
+        }
+        DrawQuickControlsAndFooter(dc, l, alpha);
         return;
     }
 
@@ -2430,6 +2672,9 @@ LRESULT LauncherModule::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         if (wParam == VK_RETURN) {
+            if (TryExecuteSpecialQuery()) {
+                return 0;
+            }
             if (m_selectedIndex >= 0 && static_cast<size_t>(m_selectedIndex) < m_results.size()) {
                 LaunchIndex(m_selectedIndex);
             } else if (!m_results.empty()) {
@@ -2514,14 +2759,15 @@ LRESULT LauncherModule::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         m_mouseDipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
         m_mouseDipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
 
-        // 按住图标拖动 → 超过 GetSystemMetrics(SM_CXDRAG) 进入拖拽态（m_dragCommitted 强状态锁）
-        if (m_pressIndex >= 0 && !m_dragActive) {
+        // 按住图标拖动 → 超过 GetSystemMetrics(SM_CXDRAG) 进入拖拽态（搜索过滤态禁止重排防清空 launcherOrder）
+        if (m_pressIndex >= 0 && !m_dragActive && m_query.empty()) {
             const float dx = m_mouseDipX - m_pressDipX;
             const float dy = m_mouseDipY - m_pressDipY;
             const float dragThresh = std::max(6.0f, static_cast<float>(GetSystemMetrics(SM_CXDRAG)) / m_dpiScale);
             if (dx * dx + dy * dy >= dragThresh * dragThresh) {
                 m_dragActive = true;
                 m_dragCommitted = true;
+                g_launcherDraggingHook = true;
                 m_dragIndex = m_pressIndex;
                 m_dirty = true;
                 if (m_ctx) { m_ctx->RequestFrame(); }
@@ -2763,6 +3009,7 @@ LRESULT LauncherModule::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             m_dragActive = false;
             m_dragCommitted = false;
+            g_launcherDraggingHook = false;
             m_dragIndex = -1;
             m_dropTarget = -1;
             m_pressIndex = -1;
@@ -2816,6 +3063,18 @@ LRESULT LauncherModule::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_RBUTTONUP: {
+        const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
+        const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
+        const int hit = HitTestAppCell(dipX, dipY);
+        if (hit >= 0) {
+            POINT sp{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ClientToScreen(m_overlayHwnd, &sp);
+            ShowAppContextMenu(hit, sp);
+        }
+        return 0;
+    }
+
     case WM_CAPTURECHANGED:
         if (reinterpret_cast<HWND>(lParam) != m_overlayHwnd) {
             KillTimer(m_overlayHwnd, kTimerDragEdgeFlip);
@@ -2824,6 +3083,7 @@ LRESULT LauncherModule::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 m_ctx->NotifyDockExternalDragLeave();
             }
             m_draggingToDock = false;
+            g_launcherDraggingHook = false;
             m_dragEdgeZone = 0;
             m_pressIndex = -1;
             m_dragActive = false;

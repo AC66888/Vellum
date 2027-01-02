@@ -54,14 +54,45 @@ bool GetBarProcessInfo(HWND hwnd, std::wstring& outFullPath, std::wstring& outEx
 }
 
 bool IsBarIgnoredExe(const std::wstring& exeLower) {
+    // 移除 applicationframehost.exe 黑名单，使 UWP / Modern 应用（设置/商店/计算器/照片等）完整上栏
     return exeLower == L"explorer.exe" ||
            exeLower == L"liquidglass.exe" ||
-           exeLower == L"applicationframehost.exe" ||
+           exeLower == L"vellum.exe" ||
            exeLower == L"textinputhost.exe" ||
            exeLower == L"searchhost.exe" ||
            exeLower == L"shellexperiencehost.exe" ||
            exeLower == L"startmenuexperiencehost.exe" ||
            exeLower == L"lockapp.exe";
+}
+
+// 递归查找 ApplicationFrameWindow 内部承载的真实 UWP CoreWindow 进程（提取真实 exe 路径与标题）
+bool ResolveUwpChildProcess(HWND frameHwnd, std::wstring& outFullPath, std::wstring& outExeLower) {
+    struct Ctx {
+        DWORD framePid = 0;
+        std::wstring fullPath;
+        std::wstring exeLower;
+    } ctx{};
+    GetWindowThreadProcessId(frameHwnd, &ctx.framePid);
+    EnumChildWindows(frameHwnd, [](HWND child, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(child, &pid);
+        if (pid != 0 && pid != c->framePid) {
+            std::wstring fp, exe;
+            if (GetBarProcessInfo(child, fp, exe) && !IsBarIgnoredExe(exe)) {
+                c->fullPath = std::move(fp);
+                c->exeLower = std::move(exe);
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.exeLower.empty()) {
+        outFullPath = std::move(ctx.fullPath);
+        outExeLower = std::move(ctx.exeLower);
+        return true;
+    }
+    return false;
 }
 
 void ReadWindowAppIdentity(HWND hwnd, std::wstring& outAumidLower, std::wstring& outRelaunchIcon) {
@@ -175,13 +206,34 @@ BOOL CALLBACK EnumBarAppsProc(HWND hwnd, LPARAM lParam) {
     if (!IsBarAppWindow(hwnd)) {
         return TRUE;
     }
+    // 精确过滤非当前虚拟桌面的窗口（IVirtualDesktopManager）
+    static thread_local Microsoft::WRL::ComPtr<IVirtualDesktopManager> s_vdm;
+    static thread_local bool s_vdmTried = false;
+    if (!s_vdmTried) {
+        s_vdmTried = true;
+        CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&s_vdm));
+    }
+    if (s_vdm) {
+        BOOL onCurDesktop = TRUE;
+        if (SUCCEEDED(s_vdm->IsWindowOnCurrentVirtualDesktop(hwnd, &onCurDesktop)) && !onCurDesktop) {
+            return TRUE;
+        }
+    }
+
     auto* st = reinterpret_cast<BarEnumState*>(lParam);
     std::wstring fullPath, exeLower;
     if (!GetBarProcessInfo(hwnd, fullPath, exeLower)) {
         return TRUE;
     }
+    bool isUwpHost = false;
+    if (exeLower == L"applicationframehost.exe") {
+        // 解析 UWP 真实宿主子进程；若为挂起空壳窗（无子进程）则忽略
+        if (!ResolveUwpChildProcess(hwnd, fullPath, exeLower)) {
+            return TRUE;
+        }
+        isUwpHost = true;
+    }
     if (exeLower == L"explorer.exe") {
-        // 允许文件资源管理器真实文件夹窗口（CabinetWClass）参与合并计数与 DWM 实时预览
         wchar_t cls[64]{};
         if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) == 0 || wcscmp(cls, L"CabinetWClass") != 0) {
             return TRUE;
@@ -190,12 +242,12 @@ BOOL CALLBACK EnumBarAppsProc(HWND hwnd, LPARAM lParam) {
         return TRUE;
     }
 
-    // 优先读取 PKEY_AppUserModel_ID：Chrome/Edge PWA（如 Muse）独立成组，不再误并入浏览器；
-    // 无独立 PWA AppID 的应用（如微信多开）仍按 exeLower 归并，保留多窗口角标与实时预览。
     std::wstring aumidLower, relaunchIcon;
     ReadWindowAppIdentity(hwnd, aumidLower, relaunchIcon);
     const bool isPwa = IsDedicatedPwaAppId(aumidLower, exeLower);
-    const std::wstring groupKey = isPwa ? (L"aumid:" + aumidLower) : exeLower;
+    const std::wstring groupKey = (isPwa || (isUwpHost && !aumidLower.empty()))
+        ? (L"aumid:" + aumidLower)
+        : exeLower;
 
     auto& grp = st->groups[groupKey];
     if (grp.windows.empty()) {
@@ -204,7 +256,7 @@ BOOL CALLBACK EnumBarAppsProc(HWND hwnd, LPARAM lParam) {
         grp.exeLower = exeLower;
         grp.fullPath = std::move(fullPath);
         grp.relaunchIcon = std::move(relaunchIcon);
-        grp.isDedicatedPwa = isPwa;
+        grp.isDedicatedPwa = isPwa || isUwpHost;
     } else if (grp.relaunchIcon.empty() && !relaunchIcon.empty()) {
         grp.relaunchIcon = std::move(relaunchIcon);
     }

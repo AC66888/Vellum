@@ -47,6 +47,8 @@ public:
     IWICImagingFactory* WICFactory() const { return m_wicFactory.Get(); }
 
     void RefreshBlurredWallpaper();
+    // 允许动态/Shader 壁纸低频回灌当前帧纹理，使液态玻璃实时折射动态壁纸色彩
+    void UpdateDynamicWallpaperFrame(ID3D11Texture2D* frameTex);
     ID2D1Bitmap1* BlurredWallpaper() const { return m_blurredWallpaper.Get(); }
     // 轻模糊、高分辨率的壁纸源：任务栏那条胶囊只有几十像素高，
     // 用全局那张 1280 宽的深度模糊图采样等于把纹理全抹平，需要单独一份。

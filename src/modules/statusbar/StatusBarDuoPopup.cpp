@@ -75,12 +75,12 @@ LRESULT CALLBACK StatusBarModule::DuoHitWndProc(HWND hwnd, UINT msg, WPARAM wPar
         return 0;
     }
     if (msg == WM_MOUSEWHEEL) {
-        if (self->m_duoTargetExpanded) {
+        if (self->m_duoTargetExpanded && self->m_ctx) {
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             // 悬停亮度槽位（槽位 2）：滚轮实时调节屏幕亮度
             if (self->m_duoHoverSlot == 2) {
                 const int step = (delta > 0) ? 5 : -5;
-                self->m_brightness.SetBrightnessAsync(std::clamp(self->m_brightness.BrightnessPercent() + step, 0, 100));
+                self->m_ctx->Brightness().SetBrightnessAsync(std::clamp(self->m_ctx->Brightness().BrightnessPercent() + step, 0, 100));
                 if (self->m_duoPopupHwnd && self->m_duoPopupMode == 1) {
                     self->RenderDuoQuickPopup();
                 }
@@ -89,11 +89,12 @@ LRESULT CALLBACK StatusBarModule::DuoHitWndProc(HWND hwnd, UINT msg, WPARAM wPar
             // 悬停音量槽位（槽位 3）：滚轮实时调节系统音量
             if (self->m_duoHoverSlot == 3) {
                 const float step = (delta > 0) ? 0.04f : -0.04f;
-                self->m_audio.SyncFromEndpoint();
-                if (self->m_audio.IsMuted() && step > 0.0f) {
-                    self->m_audio.ToggleMute();
+                auto& audio = self->m_ctx->Audio();
+                audio.SyncFromEndpoint();
+                if (audio.IsMuted() && step > 0.0f) {
+                    audio.ToggleMute();
                 }
-                self->m_audio.SetVolume(std::clamp(self->m_audio.Volume() + step, 0.0f, 1.0f));
+                audio.SetVolume(std::clamp(audio.Volume() + step, 0.0f, 1.0f));
                 self->m_barDirty = true;
                 self->RenderBarFrame();
                 if (self->m_duoPopupHwnd && self->m_duoPopupMode == 1) {
@@ -194,25 +195,9 @@ void StatusBarModule::HandleDuoSlotClick(float localXDip) {
         break;
     case 4:
         HideDuoQuickPopup();
-        WorkerPool::Instance().Post([]() {
-            HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-            DesktopHelper::BeginTempTrayAccess();
-            Sleep(50);
-            HINSTANCE res = ShellExecuteW(nullptr, L"open", L"ms-availablenetworks:", nullptr, nullptr, SW_SHOWNORMAL);
-            if (reinterpret_cast<INT_PTR>(res) <= 32) {
-                INPUT inputs[4]{};
-                inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = VK_LWIN;
-                inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = 'A';
-                inputs[2].type = INPUT_KEYBOARD; inputs[2].ki.wVk = 'A'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
-                inputs[3].type = INPUT_KEYBOARD; inputs[3].ki.wVk = VK_LWIN; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
-                SendInput(4, inputs, sizeof(INPUT));
-            }
-            Sleep(1200);
-            DesktopHelper::EndTempTrayAccess();
-            if (SUCCEEDED(hrCo)) {
-                CoUninitialize();
-            }
-        });
+        if (m_ctx) {
+            m_ctx->ToggleControlCenter();
+        }
         break;
     case 5:
         if (m_duoPopupHwnd && m_duoPopupMode == 2) {
@@ -224,6 +209,126 @@ void StatusBarModule::HandleDuoSlotClick(float localXDip) {
     default:
         StartDuoAnimation(false);
         break;
+    }
+}
+
+void StatusBarModule::SyncRealImeState() {
+    HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindow(fg)) return;
+    DWORD pid = 0;
+    const DWORD tid = GetWindowThreadProcessId(fg, &pid);
+    if (tid == 0) return;
+
+    const HKL hkl = GetKeyboardLayout(tid);
+    const WORD langId = PRIMARYLANGID(LOWORD(reinterpret_cast<uintptr_t>(hkl)));
+    if (langId != LANG_CHINESE) {
+        m_imeChinese = false;
+        return;
+    }
+
+    HWND imeWnd = ImmGetDefaultIMEWnd(fg);
+    if (imeWnd && IsWindow(imeWnd)) {
+        DWORD_PTR openStatus = 0;
+        DWORD_PTR convMode = 0;
+        const bool okOpen = SendMessageTimeoutW(
+            imeWnd, WM_IME_CONTROL, 0x0005 /*IMC_GETOPENSTATUS*/, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &openStatus) != 0;
+        const bool okConv = SendMessageTimeoutW(
+            imeWnd, WM_IME_CONTROL, 0x0001 /*IMC_GETCONVERSIONMODE*/, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &convMode) != 0;
+        if (okOpen && openStatus == 0) {
+            m_imeChinese = false;
+            return;
+        }
+        if (okConv) {
+            m_imeChinese = (convMode & IME_CMODE_NATIVE) != 0;
+            return;
+        }
+    }
+    m_imeChinese = true;
+}
+
+void StatusBarModule::UpdateAutoHideState() {
+    if (!m_ctx || !m_enabled || !m_barMode || m_fullscreenHidden || !m_glassBgHwnd) return;
+    const int mode = m_ctx->ConfigMgr().Config().statusBarAutoHide;
+    if (mode <= 0) {
+        if (m_autoHideHidden) {
+            m_autoHideHidden = false;
+            ShowWindow(m_glassBgHwnd, SW_SHOWNOACTIVATE);
+            if (m_barHitHwnd) ShowWindow(m_barHitHwnd, SW_SHOWNOACTIVATE);
+            if (m_duoHitHwnd) ShowWindow(m_duoHitHwnd, SW_SHOWNOACTIVATE);
+        }
+        return;
+    }
+
+    // 浮窗或预览打开期间绝不自动隐藏
+    if (m_duoPopupHwnd || m_duoTargetExpanded || m_isDraggingBarItem ||
+        (m_ctx->Preview().IsVisible() && m_ctx->Preview().CurrentOwner() == this)) {
+        if (m_autoHideHidden) {
+            m_autoHideHidden = false;
+            ShowWindow(m_glassBgHwnd, SW_SHOWNOACTIVATE);
+            if (m_barHitHwnd) ShowWindow(m_barHitHwnd, SW_SHOWNOACTIVATE);
+            if (m_duoHitHwnd) ShowWindow(m_duoHitHwnd, SW_SHOWNOACTIVATE);
+        }
+        m_autoHideLeaveMs = 0;
+        return;
+    }
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    const bool atBottomEdge = (pt.x >= m_monitorRect.left && pt.x <= m_monitorRect.right &&
+                               pt.y >= m_monitorRect.bottom - 4 && pt.y <= m_monitorRect.bottom);
+    const bool overBar = (!m_autoHideHidden &&
+                          pt.x >= m_glassScreenRect.left && pt.x <= m_glassScreenRect.right &&
+                          pt.y >= m_glassScreenRect.top - 6 && pt.y <= m_monitorRect.bottom);
+
+    bool shouldHide = (mode == 1);
+    if (mode == 2) {
+        // 智能避让：仅当前台普通窗口覆盖主屏底部任务栏高度区域时自动隐藏
+        shouldHide = false;
+        HWND fg = GetForegroundWindow();
+        auto isShellOrOwn = [](HWND h) -> bool {
+            if (!h) return true;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            if (pid == GetCurrentProcessId()) return true;
+            wchar_t cls[64]{};
+            GetClassNameW(h, cls, ARRAYSIZE(cls));
+            return wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+                   wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+                   wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+                   wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0;
+        };
+        if (fg && !isShellOrOwn(fg)) {
+            RECT fr{};
+            if (GetWindowRect(fg, &fr)) {
+                const bool onPrimary = (fr.left < m_monitorRect.right && fr.right > m_monitorRect.left);
+                if (onPrimary && (IsZoomed(fg) || fr.bottom > m_glassScreenRect.top)) {
+                    shouldHide = true;
+                }
+            }
+        }
+    }
+
+    if (atBottomEdge || overBar || !shouldHide) {
+        m_autoHideLeaveMs = 0;
+        if (m_autoHideHidden) {
+            m_autoHideHidden = false;
+            ShowWindow(m_glassBgHwnd, SW_SHOWNOACTIVATE);
+            if (m_barHitHwnd) ShowWindow(m_barHitHwnd, SW_SHOWNOACTIVATE);
+            if (m_duoHitHwnd) ShowWindow(m_duoHitHwnd, SW_SHOWNOACTIVATE);
+        }
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (m_autoHideLeaveMs == 0) {
+        m_autoHideLeaveMs = now;
+    } else if (!m_autoHideHidden && (now - m_autoHideLeaveMs) >= 420) {
+        m_autoHideHidden = true;
+        ShowWindow(m_glassBgHwnd, SW_HIDE);
+        if (m_barHitHwnd) ShowWindow(m_barHitHwnd, SW_HIDE);
+        if (m_duoHitHwnd) ShowWindow(m_duoHitHwnd, SW_HIDE);
     }
 }
 
@@ -292,7 +397,7 @@ void StatusBarModule::HideDuoQuickPopup() {
 void StatusBarModule::ShowDuoQuickPopup(int mode) {
     ClickAuditLog::Instance().Log("DUO", "ShowDuoQuickPopup mode=%d items=%zu inFlight=%d",
         mode, m_trayOverflowItems.size(), (m_trayOverflowScanInFlight && m_trayOverflowScanInFlight->load()) ? 1 : 0);
-    if (!m_ctx || !m_glassBgHwnd || (mode != 1 && mode != 2 && mode != 3)) {
+    if (!m_ctx || !m_glassBgHwnd || (mode != 1 && mode != 2 && mode != 3 && mode != 4)) {
         return;
     }
     m_ctx->NotifyTransientPopupOpened(this);
@@ -301,16 +406,23 @@ void StatusBarModule::ShowDuoQuickPopup(int mode) {
     m_duoPopupMode = mode;
     m_trayOverflowHover = -1;
     if (mode == 1) {
-        m_audio.SyncFromEndpoint();
+        m_ctx->Audio().SyncFromEndpoint();
+    } else if (mode == 4) {
+        SYSTEMTIME lt{};
+        GetLocalTime(&lt);
+        m_calYear = static_cast<int>(lt.wYear);
+        m_calMonth = static_cast<int>(lt.wMonth);
     }
 
     constexpr size_t kTrayGridCols = 5;
     constexpr float kTrayCellDip = 40.0f;
     const size_t trayRows = (mode == 3) ? std::max<size_t>(1, (m_trayOverflowItems.size() + kTrayGridCols - 1) / kTrayGridCols) : 1;
-    const float popWDip = (mode == 1) ? 256.0f : ((mode == 2) ? 244.0f : (24.0f + static_cast<float>(kTrayGridCols) * kTrayCellDip));
+    const float popWDip = (mode == 1) ? 256.0f
+        : ((mode == 2) ? 244.0f
+            : ((mode == 4) ? 276.0f : (24.0f + static_cast<float>(kTrayGridCols) * kTrayCellDip)));
     const float popHDip = (mode == 1) ? 104.0f
         : ((mode == 2) ? 94.0f
-            : (36.0f + static_cast<float>(trayRows) * kTrayCellDip + 10.0f));
+            : ((mode == 4) ? 292.0f : (36.0f + static_cast<float>(trayRows) * kTrayCellDip + 10.0f)));
     m_duoPopupW = std::max(1, static_cast<int>(std::lround(popWDip * m_dpiScale)));
     m_duoPopupH = std::max(1, static_cast<int>(std::lround(popHDip * m_dpiScale)));
 
@@ -320,6 +432,9 @@ void StatusBarModule::ShowDuoQuickPopup(int mode) {
         const float duoW = m_duoPillLocal.right - m_duoPillLocal.left;
         const float slotW = (duoW - 36.0f) / 6.0f;
         anchorCxDip = m_duoPillLocal.left + 18.0f + slotW * 0.5f;
+    } else if (mode == 4) {
+        // 月历浮窗锚定在右侧时钟胶囊上方
+        anchorCxDip = (m_clockPillLocal.left + m_clockPillLocal.right) * 0.5f;
     }
     int px = m_bgWinX + static_cast<int>(std::lround(anchorCxDip * m_dpiScale)) - m_duoPopupW / 2;
     int py = m_bgWinY + static_cast<int>(std::lround((m_duoPillLocal.top - 10.0f) * m_dpiScale)) - m_duoPopupH;
@@ -517,6 +632,7 @@ void StatusBarModule::ShowDuoQuickPopup(int mode) {
 }
 
 void StatusBarModule::HandleDuoPopupSliderAt(int sliderId, float dipX) {
+    if (!m_ctx) return;
     const float trackL = 48.0f;
     const float trackR = static_cast<float>(m_duoPopupW) / m_dpiScale - 48.0f;
     if (trackR <= trackL + 4.0f) {
@@ -524,13 +640,14 @@ void StatusBarModule::HandleDuoPopupSliderAt(int sliderId, float dipX) {
     }
     const float v = std::clamp((dipX - trackL) / (trackR - trackL), 0.0f, 1.0f);
     if (sliderId == 1) {
-        m_brightness.SetBrightnessAsync(static_cast<int>(std::lround(v * 100.0f)));
+        m_ctx->Brightness().SetBrightnessAsync(static_cast<int>(std::lround(v * 100.0f)));
         RenderDuoQuickPopup();
     } else if (sliderId == 2) {
-        if (m_audio.IsMuted() && v > 0.01f) {
-            m_audio.ToggleMute();
+        auto& audio = m_ctx->Audio();
+        if (audio.IsMuted() && v > 0.01f) {
+            audio.ToggleMute();
         }
-        m_audio.SetVolume(v);
+        audio.SetVolume(v);
         RenderDuoQuickPopup();
         m_barDirty = true;
         RenderBarFrame();
@@ -644,40 +761,49 @@ void StatusBarModule::RenderDuoQuickPopup() {
         };
 
         // 上排：屏幕亮度（WMI eDP / DDC/CI）
-        const int briPct = m_brightness.BrightnessPercent();
+        const int briPct = m_ctx->Brightness().BrightnessPercent();
         drawSliderRow(28.0f, L'\uE706', static_cast<float>(briPct) / 100.0f, briPct);
 
         // 中间极细分隔线
         ComPtr<ID2D1SolidColorBrush> sepBr;
-        if (SUCCEEDED(m_popupD2d->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f), &sepBr))) {
+        if (SUCCEEDED(m_popupD2d->CreateSolidColorBrush(pal.subPillStroke, &sepBr))) {
             m_popupD2d->DrawLine(D2D1::Point2F(16.0f, 52.0f), D2D1::Point2F(wDip - 16.0f, 52.0f), sepBr.Get(), 0.75f);
         }
 
         // 下排：系统音量（Core Audio）
-        const float vol = m_audio.IsMuted() ? 0.0f : m_audio.Volume();
-        const wchar_t volGlyph = m_audio.IsMuted() ? L'\uE74F'
+        const auto& audio = m_ctx->Audio();
+        const float vol = audio.IsMuted() ? 0.0f : audio.Volume();
+        const wchar_t volGlyph = audio.IsMuted() ? L'\uE74F'
             : (vol <= 0.01f ? L'\uE992' : (vol <= 0.33f ? L'\uE993' : (vol <= 0.66f ? L'\uE994' : L'\uE995')));
         drawSliderRow(76.0f, volGlyph, vol, static_cast<int>(std::lround(vol * 100.0f)));
     } else if (m_duoPopupMode == 2) {
-        // 电池信息轻浮层：电量百分比 + 充放电/剩余时间 + 快捷面板入口
+        // 电池信息轻浮层：区分无电池台式机（交流供电）与笔记本电池
         SYSTEM_POWER_STATUS ps{};
+        const bool okPs = GetSystemPowerStatus(&ps) != FALSE;
+        const bool noBattery = !okPs || ps.BatteryFlag == 128 || ps.BatteryLifePercent == 255;
         int pct = 100;
-        bool charging = false;
+        bool charging = true;
         DWORD lifeSec = static_cast<DWORD>(-1);
-        if (GetSystemPowerStatus(&ps) && ps.BatteryLifePercent != 255) {
+        if (!noBattery) {
             pct = std::clamp(static_cast<int>(ps.BatteryLifePercent), 0, 100);
             charging = (ps.ACLineStatus == 1) || ((ps.BatteryFlag & 8) != 0);
             lifeSec = ps.BatteryLifeTime;
         }
         if (m_popupTitleFormat && whiteBr) {
             wchar_t title[48]{};
-            swprintf_s(title, L"电池  %d%%  %s", pct, charging ? L"· 正在充电" : L"· 使用电池");
+            if (noBattery) {
+                wcscpy_s(title, L"交流电源  ·  台式机供电");
+            } else {
+                swprintf_s(title, L"电池  %d%%  %s", pct, charging ? L"· 正在充电" : L"· 使用电池");
+            }
             m_popupD2d->DrawTextW(title, static_cast<UINT32>(wcslen(title)), m_popupTitleFormat.Get(),
                                   D2D1::RectF(14.0f, 10.0f, wDip - 14.0f, 30.0f), whiteBr.Get());
         }
         if (m_popupBodyFormat && dimBr) {
             wchar_t sub[64]{};
-            if (charging) {
+            if (noBattery) {
+                wcscpy_s(sub, L"未检测到内置电池，已直连市电");
+            } else if (charging) {
                 wcscpy_s(sub, L"已接通电源，电池健康运行中");
             } else if (lifeSec != static_cast<DWORD>(-1) && lifeSec > 60) {
                 swprintf_s(sub, L"预计可用约 %u 小时 %u 分钟", lifeSec / 3600u, (lifeSec % 3600u) / 60u);
@@ -695,9 +821,9 @@ void StatusBarModule::RenderDuoQuickPopup() {
                 D2D1::RoundedRect(D2D1::RectF(barL, 54.0f, barR, 60.0f), 3.0f, 3.0f), trackBr.Get());
         }
         ComPtr<ID2D1SolidColorBrush> fillBr;
-        const D2D1_COLOR_F fc = charging
+        const D2D1_COLOR_F fc = (noBattery || charging)
             ? D2D1::ColorF(0.188f, 0.820f, 0.345f, 0.96f)
-            : (pct <= 20 ? D2D1::ColorF(1.0f, 0.271f, 0.227f, 0.96f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f));
+            : (pct <= 20 ? D2D1::ColorF(1.0f, 0.271f, 0.227f, 0.96f) : pal.accent);
         if (SUCCEEDED(m_popupD2d->CreateSolidColorBrush(fc, &fillBr))) {
             const float fw = (barR - barL) * (static_cast<float>(pct) / 100.0f);
             if (fw > 2.0f) {
@@ -705,15 +831,15 @@ void StatusBarModule::RenderDuoQuickPopup() {
                     D2D1::RoundedRect(D2D1::RectF(barL, 54.0f, barL + fw, 60.0f), 3.0f, 3.0f), fillBr.Get());
             }
         }
-        // 底部轻按钮：打开系统快捷面板（Win + A）
+        // 底部轻按钮：打开 Vellum 控制中心
         const D2D1_RECT_F btn = D2D1::RectF(14.0f, 67.0f, wDip - 14.0f, 86.0f);
         ComPtr<ID2D1SolidColorBrush> btnBg;
-        if (SUCCEEDED(m_popupD2d->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f), &btnBg))) {
+        if (SUCCEEDED(m_popupD2d->CreateSolidColorBrush(pal.subPillFill, &btnBg))) {
             m_popupD2d->FillRoundedRectangle(D2D1::RoundedRect(btn, 6.0f, 6.0f), btnBg.Get());
         }
         if (m_popupBodyFormat && whiteBr) {
             m_popupBodyFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            const wchar_t* btxt = L"打开系统快捷面板 (Win + A)";
+            const wchar_t* btxt = L"打开 Vellum 控制中心（电源/音频/Wi-Fi）";
             m_popupD2d->DrawTextW(btxt, static_cast<UINT32>(wcslen(btxt)), m_popupBodyFormat.Get(), btn, whiteBr.Get());
             m_popupBodyFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
@@ -827,6 +953,116 @@ void StatusBarModule::RenderDuoQuickPopup() {
                 }
             }
         }
+    } else if (m_duoPopupMode == 4) {
+        // 4. 自绘液态玻璃月历浮窗（月份切换 + 今日高亮 + 一键系统通知中心 Win+N）
+        SYSTEMTIME lt{};
+        GetLocalTime(&lt);
+        if (m_calYear <= 0 || m_calMonth < 1 || m_calMonth > 12) {
+            m_calYear = static_cast<int>(lt.wYear);
+            m_calMonth = static_cast<int>(lt.wMonth);
+        }
+        auto daysInMonth = [](int y, int m) -> int {
+            static const int d[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+            int res = d[std::clamp(m, 1, 12) - 1];
+            if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) res = 29;
+            return res;
+        };
+        // Zeller/Sakamoto 星期计算：返回 0=周一 .. 6=周日
+        auto weekdayMon0 = [](int y, int m, int d) -> int {
+            static const int t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+            int yy = y - (m < 3 ? 1 : 0);
+            int sun0 = (yy + yy / 4 - yy / 100 + yy / 400 + t[m - 1] + d) % 7;
+            return (sun0 + 6) % 7;
+        };
+
+        ComPtr<ID2D1SolidColorBrush> accentBr, subBtnBr, whiteOnAccBr;
+        m_popupD2d->CreateSolidColorBrush(pal.accent, &accentBr);
+        m_popupD2d->CreateSolidColorBrush(pal.subPillFill, &subBtnBr);
+        m_popupD2d->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f), &whiteOnAccBr);
+
+        // 顶栏：YYYY 年 M 月 + [ < ] [今] [ > ]
+        wchar_t ymBuf[32]{};
+        swprintf_s(ymBuf, L"%d 年 %d 月", m_calYear, m_calMonth);
+        if (m_popupTitleFormat && whiteBr) {
+            m_popupD2d->DrawTextW(ymBuf, static_cast<UINT32>(wcslen(ymBuf)), m_popupTitleFormat.Get(),
+                                  D2D1::RectF(14.0f, 12.0f, wDip - 108.0f, 34.0f), whiteBr.Get());
+        }
+        auto drawSmallBtn = [&](const D2D1_RECT_F& r, const wchar_t* label) {
+            if (subBtnBr) m_popupD2d->FillRoundedRectangle(D2D1::RoundedRect(r, 6.0f, 6.0f), subBtnBr.Get());
+            if (m_popupBodyFormat && whiteBr) {
+                m_popupBodyFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                m_popupD2d->DrawTextW(label, static_cast<UINT32>(wcslen(label)), m_popupBodyFormat.Get(), r, whiteBr.Get());
+                m_popupBodyFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+        };
+        drawSmallBtn(D2D1::RectF(wDip - 102.0f, 12.0f, wDip - 76.0f, 34.0f), L"‹");
+        drawSmallBtn(D2D1::RectF(wDip - 72.0f, 12.0f, wDip - 44.0f, 34.0f), L"今");
+        drawSmallBtn(D2D1::RectF(wDip - 40.0f, 12.0f, wDip - 14.0f, 34.0f), L"›");
+
+        // 星期头
+        static const wchar_t* kWk[7] = { L"一", L"二", L"三", L"四", L"五", L"六", L"日" };
+        const float gridL = 12.0f;
+        const float cellW = (wDip - 24.0f) / 7.0f;
+        const float wkY = 40.0f;
+        if (m_popupBodyFormat && dimBr) {
+            m_popupBodyFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            for (int c = 0; c < 7; ++c) {
+                m_popupD2d->DrawTextW(kWk[c], 1, m_popupBodyFormat.Get(),
+                    D2D1::RectF(gridL + c * cellW, wkY, gridL + (c + 1) * cellW, wkY + 20.0f), dimBr.Get());
+            }
+        }
+
+        // 6x7 日期矩阵
+        const int firstCol = weekdayMon0(m_calYear, m_calMonth, 1);
+        const int dim = daysInMonth(m_calYear, m_calMonth);
+        const int prevM = (m_calMonth == 1) ? 12 : (m_calMonth - 1);
+        const int prevY = (m_calMonth == 1) ? (m_calYear - 1) : m_calYear;
+        const int prevDim = daysInMonth(prevY, prevM);
+        const float dayStartY = 62.0f;
+        const float cellH = 30.0f;
+
+        for (int idx = 0; idx < 42; ++idx) {
+            const int row = idx / 7;
+            const int col = idx % 7;
+            const float x0 = gridL + col * cellW;
+            const float y0 = dayStartY + row * cellH;
+            const D2D1_RECT_F cr = D2D1::RectF(x0, y0, x0 + cellW, y0 + cellH);
+
+            int dayNum = 0;
+            bool inCurMonth = true;
+            if (idx < firstCol) {
+                dayNum = prevDim - (firstCol - 1 - idx);
+                inCurMonth = false;
+            } else if (idx >= firstCol + dim) {
+                dayNum = (idx - firstCol - dim) + 1;
+                inCurMonth = false;
+            } else {
+                dayNum = idx - firstCol + 1;
+            }
+
+            const bool isToday = inCurMonth && (m_calYear == static_cast<int>(lt.wYear)) &&
+                                 (m_calMonth == static_cast<int>(lt.wMonth)) && (dayNum == static_cast<int>(lt.wDay));
+            if (isToday && accentBr) {
+                const float cx = (cr.left + cr.right) * 0.5f;
+                const float cy = (cr.top + cr.bottom) * 0.5f;
+                m_popupD2d->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 12.0f, 12.0f), accentBr.Get());
+            }
+            if (m_popupBodyFormat) {
+                wchar_t dbuf[8]{};
+                swprintf_s(dbuf, L"%d", dayNum);
+                ID2D1Brush* br = isToday ? whiteOnAccBr.Get() : (inCurMonth ? whiteBr.Get() : dimBr.Get());
+                if (br) {
+                    m_popupD2d->DrawTextW(dbuf, static_cast<UINT32>(wcslen(dbuf)), m_popupBodyFormat.Get(), cr, br);
+                }
+            }
+        }
+        if (m_popupBodyFormat) m_popupBodyFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        // 底部双按钮：系统通知中心 (Win+N) + Vellum 控制中心
+        const float btnY = hDip - 36.0f;
+        const float halfW = (wDip - 34.0f) * 0.5f;
+        drawSmallBtn(D2D1::RectF(14.0f, btnY, 14.0f + halfW, hDip - 12.0f), L"系统通知 (Win+N)");
+        drawSmallBtn(D2D1::RectF(20.0f + halfW, btnY, wDip - 14.0f, hDip - 12.0f), L"控制中心");
     }
 
     if (SUCCEEDED(m_popupD2d->EndDraw())) {
@@ -858,7 +1094,7 @@ LRESULT CALLBACK StatusBarModule::DuoPopupWndProc(HWND hwnd, UINT msg, WPARAM wP
         self->HideDuoQuickPopup();
         return 0;
     }
-    if (msg == WM_MOUSEWHEEL && self->m_duoPopupMode == 1) {
+    if (msg == WM_MOUSEWHEEL && self->m_duoPopupMode == 1 && self->m_ctx) {
         const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         ScreenToClient(hwnd, &pt);
@@ -866,15 +1102,16 @@ LRESULT CALLBACK StatusBarModule::DuoPopupWndProc(HWND hwnd, UINT msg, WPARAM wP
         const float hDip = static_cast<float>(self->m_duoPopupH) / self->m_dpiScale;
         if (yDip < hDip * 0.5f) {
             const int step = (delta > 0) ? 5 : -5;
-            self->m_brightness.SetBrightnessAsync(std::clamp(self->m_brightness.BrightnessPercent() + step, 0, 100));
+            self->m_ctx->Brightness().SetBrightnessAsync(std::clamp(self->m_ctx->Brightness().BrightnessPercent() + step, 0, 100));
             self->RenderDuoQuickPopup();
         } else {
             const float step = (delta > 0) ? 0.04f : -0.04f;
-            self->m_audio.SyncFromEndpoint();
-            if (self->m_audio.IsMuted() && step > 0.0f) {
-                self->m_audio.ToggleMute();
+            auto& audio = self->m_ctx->Audio();
+            audio.SyncFromEndpoint();
+            if (audio.IsMuted() && step > 0.0f) {
+                audio.ToggleMute();
             }
-            self->m_audio.SetVolume(std::clamp(self->m_audio.Volume() + step, 0.0f, 1.0f));
+            audio.SetVolume(std::clamp(audio.Volume() + step, 0.0f, 1.0f));
             self->RenderDuoQuickPopup();
             self->m_barDirty = true;
             self->RenderBarFrame();
@@ -884,8 +1121,9 @@ LRESULT CALLBACK StatusBarModule::DuoPopupWndProc(HWND hwnd, UINT msg, WPARAM wP
     if (msg == WM_LBUTTONDOWN) {
         const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / self->m_dpiScale;
         const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / self->m_dpiScale;
+        const float wDip = static_cast<float>(self->m_duoPopupW) / self->m_dpiScale;
         const float hDip = static_cast<float>(self->m_duoPopupH) / self->m_dpiScale;
-        if (self->m_duoPopupMode == 1) {
+        if (self->m_duoPopupMode == 1 && self->m_ctx) {
             if (yDip < hDip * 0.5f) {
                 // 上排：亮度滑块
                 self->m_duoPopupDragSlider = 1;
@@ -894,7 +1132,7 @@ LRESULT CALLBACK StatusBarModule::DuoPopupWndProc(HWND hwnd, UINT msg, WPARAM wP
             } else {
                 // 下排：音量静音切换 / 音量滑块
                 if (xDip <= 42.0f) {
-                    self->m_audio.ToggleMute();
+                    self->m_ctx->Audio().ToggleMute();
                     self->RenderDuoQuickPopup();
                     self->m_barDirty = true;
                     self->RenderBarFrame();
@@ -906,12 +1144,36 @@ LRESULT CALLBACK StatusBarModule::DuoPopupWndProc(HWND hwnd, UINT msg, WPARAM wP
             }
         } else if (self->m_duoPopupMode == 2 && yDip >= 64.0f) {
             self->HideDuoQuickPopup();
-            INPUT inputs[4]{};
-            inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = VK_LWIN;
-            inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = 'A';
-            inputs[2].type = INPUT_KEYBOARD; inputs[2].ki.wVk = 'A'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
-            inputs[3].type = INPUT_KEYBOARD; inputs[3].ki.wVk = VK_LWIN; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
-            SendInput(4, inputs, sizeof(INPUT));
+            if (self->m_ctx) self->m_ctx->ToggleControlCenter();
+        } else if (self->m_duoPopupMode == 4) {
+            if (yDip >= 10.0f && yDip <= 36.0f) {
+                if (xDip >= wDip - 102.0f && xDip <= wDip - 76.0f) {
+                    if (--self->m_calMonth < 1) { self->m_calMonth = 12; --self->m_calYear; }
+                    self->RenderDuoQuickPopup();
+                } else if (xDip >= wDip - 72.0f && xDip <= wDip - 44.0f) {
+                    SYSTEMTIME lt{};
+                    GetLocalTime(&lt);
+                    self->m_calYear = static_cast<int>(lt.wYear);
+                    self->m_calMonth = static_cast<int>(lt.wMonth);
+                    self->RenderDuoQuickPopup();
+                } else if (xDip >= wDip - 40.0f && xDip <= wDip - 14.0f) {
+                    if (++self->m_calMonth > 12) { self->m_calMonth = 1; ++self->m_calYear; }
+                    self->RenderDuoQuickPopup();
+                }
+            } else if (yDip >= hDip - 38.0f) {
+                const float midX = wDip * 0.5f;
+                self->HideDuoQuickPopup();
+                if (xDip < midX) {
+                    INPUT inputs[4]{};
+                    inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = VK_LWIN;
+                    inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = 'N';
+                    inputs[2].type = INPUT_KEYBOARD; inputs[2].ki.wVk = 'N'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+                    inputs[3].type = INPUT_KEYBOARD; inputs[3].ki.wVk = VK_LWIN; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+                    SendInput(4, inputs, sizeof(INPUT));
+                } else if (self->m_ctx) {
+                    self->m_ctx->ToggleControlCenter();
+                }
+            }
         } else if (self->m_duoPopupMode == 3 && yDip >= 36.0f && xDip >= 12.0f) {
             const int col = static_cast<int>((xDip - 12.0f) / 40.0f);
             const int row = static_cast<int>((yDip - 36.0f) / 40.0f);

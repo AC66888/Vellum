@@ -16,9 +16,10 @@ struct IndexedApp {
     std::wstring exeNameLower;
     std::wstring pinyinFull;
     std::wstring pinyinInitials;
-    std::wstring launchPath; // .lnk / .exe / shell:AppsFolder\<AUMID>
+    std::wstring launchPath; // .lnk / .exe / shell:AppsFolder\<AUMID> / vellum:cmd:<id>
     std::wstring aumid;      // UWP AppUserModelId（非 UWP 为空）
     bool isUwp = false;
+    bool isCommand = false;
     int launchCount = 0;
 };
 
@@ -36,10 +37,14 @@ public:
     std::vector<IndexedApp> Search(const std::wstring& query, size_t maxResults = 32) const;
     void RecordLaunch(const std::wstring& launchKey);
 
+    // 内置四则/括号/幂/函数计算器（支持 "=128*1.5" 或 "(1920-680)/2"）
+    static bool TryEvaluateExpression(const std::wstring& query, std::wstring& outResult);
+
 private:
     void RebuildIndex();
     void ScanDirectory(const std::wstring& dirPath, bool recursive, std::vector<IndexedApp>& out);
     void ScanUwpApps(std::vector<IndexedApp>& out);
+    void AppendBuiltinCommands(std::vector<IndexedApp>& out);
     void WatcherLoop();
     void LoadLaunchCounts();
     void SaveLaunchCounts() const;

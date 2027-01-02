@@ -50,6 +50,7 @@ public:
     HWND Hwnd() const { return m_hwnd; }
 
     void CycleStyle();
+    void RefreshConfig();
     std::wstring CurrentStyleName() const { return m_moodName; }
 
     void SetFullscreenHidden(bool hidden);
@@ -106,6 +107,7 @@ private:
     void DrawFloatingGridCover(ID2D1DeviceContext* dc, float W, float H, float a);
     void DrawRecedingPrevScene(ID2D1DeviceContext* dc, float W, float H, float a);
     void DrawActiveScene(ID2D1DeviceContext* dc, float W, float H, float a);
+    void DrawBottomKtvBar(ID2D1DeviceContext* dc, float W, float H, float a);
     void DrawMinimalHud(ID2D1DeviceContext* dc, float W, float H, float a);
 
     void DrawSoftFocusGlyph(ID2D1DeviceContext* dc, IDWriteTextLayout* layout,
@@ -140,6 +142,9 @@ private:
 
     Microsoft::WRL::ComPtr<IDWriteTextLayout> m_hudLayout;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> m_nextLayout;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> m_transLayout;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtKtvMain;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtKtvSub;
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_shadowBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_fillBrush;
@@ -190,8 +195,11 @@ private:
     int m_cutIndex = 0;
     std::wstring m_lastTrackKey;
     std::wstring m_currText;
+    std::wstring m_currTrans;
     std::wstring m_nextText;
     std::wstring m_cachedHud;
+    int m_lyricMode = 0; // 0=全屏电影 PV, 1=桌面底部 KTV 双语字幕
+    bool m_showTranslation = true;
 };
 
 } // namespace lg

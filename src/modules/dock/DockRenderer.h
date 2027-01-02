@@ -49,6 +49,10 @@ struct DockRenderState {
     float baseIconSize = 48.0f;
     float globalOpacity = 1.0f;
     bool isLightTheme = false;
+    D2D1_COLOR_F themeSurfaceFill = D2D1::ColorF(0.06f, 0.08f, 0.12f, 0.24f);
+    D2D1_COLOR_F themeAccent = D2D1::ColorF(0.32f, 0.66f, 1.0f, 0.96f);
+    D2D1_COLOR_F themeTextPrimary = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f);
+    D2D1_COLOR_F themeHighlightTop = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.62f);
     bool isDragHovering = false;
     bool vertical = false;              // 左右停靠：分隔线横向、倒影朝侧边
     int edge = 0;                       // 0=底 1=顶 2=左 3=右（倒影朝向）

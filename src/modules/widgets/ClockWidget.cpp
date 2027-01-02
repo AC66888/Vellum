@@ -1,5 +1,6 @@
 #include "modules/widgets/ClockWidget.h"
 #include "core/AppContext.h"
+#include "core/AppPaths.h"
 #include "core/WorkerPool.h"
 #include "core/ConfigManager.h"
 
@@ -10,8 +11,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cwctype>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
-#include <thread>
 #include <vector>
 
 namespace lg {
@@ -53,7 +55,7 @@ std::wstring UrlEncodeWide(const std::wstring& text) {
 std::string HttpsGet(const wchar_t* host, const std::wstring& pathAndQuery, int timeoutMs = 8000) {
     auto tryWithAccess = [&](DWORD accessType) -> std::string {
         std::string body;
-        HINTERNET hSession = WinHttpOpen(L"LiquidGlass/1.0 (Windows; DesktopWidget)", accessType, nullptr, nullptr, 0);
+        HINTERNET hSession = WinHttpOpen(L"Vellum/1.2 (Windows; DesktopWidget)", accessType, nullptr, nullptr, 0);
         if (!hSession) {
             return body;
         }
@@ -286,7 +288,7 @@ static constexpr int kIdBtnSearch = 102;
 static constexpr int kIdListResults = 103;
 static constexpr int kIdBtnAuto = 104;
 
-void TriggerAsyncSearch(DistrictSearchState* st) {
+void TriggerAsyncSearch(const std::shared_ptr<DistrictSearchState>& st) {
     if (!st || !st->editHwnd || !st->dlgHwnd) {
         return;
     }
@@ -303,7 +305,7 @@ void TriggerAsyncSearch(DistrictSearchState* st) {
         SetWindowTextW(st->statusHwnd, L"正在检索精确区县坐标...");
     }
     HWND dlg = st->dlgHwnd;
-    std::thread([st, q, dlg]() {
+    WorkerPool::Instance().Post([st, q, dlg]() {
         auto res = SearchDistrictsOnline(q);
         if (!st->alive.load(std::memory_order_acquire)) {
             return;
@@ -315,16 +317,18 @@ void TriggerAsyncSearch(DistrictSearchState* st) {
         if (IsWindow(dlg)) {
             PostMessageW(dlg, kMsgSearchDone, 0, 0);
         }
-    }).detach();
+    });
 }
 
 LRESULT CALLBACK DistrictSearchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* st = reinterpret_cast<DistrictSearchState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    auto* holder = reinterpret_cast<std::shared_ptr<DistrictSearchState>*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    std::shared_ptr<DistrictSearchState> st = holder ? *holder : nullptr;
     switch (msg) {
     case WM_CREATE: {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        st = static_cast<DistrictSearchState*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        holder = static_cast<std::shared_ptr<DistrictSearchState>*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(holder));
+        st = holder ? *holder : nullptr;
         if (st) {
             st->dlgHwnd = hwnd;
             auto S = [&](int dip) { return static_cast<int>(std::lround(dip * st->dpiScale)); };
@@ -500,11 +504,11 @@ bool ShowDistrictSearchDialog(
     const UINT dpi = owner ? GetDpiForWindow(owner) : GetDpiForSystem();
     const float dpiScale = static_cast<float>(dpi) / 96.0f;
 
-    DistrictSearchState state;
-    state.selectedName = inOutCity;
-    state.selectedLat = inOutLat;
-    state.selectedLon = inOutLon;
-    state.dpiScale = dpiScale;
+    auto state = std::make_shared<DistrictSearchState>();
+    state->selectedName = inOutCity;
+    state->selectedLat = inOutLat;
+    state->selectedLon = inOutLon;
+    state->dpiScale = dpiScale;
 
     RECT rc{ 0, 0, static_cast<LONG>(std::lround(440.0f * dpiScale)), static_cast<LONG>(std::lround(338.0f * dpiScale)) };
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
@@ -535,15 +539,15 @@ bool ShowDistrictSearchDialog(
 
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
-    if (state.editHwnd) {
-        SetFocus(state.editHwnd);
+    if (state->editHwnd) {
+        SetFocus(state->editHwnd);
     }
 
     MSG msg{};
-    while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!state->done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN) {
             if (msg.wParam == VK_RETURN) {
-                if (GetFocus() == state.listHwnd) {
+                if (GetFocus() == state->listHwnd) {
                     SendMessageW(dlg, WM_COMMAND, IDOK, 0);
                 } else {
                     SendMessageW(dlg, WM_COMMAND, kIdBtnSearch, 0);
@@ -561,16 +565,17 @@ bool ShowDistrictSearchDialog(
         }
     }
 
-    if (state.accepted) {
-        if (state.useAutoLocate) {
+    state->alive.store(false, std::memory_order_release);
+    if (state->accepted) {
+        if (state->useAutoLocate) {
             inOutCity.clear();
             inOutLat = 0.0;
             inOutLon = 0.0;
             inOutHasCoords = false;
         } else {
-            inOutCity = state.selectedName;
-            inOutLat = state.selectedLat;
-            inOutLon = state.selectedLon;
+            inOutCity = state->selectedName;
+            inOutLat = state->selectedLat;
+            inOutLon = state->selectedLon;
             inOutHasCoords = true;
         }
         return true;
@@ -624,6 +629,7 @@ struct ClockWidget::WeatherBridge {
     WeatherKind kind = WeatherKind::Cloudy;
     bool hasIsDay = false;
     bool isNight = false;
+    bool fetchSucceeded = false;
 };
 
 ClockWidget::ClockWidget()
@@ -672,6 +678,10 @@ bool ClockWidget::OnCreateContent() {
         m_tabularTypography->AddFontFeature(tnum);
     }
 
+    m_showSeconds = Context()->ConfigMgr().Config().clockShowSeconds;
+    m_use12Hour = Context()->ConfigMgr().Config().clockUse12Hour;
+    LoadWeatherCache();
+
     m_weatherBridge = std::make_shared<WeatherBridge>();
     m_weatherBridge->notifyHwnd = OverlayHwnd();
 
@@ -682,6 +692,25 @@ bool ClockWidget::OnCreateContent() {
     }
     FetchWeatherAsync();
     return true;
+}
+
+void ClockWidget::LoadWeatherCache() {
+    const std::wstring path = AppPaths::GetWeatherCachePath();
+    std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
+    if (!ifs.is_open()) return;
+    try {
+        nlohmann::json j = nlohmann::json::parse(ifs);
+        if (j.is_object()) {
+            const std::string t = j.value("temp", "");
+            const std::string d = j.value("desc", "");
+            const std::string m = j.value("meta", "");
+            if (!t.empty()) m_tempText = ConfigManager::Utf8ToWide(t);
+            if (!d.empty()) m_weatherDesc = ConfigManager::Utf8ToWide(d);
+            if (!m.empty()) m_weatherMeta = ConfigManager::Utf8ToWide(m);
+            m_weatherKind = static_cast<WeatherKind>(std::clamp(j.value("kind", 2), 0, 7));
+        }
+    } catch (...) {
+    }
 }
 
 void ClockWidget::OnDestroyContent() {
@@ -724,12 +753,24 @@ bool ClockWidget::OnContextMenuCommand(UINT cmd) {
     }
     if (cmd == kMenuIdToggleSeconds) {
         m_showSeconds = !m_showSeconds;
+        if (Context()) {
+            Context()->ConfigMgr().Config().clockShowSeconds = m_showSeconds;
+            Context()->ConfigMgr().Save();
+        }
+        CancelTickTimer();
+        ScheduleNextAlignedTick();
         RenderNow();
         return true;
     }
     if (cmd == kMenuIdToggle12Hour) {
         m_use12Hour = !m_use12Hour;
+        if (Context()) {
+            Context()->ConfigMgr().Config().clockUse12Hour = m_use12Hour;
+            Context()->ConfigMgr().Save();
+        }
         RefreshTimeText();
+        CancelTickTimer();
+        ScheduleNextAlignedTick();
         RenderNow();
         return true;
     }
@@ -840,7 +881,14 @@ void ClockWidget::ScheduleNextAlignedTick() {
     }
     SYSTEMTIME st{};
     GetLocalTime(&st);
-    UINT delayMs = static_cast<UINT>(std::clamp(1000 - static_cast<int>(st.wMilliseconds) + 8, 40, 1050));
+    UINT delayMs = 1000;
+    if (m_showSeconds && !m_use12Hour) {
+        delayMs = static_cast<UINT>(std::clamp(1000 - static_cast<int>(st.wMilliseconds) + 8, 40, 1050));
+    } else {
+        // 隐藏秒数或 12h 模式时按整分钟边界唤醒，将唤醒频率降低 60 倍
+        const int remainMs = (60 - static_cast<int>(st.wSecond)) * 1000 - static_cast<int>(st.wMilliseconds) + 15;
+        delayMs = static_cast<UINT>(std::clamp(remainMs, 1000, 61000));
+    }
     SetTimer(OverlayHwnd(), kTimerIdSecondAlign, delayMs, nullptr);
 }
 
@@ -913,6 +961,7 @@ void ClockWidget::FetchWeatherAsync() {
         bool isNight = false;
 
         // 3. 使用 Open-Meteo 精准经纬度实时气象接口
+        bool fetchOk = false;
         if (hasCoords) {
             wchar_t pathBuf[320]{};
             swprintf_s(
@@ -928,6 +977,7 @@ void ClockWidget::FetchWeatherAsync() {
                         if (cur.contains("temperature_2m") && cur["temperature_2m"].is_number()) {
                             int tRound = static_cast<int>(std::lround(cur["temperature_2m"].get<double>()));
                             temp = std::to_wstring(tRound) + L"°";
+                            fetchOk = true;
                         }
                         int wmo = cur.value("weather_code", 2);
                         std::wstring cnDesc = WmoCodeToChinese(wmo);
@@ -946,7 +996,6 @@ void ClockWidget::FetchWeatherAsync() {
                             isNight = (cur["is_day"].get<int>() == 0);
                         }
 
-                        // WMO 标准天气码映射矢量图标
                         if (wmo == 0 || wmo == 1) kind = WeatherKind::Clear;
                         else if (wmo == 2) kind = WeatherKind::PartlyCloudy;
                         else if (wmo == 3) kind = WeatherKind::Cloudy;
@@ -957,6 +1006,8 @@ void ClockWidget::FetchWeatherAsync() {
                         else kind = WeatherKind::Cloudy;
 
                         int hum = cur.value("relative_humidity_2m", -1);
+                        bool hasFeel = cur.contains("apparent_temperature") && cur["apparent_temperature"].is_number();
+                        int feelRound = hasFeel ? static_cast<int>(std::lround(cur["apparent_temperature"].get<double>())) : 0;
                         bool hasHiLo = false;
                         int hiRound = 0, loRound = 0;
                         if (j.contains("daily") && j["daily"].is_object()) {
@@ -970,11 +1021,26 @@ void ClockWidget::FetchWeatherAsync() {
                         }
 
                         if (hasHiLo && hum >= 0) {
-                            meta = std::to_wstring(hiRound) + L"° / " + std::to_wstring(loRound) + L"°  ·  湿 " + std::to_wstring(hum) + L"%";
+                            meta = std::to_wstring(hiRound) + L"°/" + std::to_wstring(loRound) + L"° · 湿" + std::to_wstring(hum) + L"%";
+                        } else if (hasFeel && hum >= 0) {
+                            meta = L"体感" + std::to_wstring(feelRound) + L"° · 湿" + std::to_wstring(hum) + L"%";
                         } else if (hasHiLo) {
-                            meta = L"高 " + std::to_wstring(hiRound) + L"°  低 " + std::to_wstring(loRound) + L"°";
+                            meta = L"高" + std::to_wstring(hiRound) + L"° 低" + std::to_wstring(loRound) + L"°";
                         } else if (hum >= 0) {
                             meta = L"湿度 " + std::to_wstring(hum) + L"%";
+                        }
+
+                        if (fetchOk) {
+                            try {
+                                nlohmann::json cache;
+                                cache["temp"] = ConfigManager::WideToUtf8(temp);
+                                cache["desc"] = ConfigManager::WideToUtf8(desc);
+                                cache["meta"] = ConfigManager::WideToUtf8(meta);
+                                cache["kind"] = static_cast<int>(kind);
+                                std::ofstream ofs(std::filesystem::path(AppPaths::GetWeatherCachePath()), std::ios::binary | std::ios::trunc);
+                                if (ofs.is_open()) ofs << cache.dump();
+                            } catch (...) {
+                            }
                         }
                     }
                 } catch (...) {
@@ -993,6 +1059,7 @@ void ClockWidget::FetchWeatherAsync() {
             bridge->kind = kind;
             bridge->hasIsDay = hasIsDay;
             bridge->isNight = isNight;
+            bridge->fetchSucceeded = fetchOk;
         }
         if (bridge->notifyHwnd && bridge->alive.load(std::memory_order_acquire)) {
             PostMessageW(bridge->notifyHwnd, kMsgWeatherUpdated, 0, 0);
@@ -1002,18 +1069,35 @@ void ClockWidget::FetchWeatherAsync() {
 
 bool ClockWidget::OnCustomMessage(UINT msg, WPARAM /*wParam*/, LPARAM /*lParam*/, LRESULT& outResult) {
     if (msg == kMsgWeatherUpdated && m_weatherBridge) {
+        bool ok = false;
         {
             std::lock_guard<std::mutex> lock(m_weatherBridge->mtx);
-            if (!m_weatherBridge->tempText.empty()) {
-                m_tempText = m_weatherBridge->tempText;
+            ok = m_weatherBridge->fetchSucceeded;
+            if (ok || m_tempText == L"--°") {
+                if (!m_weatherBridge->tempText.empty()) {
+                    m_tempText = m_weatherBridge->tempText;
+                }
+                if (!m_weatherBridge->descText.empty()) {
+                    m_weatherDesc = m_weatherBridge->descText;
+                }
+                if (!m_weatherBridge->metaText.empty()) {
+                    m_weatherMeta = m_weatherBridge->metaText;
+                }
+                m_weatherKind = m_weatherBridge->kind;
+                if (m_weatherBridge->hasIsDay) {
+                    m_isNight = m_weatherBridge->isNight;
+                }
             }
-            if (!m_weatherBridge->descText.empty()) {
-                m_weatherDesc = m_weatherBridge->descText;
-            }
-            m_weatherMeta = m_weatherBridge->metaText;
-            m_weatherKind = m_weatherBridge->kind;
-            if (m_weatherBridge->hasIsDay) {
-                m_isNight = m_weatherBridge->isNight;
+        }
+        // 断网重试指数退避（60s -> 120s -> 300s），成功后恢复 30 分钟常规轮询
+        if (OverlayHwnd()) {
+            if (ok) {
+                m_weatherFailStreak = 0;
+                SetTimer(OverlayHwnd(), kTimerIdWeatherRefresh, 30 * 60 * 1000, nullptr);
+            } else {
+                m_weatherFailStreak = std::min(m_weatherFailStreak + 1, 4);
+                const UINT backoffMs = (m_weatherFailStreak == 1) ? 60000u : ((m_weatherFailStreak == 2) ? 120000u : 300000u);
+                SetTimer(OverlayHwnd(), kTimerIdWeatherRefresh, backoffMs, nullptr);
             }
         }
         RenderNow();
@@ -1040,6 +1124,9 @@ void ClockWidget::OnFullscreenStateChanged(bool isFullscreen) {
     } else {
         RefreshTimeText();
         ScheduleNextAlignedTick();
+        if (OverlayHwnd()) {
+            SetTimer(OverlayHwnd(), kTimerIdWeatherRefresh, 30 * 60 * 1000, nullptr);
+        }
     }
 }
 
@@ -1316,12 +1403,12 @@ void ClockWidget::OnDrawContent(ID2D1DeviceContext* dc, float widthDip, float he
     }
 
     if (m_dateFormat && secondaryBrush) {
-        D2D1_RECT_F dateRect = D2D1::RectF(20.0f, 92.0f, widthDip - 128.0f, heightDip - 12.0f);
+        D2D1_RECT_F dateRect = D2D1::RectF(20.0f, 92.0f, widthDip - 156.0f, heightDip - 12.0f);
         dc->DrawTextW(m_dateText.c_str(), static_cast<UINT32>(m_dateText.size()),
                       m_dateFormat.Get(), dateRect, secondaryBrush.Get());
     }
     if (!m_weatherMeta.empty() && m_metaFormat && mutedBrush) {
-        D2D1_RECT_F metaRect = D2D1::RectF(widthDip - 156.0f, 92.0f, widthDip - 20.0f, heightDip - 12.0f);
+        D2D1_RECT_F metaRect = D2D1::RectF(widthDip - 152.0f, 92.0f, widthDip - 20.0f, heightDip - 12.0f);
         dc->DrawTextW(m_weatherMeta.c_str(), static_cast<UINT32>(m_weatherMeta.size()),
                       m_metaFormat.Get(), metaRect, mutedBrush.Get());
     }

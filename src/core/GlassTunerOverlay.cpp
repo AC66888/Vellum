@@ -12,7 +12,7 @@ namespace lg {
 
 namespace {
 
-constexpr wchar_t kTunerClass[] = L"LiquidGlassLensTunerOverlay";
+constexpr wchar_t kTunerClass[] = L"VellumLensTunerOverlay";
 constexpr D2D1_RECT_F kCloseBtn = { 306.0f, 12.0f, 332.0f, 36.0f };
 constexpr D2D1_RECT_F kTitleBar = { 0.0f, 0.0f, 302.0f, 44.0f };
 constexpr D2D1_RECT_F kReloadBtn = { 16.0f, 396.0f, 146.0f, 430.0f };
@@ -83,11 +83,12 @@ bool GlassTunerOverlay::Open() {
 
     m_hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-        kTunerClass, L"LiquidGlass 2.0 实时调参", WS_POPUP,
+        kTunerClass, L"Vellum 液态玻璃实时调参", WS_POPUP,
         0, 0, 100, 100, nullptr, nullptr, hInst, this);
     if (!m_hwnd) {
         return false;
     }
+    m_ctx->ApplyCaptureAffinity(m_hwnd);
     const COLORREF noBorder = DWMWA_COLOR_NONE;
     DwmSetWindowAttribute(m_hwnd, DWMWA_BORDER_COLOR, &noBorder, sizeof(noBorder));
     const DWM_WINDOW_CORNER_PREFERENCE noRound = DWMWCP_DONOTROUND;
@@ -123,6 +124,19 @@ void GlassTunerOverlay::Close() {
     if (m_hwnd) {
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
+    }
+}
+
+void GlassTunerOverlay::OnDisplayChanged() {
+    if (m_open && m_hwnd && m_ctx) {
+        m_ctx->ApplyCaptureAffinity(m_hwnd);
+        Render();
+    }
+}
+
+void GlassTunerOverlay::OnDeviceLost() {
+    if (m_open) {
+        Close();
     }
 }
 
@@ -234,7 +248,7 @@ void GlassTunerOverlay::Render() {
     m_d2d->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(1.5f, 1.5f, kWinW - 1.5f, kWinH - 1.5f), kCorner - 1.5f, kCorner - 1.5f), rimHiBr.Get(), 0.75f);
 
     wchar_t hdr[64]{};
-    swprintf_s(hdr, L"LiquidGlass 2.0 调参  ·  %.2f ms", m_effect->LastGpuTimeMs());
+    swprintf_s(hdr, L"Vellum 液态玻璃调参  ·  %.2f ms", m_effect->LastGpuTimeMs());
     if (m_titleFmt) {
         m_d2d->DrawTextW(hdr, static_cast<UINT32>(wcslen(hdr)), m_titleFmt.Get(),
                          D2D1::RectF(16.0f, 10.0f, 300.0f, 38.0f), fgBr.Get());
@@ -286,7 +300,12 @@ void GlassTunerOverlay::Render() {
     }
 
     if (SUCCEEDED(m_d2d->EndDraw())) {
-        if (SUCCEEDED(m_swapChain->Present(0, 0))) {
+        HRESULT hr = m_swapChain->Present(0, 0);
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            m_ctx->HandleDeviceLost();
+            return;
+        }
+        if (SUCCEEDED(hr)) {
             if (IDCompositionDesktopDevice* dcomp = m_ctx->Graphics().DCompDevice()) {
                 dcomp->Commit();
             }
@@ -341,6 +360,23 @@ LRESULT CALLBACK GlassTunerOverlay::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
 
 LRESULT GlassTunerOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_DPICHANGED: {
+        const UINT newDpi = HIWORD(wParam);
+        if (newDpi >= 72) {
+            m_dpiScale = static_cast<float>(newDpi) / 96.0f;
+            m_widthPx = static_cast<int>(std::lround(kWinW * m_dpiScale));
+            m_heightPx = static_cast<int>(std::lround(kWinH * m_dpiScale));
+            if (const auto* rc = reinterpret_cast<const RECT*>(lParam)) {
+                m_posX = rc->left;
+                m_posY = rc->top;
+            }
+            if (CreateResources()) {
+                SetWindowPos(m_hwnd, HWND_TOPMOST, m_posX, m_posY, m_widthPx, m_heightPx, SWP_NOACTIVATE);
+                Render();
+            }
+        }
+        return 0;
+    }
     case WM_LBUTTONDOWN: {
         const float x = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
         const float y = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
@@ -370,6 +406,7 @@ LRESULT GlassTunerOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
             m_posX = pt.x - m_dragOff.x;
             m_posY = pt.y - m_dragOff.y;
             SetWindowPos(m_hwnd, HWND_TOPMOST, m_posX, m_posY, m_widthPx, m_heightPx, SWP_NOACTIVATE);
+            Render();
             return 0;
         }
         m_mouseX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;

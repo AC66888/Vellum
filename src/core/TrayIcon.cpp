@@ -19,6 +19,10 @@ constexpr UINT kMenuIdOpenSettings = 40009;
 constexpr UINT kMenuIdToggleTaskbarHidden = 40010;
 constexpr UINT kMenuIdForceRestoreTaskbar = 40011;
 constexpr UINT kMenuIdToggleStatusBar = 40012;
+constexpr UINT kMenuIdToggleDock = 40013;
+constexpr UINT kMenuIdToggleLyricWidget = 40014;
+constexpr UINT kMenuIdToggleSysMonitorWidget = 40015;
+constexpr UINT kMenuIdToggleNoteWidget = 40016;
 } // namespace
 
 TrayIcon::~TrayIcon() {
@@ -89,7 +93,8 @@ HICON TrayIcon::CreateGlassOrbIcon() {
         }
     }
 
-    HBITMAP hMask = CreateBitmap(size, size, 1, 1, nullptr);
+    std::vector<BYTE> zeroMask(static_cast<size_t>((size + 7) / 8) * size, 0);
+    HBITMAP hMask = CreateBitmap(size, size, 1, 1, zeroMask.data());
     ICONINFO ii{};
     ii.fIcon = TRUE;
     ii.hbmColor = hColor;
@@ -129,6 +134,14 @@ bool TrayIcon::Initialize(HWND hostHwnd, Callbacks callbacks) {
     return m_added;
 }
 
+bool TrayIcon::RestoreAfterExplorerRestart() {
+    if (!m_hostHwnd || !m_icon) {
+        return false;
+    }
+    m_added = Shell_NotifyIconW(NIM_ADD, &m_nid) != FALSE;
+    return m_added;
+}
+
 void TrayIcon::Shutdown() {
     if (m_added) {
         Shell_NotifyIconW(NIM_DELETE, &m_nid);
@@ -156,35 +169,36 @@ void TrayIcon::ShowContextMenu() {
         return;
     }
 
+    bool dockEnabled = m_callbacks.isDockEnabled ? m_callbacks.isDockEnabled() : false;
     bool statusBarEnabled = m_callbacks.isStatusBarEnabled ? m_callbacks.isStatusBarEnabled() : false;
     bool clockEnabled = m_callbacks.isClockWidgetEnabled ? m_callbacks.isClockWidgetEnabled() : false;
     bool musicEnabled = m_callbacks.isMusicWidgetEnabled ? m_callbacks.isMusicWidgetEnabled() : false;
+    bool lyricEnabled = m_callbacks.isLyricWidgetEnabled ? m_callbacks.isLyricWidgetEnabled() : false;
+    bool sysMonEnabled = m_callbacks.isSysMonitorWidgetEnabled ? m_callbacks.isSysMonitorWidgetEnabled() : false;
+    bool noteEnabled = m_callbacks.isNoteWidgetEnabled ? m_callbacks.isNoteWidgetEnabled() : false;
     bool iconsVisible = DesktopHelper::AreDesktopIconsVisible();
     bool taskbarHidden = m_callbacks.isTaskbarHidden ? m_callbacks.isTaskbarHidden() : DesktopHelper::IsSystemTaskbarHidden();
     bool autoStart = DesktopHelper::IsAutoStartEnabled();
 
-    AppendMenuW(hMenu, MF_STRING, kMenuIdOpenLauncher, L"全屏启动台 / 搜索 (Alt+Space)");
+    std::wstring launcherText = L"全屏启动台 / 搜索";
+    if (m_callbacks.launcherHotkeyLabel) {
+        std::wstring hk = m_callbacks.launcherHotkeyLabel();
+        if (!hk.empty()) {
+            launcherText += L" (" + hk + L")";
+        }
+    }
+    AppendMenuW(hMenu, MF_STRING, kMenuIdOpenLauncher, launcherText.c_str());
     AppendMenuW(hMenu, MF_STRING, kMenuIdOpenControlCenter, L"快捷控制中心");
     AppendMenuW(hMenu, MF_STRING, kMenuIdOpenSettings, L"设置中心...");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-    AppendMenuW(
-        hMenu,
-        MF_STRING | (statusBarEnabled ? MF_CHECKED : MF_UNCHECKED),
-        kMenuIdToggleStatusBar,
-        L"系统任务栏液态玻璃");
-
-    AppendMenuW(
-        hMenu,
-        MF_STRING | (clockEnabled ? MF_CHECKED : MF_UNCHECKED),
-        kMenuIdToggleClockWidget,
-        L"时钟小组件");
-
-    AppendMenuW(
-        hMenu,
-        MF_STRING | (musicEnabled ? MF_CHECKED : MF_UNCHECKED),
-        kMenuIdToggleMusicWidget,
-        L"音乐小组件");
+    AppendMenuW(hMenu, MF_STRING | (dockEnabled ? MF_CHECKED : MF_UNCHECKED), kMenuIdToggleDock, L"液态玻璃悬浮 Dock");
+    AppendMenuW(hMenu, MF_STRING | (statusBarEnabled ? MF_CHECKED : MF_UNCHECKED), kMenuIdToggleStatusBar, L"系统任务栏液态玻璃");
+    AppendMenuW(hMenu, MF_STRING | (clockEnabled ? MF_CHECKED : MF_UNCHECKED), kMenuIdToggleClockWidget, L"时钟与天气小组件");
+    AppendMenuW(hMenu, MF_STRING | (musicEnabled ? MF_CHECKED : MF_UNCHECKED), kMenuIdToggleMusicWidget, L"音乐小组件");
+    AppendMenuW(hMenu, MF_STRING | (lyricEnabled ? MF_CHECKED : MF_UNCHECKED), kMenuIdToggleLyricWidget, L"桌面歌词小组件");
+    AppendMenuW(hMenu, MF_STRING | (sysMonEnabled ? MF_CHECKED : MF_UNCHECKED), kMenuIdToggleSysMonitorWidget, L"硬件监控小组件");
+    AppendMenuW(hMenu, MF_STRING | (noteEnabled ? MF_CHECKED : MF_UNCHECKED), kMenuIdToggleNoteWidget, L"便签 / 番茄钟小组件");
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
@@ -246,6 +260,11 @@ void TrayIcon::ShowContextMenu() {
             m_callbacks.onOpenControlCenter();
         }
         break;
+    case kMenuIdToggleDock:
+        if (m_callbacks.onToggleDock) {
+            m_callbacks.onToggleDock();
+        }
+        break;
     case kMenuIdToggleStatusBar:
         if (m_callbacks.onToggleStatusBar) {
             m_callbacks.onToggleStatusBar();
@@ -259,6 +278,21 @@ void TrayIcon::ShowContextMenu() {
     case kMenuIdToggleMusicWidget:
         if (m_callbacks.onToggleMusicWidget) {
             m_callbacks.onToggleMusicWidget();
+        }
+        break;
+    case kMenuIdToggleLyricWidget:
+        if (m_callbacks.onToggleLyricWidget) {
+            m_callbacks.onToggleLyricWidget();
+        }
+        break;
+    case kMenuIdToggleSysMonitorWidget:
+        if (m_callbacks.onToggleSysMonitorWidget) {
+            m_callbacks.onToggleSysMonitorWidget();
+        }
+        break;
+    case kMenuIdToggleNoteWidget:
+        if (m_callbacks.onToggleNoteWidget) {
+            m_callbacks.onToggleNoteWidget();
         }
         break;
     case kMenuIdToggleDesktopIcons:

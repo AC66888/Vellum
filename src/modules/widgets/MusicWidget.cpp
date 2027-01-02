@@ -98,6 +98,7 @@ bool MusicWidget::OnCreateContent() {
     }
 
     m_isFullscreen = Context()->IsFullscreen();
+    m_showLyrics = Context()->ConfigMgr().Config().musicShowLyrics;
     m_playMorphT = Context()->Media().State().isPlaying ? 1.0f : 0.0f;
     m_eqOpacity = m_playMorphT;
 
@@ -120,10 +121,6 @@ void MusicWidget::OnDestroyContent() {
         KillTimer(OverlayHwnd(), kTimerIdStateSync);
     }
     m_animActive = false;
-    if (m_audio) {
-        m_audio->Shutdown();
-        m_audio.reset();
-    }
     if (Context()) {
         Context()->Media().RemoveListener(this);
     }
@@ -147,18 +144,27 @@ void MusicWidget::OnAppendContextMenu(HMENU hMenu) {
         AppendMenuW(hMenu, MF_STRING, kMenuIdCycleLyricStyle, label.c_str());
     }
     if (Context() && Context()->Media().SessionCount() > 1) {
-        std::wstring label = L"切换媒体源";
+        std::wstring label = L"切换并锁定媒体源";
         std::wstring cur = Context()->Media().CurrentSourceLabel();
         if (!cur.empty()) {
             label += L"（当前：" + cur + L"）";
         }
         AppendMenuW(hMenu, MF_STRING, kMenuIdSwitchSource, label.c_str());
     }
+    if (Context() && Context()->Media().IsSessionPinned()) {
+        AppendMenuW(hMenu, MF_STRING, kMenuIdUnlockSource, L"解除媒体源锁定（自动跟随前台）");
+    }
+    AppendMenuW(hMenu, MF_STRING, kMenuIdActivatePlayer, L"激活当前播放器窗口");
+    AppendMenuW(hMenu, MF_STRING, kMenuIdRefetchLyrics, L"重新拉取当前歌曲歌词");
 }
 
 bool MusicWidget::OnContextMenuCommand(UINT cmd) {
     if (cmd == kMenuIdToggleLyrics) {
         m_showLyrics = !m_showLyrics;
+        if (Context()) {
+            Context()->ConfigMgr().Config().musicShowLyrics = m_showLyrics;
+            Context()->ConfigMgr().Save();
+        }
         RenderNow();
         return true;
     }
@@ -171,21 +177,31 @@ bool MusicWidget::OnContextMenuCommand(UINT cmd) {
         RenderNow();
         return true;
     }
+    if (cmd == kMenuIdUnlockSource && Context()) {
+        Context()->Media().UnlockPinnedSession();
+        RenderNow();
+        return true;
+    }
+    if (cmd == kMenuIdActivatePlayer && Context()) {
+        Context()->Media().ActivateCurrentPlayerWindow();
+        return true;
+    }
+    if (cmd == kMenuIdRefetchLyrics && Context()) {
+        Context()->Media().ForceRefetchLyrics();
+        return true;
+    }
     return false;
 }
 
 bool MusicWidget::OnCustomMessage(UINT msg, WPARAM wParam, LPARAM /*lParam*/, LRESULT& outResult) {
     if (msg == WM_MOUSEWHEEL) {
         const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        if (delta != 0) {
-            if (!m_audio) {
-                m_audio = std::make_unique<AudioController>();
-                m_audio->Initialize(nullptr, 0);
-            }
-            m_audio->SyncFromEndpoint();
+        if (delta != 0 && Context()) {
+            auto& audio = Context()->Audio();
+            audio.SyncFromEndpoint();
             const float step = (delta > 0) ? 0.04f : -0.04f;
-            const float nextVol = std::clamp(m_audio->Volume() + step, 0.0f, 1.0f);
-            m_audio->SetVolume(nextVol);
+            const float nextVol = std::clamp(audio.Volume() + step, 0.0f, 1.0f);
+            audio.SetVolume(nextVol);
             m_lastVolumeScalar = nextVol;
             m_volumeHudOpacity = 1.0f;
             m_volumeHudHoldSec = 1.25f;
@@ -347,9 +363,8 @@ MusicWidget::TransportButton MusicWidget::HitTestButton(float dipX, float dipY) 
 }
 
 bool MusicWidget::OnPointerDown(float dipX, float dipY) {
-    // 多媒体源共存时，点击左侧专辑封面可一键循环切换播放器（如 网易云 <-> Edge）
-    if (Context() && Context()->Media().SessionCount() > 1 &&
-        dipX >= 16.0f && dipX <= 100.0f && dipY >= 16.0f && dipY <= 100.0f) {
+    // 点击专辑封面：单击在多源下切换播放器，双击激活对应播放器窗口
+    if (Context() && dipX >= 16.0f && dipX <= 100.0f && dipY >= 16.0f && dipY <= 100.0f) {
         m_pressedCover = true;
         return true;
     }
@@ -430,7 +445,18 @@ void MusicWidget::OnPointerUp(float dipX, float dipY) {
     if (m_pressedCover) {
         m_pressedCover = false;
         if (Context() && dipX >= 16.0f && dipX <= 100.0f && dipY >= 16.0f && dipY <= 100.0f) {
-            Context()->Media().CycleNextSession();
+            const ULONGLONG now = GetTickCount64();
+            if (m_lastCoverClickMs != 0 && (now - m_lastCoverClickMs) <= 420) {
+                m_lastCoverClickMs = 0;
+                Context()->Media().ActivateCurrentPlayerWindow();
+            } else {
+                m_lastCoverClickMs = now;
+                if (Context()->Media().SessionCount() > 1) {
+                    Context()->Media().CycleNextSession();
+                } else {
+                    Context()->Media().ActivateCurrentPlayerWindow();
+                }
+            }
             RenderNow();
         }
         return;

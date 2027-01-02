@@ -35,6 +35,7 @@ public:
 
     void OnFullscreenChanged(bool isFullscreen) override;
     void OnThemeChanged(bool isLightTheme) override;
+    void OnThemePresetChanged(const std::string& preset) override;
     void OnDisplayChanged() override;
     void OnDeviceLost() override;
     void OnDeviceRestored() override;
@@ -119,6 +120,8 @@ private:
     void ShowDragGhost(const std::wstring& launchPath, POINT screenPt);
     void MoveDragGhost(POINT screenPt);
     void DestroyDragGhost();
+    void ShowAppContextMenu(int index, POINT screenPt);
+    bool TryExecuteSpecialQuery();
     void LaunchIndex(int index);
     int HitTestAppCell(float dipX, float dipY) const;
     int HitTestAppCellHysteresis(float dipX, float dipY) const;
@@ -180,6 +183,8 @@ private:
 
     std::wstring m_query;
     std::wstring m_imeCompStr;
+    std::wstring m_calcResult;
+    std::wstring m_webSearchLabel;
     bool m_queryAllSelected = false;
     bool m_caretVisible = true;
     bool m_clearSearchHovered = false;

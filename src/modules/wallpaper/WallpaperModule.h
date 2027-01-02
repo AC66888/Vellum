@@ -24,6 +24,8 @@ public:
     void OnFullscreenChanged(bool isFullscreen) override;
     void OnRunningAppsChanged() override;
     void OnDisplayChanged() override;
+    void OnExplorerRestarted() override;
+    void OnSessionPowerChanged(bool sessionPaused, bool onBattery) override;
     void OnDeviceLost() override;
     void OnDeviceRestored() override;
     bool OnRenderFrame(float dt) override;
@@ -33,6 +35,8 @@ public:
     void SetWallpaperPath(const std::wstring& path);
     void SetFitMode(int fitMode);
     void SetVolume(float volume01);
+    void SetShaderMode(int shaderMode);
+    void SetPauseOnBattery(bool pauseOnBattery);
     void RestoreSystemWallpaper();
 
 private:
@@ -51,12 +55,14 @@ private:
 
     bool LoadStaticImage(const std::wstring& path);
     void RenderStaticImage();
+    void RenderBuiltinShaderFrame();
+    void PushBackBufferToGlassWallpaper();
     bool StartVideoEngine(const std::wstring& path);
     void StopVideoEngine();
 
     void EvaluatePauseState();
     static bool IsVideoFile(const std::wstring& path);
-    static HWND FindWorkerWHost();
+    static HWND FindWorkerWHost(HWND& outDefViewSibling);
     static bool IsDesktopOccludedByMaximizedWindow();
     static RECT ComputeFitRect(UINT srcW, UINT srcH, UINT dstW, UINT dstH, int fitMode);
 
@@ -79,15 +85,22 @@ private:
     bool m_enabled = false;
     bool m_isVideo = false;
     bool m_videoReady = false;
+    bool m_videoErrored = false;
     bool m_paused = false;
     bool m_isFullscreen = false;
     bool m_isSessionLocked = false;
     bool m_isDisplayOff = false;
+    bool m_onBattery = false;
+    bool m_pauseOnBattery = true;
 
     UINT m_widthPx = 1920;
     UINT m_heightPx = 1080;
     int m_fitMode = 0;
+    int m_shaderMode = 0; // 0=本地图片/视频, 1=内置极光流光, 2=内置深海琉光
     float m_volume = 0.0f;
+    float m_shaderTimeSec = 0.0f;
+    ULONGLONG m_lastRenderTickMs = 0;
+    ULONGLONG m_lastGlassSyncMs = 0;
     std::wstring m_path;
 };
 

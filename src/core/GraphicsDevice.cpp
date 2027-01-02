@@ -1,5 +1,7 @@
 #include "core/GraphicsDevice.h"
+#include "core/ClickAuditLog.h"
 
+#include <d3d10.h>
 #include <d2d1effects.h>
 #include <dxgi1_3.h>
 #include <shlwapi.h>
@@ -102,6 +104,12 @@ bool GraphicsDevice::CreateDeviceResources() {
     hr = m_d3dDevice.As(&m_dxgiDevice);
     if (FAILED(hr)) {
         return false;
+    }
+
+    // 全局启用 D3D11 多线程保护，确保 WGC Free-Threaded 与 Media Foundation 安全共享设备
+    ComPtr<ID3D10Multithread> mt;
+    if (SUCCEEDED(m_d3dDevice.As(&mt)) && mt) {
+        mt->SetMultithreadProtected(TRUE);
     }
 
     ComPtr<IDXGIAdapter> adapter;
@@ -455,33 +463,95 @@ void GraphicsDevice::RefreshBlurredWallpaper() {
             }
         }
     }
-    // 诊断：确认液态玻璃真的拿到了壁纸纹理（拿不到时玻璃只能画成一片白/灰）
-    {
-        static int s_logCount = 0;
-        if (s_logCount < 3) {
-            ++s_logCount;
-            wchar_t tempPath[MAX_PATH]{};
-            if (GetTempPathW(MAX_PATH, tempPath) > 0) {
-                std::wstring logPath = std::wstring(tempPath) + L"lg_wallpaper.log";
-                wchar_t line[512]{};
-                swprintf_s(line, L"source=%s src=%ux%u dst=%ux%u bitmap=%s\n",
-                           wpPath.c_str(), srcW, srcH, dstW, dstH,
-                           m_blurredWallpaper ? L"OK" : L"NULL");
-                HANDLE hf = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ,
-                                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (hf != INVALID_HANDLE_VALUE) {
-                    DWORD written = 0;
-                    const char* narrow = nullptr;
-                    char utf8[1024]{};
-                    int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
-                    if (n > 0) {
-                        narrow = utf8;
-                        WriteFile(hf, narrow, static_cast<DWORD>(n - 1), &written, nullptr);
-                    }
-                    CloseHandle(hf);
-                }
-            }
+    // 仅在 --debug-audit 开启时记录壁纸诊断，Release 默认零临时文件写入
+    if (ClickAuditLog::Instance().IsEnabled()) {
+        ClickAuditLog::Instance().Log(
+            "WALLPAPER", "src=%ux%u dst=%ux%u bitmap=%s",
+            srcW, srcH, dstW, dstH, m_blurredWallpaper ? "OK" : "NULL");
+    }
+}
+
+void GraphicsDevice::UpdateDynamicWallpaperFrame(ID3D11Texture2D* frameTex) {
+    if (!frameTex || !m_d3dDevice || !m_d3dContext || !m_d2dDevice) {
+        return;
+    }
+    D3D11_TEXTURE2D_DESC fd{};
+    frameTex->GetDesc(&fd);
+    if (fd.Width == 0 || fd.Height == 0) {
+        return;
+    }
+
+    // 1. 更新 1:1 RawWallpaperTex 供 HLSL 折射采样
+    bool needCreate = !m_rawWallpaperTex;
+    if (m_rawWallpaperTex) {
+        D3D11_TEXTURE2D_DESC rd{};
+        m_rawWallpaperTex->GetDesc(&rd);
+        if (rd.Width != fd.Width || rd.Height != fd.Height || rd.Format != fd.Format) {
+            needCreate = true;
         }
+    }
+    if (needCreate) {
+        m_rawWallpaperSRV.Reset();
+        m_rawWallpaperTex.Reset();
+        D3D11_TEXTURE2D_DESC rtd{};
+        rtd.Width = fd.Width;
+        rtd.Height = fd.Height;
+        rtd.MipLevels = 1;
+        rtd.ArraySize = 1;
+        rtd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        rtd.SampleDesc.Count = 1;
+        rtd.Usage = D3D11_USAGE_DEFAULT;
+        rtd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        if (SUCCEEDED(m_d3dDevice->CreateTexture2D(&rtd, nullptr, &m_rawWallpaperTex))) {
+            m_d3dDevice->CreateShaderResourceView(m_rawWallpaperTex.Get(), nullptr, &m_rawWallpaperSRV);
+        }
+    }
+    if (m_rawWallpaperTex) {
+        m_d3dContext->CopyResource(m_rawWallpaperTex.Get(), frameTex);
+    }
+
+    // 2. 低成本生成缩略模糊位图供 Widgets/面板玻璃采样
+    ComPtr<ID2D1DeviceContext> dc;
+    if (!m_rawWallpaperTex || !CreateD2DDeviceContext(dc)) {
+        return;
+    }
+    ComPtr<IDXGISurface> srcSurf;
+    if (FAILED(m_rawWallpaperTex.As(&srcSurf))) {
+        return;
+    }
+    D2D1_BITMAP_PROPERTIES1 srcProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    ComPtr<ID2D1Bitmap1> srcBmp;
+    if (FAILED(dc->CreateBitmapFromDxgiSurface(srcSurf.Get(), &srcProps, &srcBmp))) {
+        return;
+    }
+
+    const UINT dstW = 640u;
+    const UINT dstH = std::max(1u, static_cast<UINT>(std::lround(static_cast<double>(dstW) * fd.Height / fd.Width)));
+    D2D1_BITMAP_PROPERTIES1 targetProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    ComPtr<ID2D1Bitmap1> scaledTarget;
+    if (FAILED(dc->CreateBitmap(D2D1::SizeU(dstW, dstH), nullptr, 0, &targetProps, &scaledTarget))) {
+        return;
+    }
+    dc->SetTarget(scaledTarget.Get());
+    dc->BeginDraw();
+    dc->DrawBitmap(srcBmp.Get(), D2D1::RectF(0.0f, 0.0f, static_cast<float>(dstW), static_cast<float>(dstH)),
+                   1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+    if (SUCCEEDED(dc->EndDraw())) {
+        dc->SetTarget(nullptr);
+        D2D1_BITMAP_PROPERTIES1 sampleProps = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        ComPtr<ID2D1Bitmap1> sampled;
+        if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(dstW, dstH), nullptr, 0, &sampleProps, &sampled)) &&
+            SUCCEEDED(sampled->CopyFromBitmap(nullptr, scaledTarget.Get(), nullptr))) {
+            m_blurredWallpaper = sampled;
+        }
+    } else {
+        dc->SetTarget(nullptr);
     }
 }
 

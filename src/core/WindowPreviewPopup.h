@@ -53,6 +53,7 @@ public:
     static bool IsNcmCdpSyncEnabled();
     void OnDeviceLost();
     void OnDeviceRestored();
+    void OnDisplayChanged();
 
     // 带防抖请求弹出/切换预览（隐藏态 120ms，已显示切换不同应用 60ms）
     void RequestShow(PreviewRequest req);
@@ -127,6 +128,8 @@ private:
     int m_bufH = 0;
     int m_visW = 0; // 当前可见预览区物理尺寸
     int m_visH = 0;
+    int m_peekMonW = 0;
+    int m_peekMonH = 0;
     float m_dpiScale = 1.0f;
     bool m_visible = false;
     bool m_trackingLeave = false;

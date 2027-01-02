@@ -58,7 +58,6 @@ bool AppIdMatchesExeStem(const std::wstring& appId, const std::wstring& exeStem)
         return false;
     }
     const std::wstring appLow = ToLowerWide(appId);
-    // 去掉可能的 .exe 后缀
     std::wstring appStem = appLow;
     if (appStem.size() > 4 && appStem.compare(appStem.size() - 4, 4, L".exe") == 0) {
         appStem.resize(appStem.size() - 4);
@@ -66,7 +65,11 @@ bool AppIdMatchesExeStem(const std::wstring& appId, const std::wstring& exeStem)
     if (appStem == exeStem) {
         return true;
     }
-    if (appStem.find(exeStem) != std::wstring::npos || exeStem.find(appStem) != std::wstring::npos) {
+    // 防止 3 字符短进程名（如 arc / cmd）子串误命中无关 AUMID
+    if (exeStem.size() >= 4 && appStem.find(exeStem) != std::wstring::npos) {
+        return true;
+    }
+    if (appStem.size() >= 4 && exeStem.find(appStem) != std::wstring::npos) {
         return true;
     }
     return false;
@@ -128,7 +131,7 @@ std::string UrlEncodeUtf8(const std::string& s) {
 std::string HttpGetHttps(const wchar_t* host, const std::wstring& pathAndQuery, const wchar_t* extraHeaders = nullptr) {
     auto tryWith = [&](DWORD accessType) -> std::string {
         std::string body;
-        HINTERNET hSession = WinHttpOpen(L"LiquidGlass/1.0", accessType, nullptr, nullptr, 0);
+        HINTERNET hSession = WinHttpOpen(L"Vellum/1.2", accessType, nullptr, nullptr, 0);
         if (!hSession) {
             return body;
         }
@@ -180,8 +183,28 @@ std::wstring MakeLyricsCacheFilePath(const std::wstring& trackKey) {
 
     size_t h = std::hash<std::wstring>{}(trackKey);
     wchar_t name[32]{};
-    swprintf_s(name, L"v2_%016llx.lrc", static_cast<unsigned long long>(h));
+    swprintf_s(name, L"v3_%016llx.lrc", static_cast<unsigned long long>(h));
     return (dir / name).wstring();
+}
+
+void TrimLyricsCacheIfNeeded(size_t maxFiles = 200) {
+    std::error_code ec;
+    const auto dir = AppPaths::GetLyricsCacheDir();
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        files.emplace_back(e.last_write_time(ec), e.path());
+    }
+    if (files.size() <= maxFiles) {
+        return;
+    }
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    const size_t toRemove = files.size() - maxFiles;
+    for (size_t i = 0; i < toRemove; ++i) {
+        std::filesystem::remove(files[i].second, ec);
+    }
 }
 
 } // namespace
@@ -190,9 +213,13 @@ struct MediaService::Bridge {
     std::atomic<bool> alive{ true };
     std::atomic<bool> cdpEnabled{ false };
     std::atomic<bool> cdpThreadRunning{ false };
+    std::atomic<uint64_t> activeLyricGen{ 0 };
     HWND notifyHwnd = nullptr;
 
     std::mutex mtx;
+    wmc::GlobalSystemMediaTransportControlsSessionManager pendingSessionManager{ nullptr };
+    bool hasPendingSessionManager = false;
+    bool mediaQueryNeeded = false;
     std::wstring title;
     std::wstring artist;
     bool isPlaying = false;
@@ -262,6 +289,17 @@ void MediaService::SetNcmCdpSyncEnabled(bool enabled) {
     m_bridge->cdpEnabled.store(enabled, std::memory_order_release);
     if (enabled) {
         StartNcmCdpSyncThread();
+    } else {
+        StopNcmCdpSyncThread();
+    }
+}
+
+void MediaService::StopNcmCdpSyncThread() {
+    if (m_bridge) {
+        m_bridge->cdpEnabled.store(false, std::memory_order_release);
+    }
+    if (m_cdpThread.joinable()) {
+        m_cdpThread.join();
     }
 }
 
@@ -270,12 +308,18 @@ void MediaService::StartNcmCdpSyncThread() {
     if (!bridge || !bridge->cdpEnabled.load(std::memory_order_acquire)) {
         return;
     }
+    if (m_cdpThread.joinable()) {
+        if (bridge->cdpThreadRunning.load(std::memory_order_acquire)) {
+            return;
+        }
+        m_cdpThread.join();
+    }
     if (bridge->cdpThreadRunning.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
-    // 仅在用户显式启用 enableNcmCdpSync 时按需启动网易云 9222 进度校准线程；默认不启动零占用
-    std::thread([bridge]() {
+    // 受控可 join 后台线程：严格检查网易云页面域名，关闭设置后立即退出，绝不误连无关 9222 调试端口
+    m_cdpThread = std::thread([bridge]() {
         struct RunGuard {
             std::atomic<bool>& flag;
             ~RunGuard() { flag.store(false, std::memory_order_release); }
@@ -283,9 +327,8 @@ void MediaService::StartNcmCdpSyncThread() {
 
         while (bridge->alive.load(std::memory_order_acquire) &&
                bridge->cdpEnabled.load(std::memory_order_acquire)) {
-            // 1. 探测 http://127.0.0.1:9222/json
             std::string targetsJson;
-            HINTERNET hSess = WinHttpOpen(L"LiquidGlassCDP/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+            HINTERNET hSess = WinHttpOpen(L"VellumCDP/1.2", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
             if (hSess) {
                 WinHttpSetTimeouts(hSess, 600, 600, 600, 600);
                 HINTERNET hConn = WinHttpConnect(hSess, L"127.0.0.1", 9222, 0);
@@ -321,15 +364,19 @@ void MediaService::StartNcmCdpSyncThread() {
                     if (arr.is_array()) {
                         for (const auto& item : arr) {
                             if (item.value("type", "") != "page") continue;
+                            std::string url = item.value("url", "");
+                            std::transform(url.begin(), url.end(), url.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                            // 严格匹配网易云客户端页面，拒绝误连 Chrome / VS Code / 其他 Electron 调试端
+                            if (url.find("orpheus") == std::string::npos &&
+                                url.find("cloudmusic") == std::string::npos &&
+                                url.find("music.163.com") == std::string::npos) {
+                                continue;
+                            }
                             std::string wsUrl = item.value("webSocketDebuggerUrl", "");
                             auto pos = wsUrl.find("/devtools/");
                             if (pos != std::string::npos) {
                                 wsPath = wsUrl.substr(pos);
-                                // 优先选网易云主页面
-                                std::string url = item.value("url", "");
-                                if (url.find("orpheus") != std::string::npos || url.find("music") != std::string::npos) {
-                                    break;
-                                }
+                                break;
                             }
                         }
                     }
@@ -338,7 +385,6 @@ void MediaService::StartNcmCdpSyncThread() {
             }
 
             if (wsPath.empty()) {
-                // 未开启 9222 调试端口，静默休眠 4 秒后重试
                 for (int k = 0; k < 40 &&
                      bridge->alive.load(std::memory_order_acquire) &&
                      bridge->cdpEnabled.load(std::memory_order_acquire); ++k) {
@@ -347,8 +393,7 @@ void MediaService::StartNcmCdpSyncThread() {
                 continue;
             }
 
-            // 2. 建立原生 WinHTTP WebSocket 连接，持续每 120ms 采样真实播放秒数
-            HINTERNET hWsSess = WinHttpOpen(L"LiquidGlassCDP/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+            HINTERNET hWsSess = WinHttpOpen(L"VellumCDP/1.2", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
             if (!hWsSess) {
                 Sleep(1000);
                 continue;
@@ -434,7 +479,8 @@ void MediaService::StartNcmCdpSyncThread() {
 
                 int reqId = 1;
                 double lastSentPos = -10.0;
-                while (bridge->alive.load(std::memory_order_acquire)) {
+                while (bridge->alive.load(std::memory_order_acquire) &&
+                       bridge->cdpEnabled.load(std::memory_order_acquire)) {
                     nlohmann::json cmd = {
                         { "id", reqId++ },
                         { "method", "Runtime.evaluate" },
@@ -509,9 +555,13 @@ void MediaService::StartNcmCdpSyncThread() {
             }
             if (hWsConn) WinHttpCloseHandle(hWsConn);
             WinHttpCloseHandle(hWsSess);
-            Sleep(1000);
+            for (int k = 0; k < 10 &&
+                 bridge->alive.load(std::memory_order_acquire) &&
+                 bridge->cdpEnabled.load(std::memory_order_acquire); ++k) {
+                Sleep(100);
+            }
         }
-    }).detach();
+    });
 }
 
 void MediaService::Shutdown() {
@@ -524,7 +574,9 @@ void MediaService::Shutdown() {
     }
     if (m_bridge) {
         m_bridge->alive.store(false, std::memory_order_release);
+        m_bridge->cdpEnabled.store(false, std::memory_order_release);
     }
+    StopNcmCdpSyncThread();
     m_timelineRevoker.revoke();
     m_mediaPropsRevoker.revoke();
     m_playbackInfoRevoker.revoke();
@@ -563,6 +615,45 @@ void MediaService::SetOnlineLyricsEnabled(bool enabled) {
         m_lyrics.clear();
         m_lastLyricTrackKey.clear();
         NotifyListeners();
+    }
+}
+
+void MediaService::SetLyricsWhitelistBrowsers(bool enabled) {
+    if (m_lyricsWhitelistBrowsers == enabled) return;
+    m_lyricsWhitelistBrowsers = enabled;
+    if (m_state.hasSession && !m_state.title.empty()) {
+        m_lastLyricTrackKey.clear();
+        FetchLyricsAsync(m_state.title, m_state.artist);
+    }
+}
+
+void MediaService::SetLyricsShowTranslation(bool enabled) {
+    if (m_lyricsShowTranslation == enabled) return;
+    m_lyricsShowTranslation = enabled;
+    NotifyListeners();
+}
+
+void MediaService::SetLyricsOffsetMs(int offsetMs) {
+    m_lyricsOffsetMs = std::clamp(offsetMs, -5000, 5000);
+    NotifyListeners();
+}
+
+int MediaService::ClearLyricsCache() {
+    int removed = 0;
+    std::error_code ec;
+    const auto dir = AppPaths::GetLyricsCacheDir();
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        if (e.is_regular_file(ec) && std::filesystem::remove(e.path(), ec)) {
+            ++removed;
+        }
+    }
+    return removed;
+}
+
+void MediaService::ForceRefetchLyrics() {
+    if (m_state.hasSession && !m_state.title.empty()) {
+        m_lastLyricTrackKey.clear();
+        FetchLyricsAsync(m_state.title, m_state.artist, true);
     }
 }
 
@@ -616,7 +707,8 @@ double MediaService::CurrentPositionSec() const {
     double elapsed = (m_qpcFreq.QuadPart > 0)
         ? static_cast<double>(now.QuadPart - m_state.anchorQpc) / static_cast<double>(m_qpcFreq.QuadPart)
         : 0.0;
-    return std::clamp(m_state.anchorPosSec + std::max(0.0, elapsed), 0.0, m_state.durationSec);
+    const double rate = std::clamp(m_playbackRate, 0.25, 4.0);
+    return std::clamp(m_state.anchorPosSec + std::max(0.0, elapsed) * rate, 0.0, m_state.durationSec);
 }
 
 bool MediaService::GetCurrentLyric(double posSec, std::wstring& outText, double& outSecondsToNext) const {
@@ -625,6 +717,7 @@ bool MediaService::GetCurrentLyric(double posSec, std::wstring& outText, double&
     if (m_lyrics.empty()) {
         return false;
     }
+    posSec += static_cast<double>(m_lyricsOffsetMs) / 1000.0;
 
     auto it = std::upper_bound(m_lyrics.begin(), m_lyrics.end(), posSec, [](double t, const LyricLine& line) {
         return t < line.timeSec;
@@ -688,15 +781,18 @@ bool MediaService::GetLyricTiming(
     std::wstring& outCurr,
     std::wstring& outNext,
     int& outCurrIndex,
-    double& outLineProgress) const
+    double& outLineProgress,
+    std::wstring* outCurrTranslation) const
 {
     outCurr.clear();
     outNext.clear();
+    if (outCurrTranslation) outCurrTranslation->clear();
     outCurrIndex = -1;
     outLineProgress = 0.0;
     if (m_lyrics.empty()) {
         return false;
     }
+    posSec += static_cast<double>(m_lyricsOffsetMs) / 1000.0;
 
     auto it = std::upper_bound(m_lyrics.begin(), m_lyrics.end(), posSec, [](double t, const LyricLine& line) {
         return t < line.timeSec;
@@ -711,6 +807,9 @@ bool MediaService::GetLyricTiming(
     const size_t idx = static_cast<size_t>(std::distance(m_lyrics.begin(), it));
     outCurrIndex = static_cast<int>(idx);
     outCurr = it->text;
+    if (outCurrTranslation && m_lyricsShowTranslation) {
+        *outCurrTranslation = it->translation;
+    }
 
     const double startSec = it->timeSec;
     double endSec = startSec + 4.5;
@@ -782,7 +881,8 @@ void MediaService::InitSmtcAsync() {
 
     try {
         auto op = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
-        op.Completed([this, bridge](auto const& asyncOp, winrt::Windows::Foundation::AsyncStatus status) {
+        // 严禁在 WinRT 回调线程捕获裸 this 直接写 m_sessionManager / revoker，转交主线程 OnHostMessage 绑定
+        op.Completed([bridge](auto const& asyncOp, winrt::Windows::Foundation::AsyncStatus status) {
             if (status != winrt::Windows::Foundation::AsyncStatus::Completed ||
                 !bridge->alive.load(std::memory_order_acquire)) {
                 return;
@@ -792,39 +892,10 @@ void MediaService::InitSmtcAsync() {
                 if (!mgr || !bridge->alive.load(std::memory_order_acquire)) {
                     return;
                 }
-                m_sessionManager = mgr;
-                m_sessionChangedRevoker = m_sessionManager.CurrentSessionChanged(
-                    winrt::auto_revoke,
-                    [bridge](auto const&, auto const&) {
-                        if (!bridge->alive.load(std::memory_order_acquire)) {
-                            return;
-                        }
-                        {
-                            std::lock_guard<std::mutex> lock(bridge->mtx);
-                            bridge->sessionReattachNeeded = true;
-                        }
-                        if (bridge->notifyHwnd) {
-                            PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 1, 0);
-                        }
-                    });
-                m_sessionsChangedRevoker = m_sessionManager.SessionsChanged(
-                    winrt::auto_revoke,
-                    [bridge](auto const&, auto const&) {
-                        if (!bridge->alive.load(std::memory_order_acquire)) {
-                            return;
-                        }
-                        {
-                            std::lock_guard<std::mutex> lock(bridge->mtx);
-                            bridge->sessionReattachNeeded = true;
-                        }
-                        if (bridge->notifyHwnd) {
-                            PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 1, 0);
-                        }
-                    });
-
                 {
                     std::lock_guard<std::mutex> lock(bridge->mtx);
-                    bridge->sessionReattachNeeded = true;
+                    bridge->pendingSessionManager = mgr;
+                    bridge->hasPendingSessionManager = true;
                 }
                 if (bridge->notifyHwnd) {
                     PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 1, 0);
@@ -846,7 +917,8 @@ void CALLBACK MediaService::ForegroundWinEventProc(
 }
 
 void MediaService::OnForegroundWindowChanged(HWND hwnd) {
-    if (!m_sessionManager || !hwnd) {
+    // 若用户通过切换媒体源主动锁定了播放器（如网易云），切去浏览器/其他窗口时绝不抢走锁定源
+    if (!m_sessionManager || !hwnd || !m_pinnedAppId.empty()) {
         return;
     }
     const std::wstring fgStem = GetExeStemFromHwnd(hwnd);
@@ -864,8 +936,6 @@ void MediaService::OnForegroundWindowChanged(HWND hwnd) {
             if (!s) continue;
             std::wstring appId(s.SourceAppUserModelId().c_str());
             if (AppIdMatchesExeStem(appId, fgStem)) {
-                // 用户切到了该媒体软件，立即无延迟同步过去
-                m_pinnedAppId.clear();
                 AttachSession(s);
                 return;
             }
@@ -879,23 +949,36 @@ void MediaService::AttachCurrentSession() {
         return;
     }
 
-    // 优先策略：
-    // 1. 当前前台正在使用的媒体软件最高优先（切到哪个软件就同步哪个软件）
-    // 2. 否则选正在 Playing 的会话
-    // 3. 最后回退系统 CurrentSession
     wmc::GlobalSystemMediaTransportControlsSession best{ nullptr };
     try {
-        const std::wstring fgStem = GetExeStemFromHwnd(GetForegroundWindow());
         auto sessions = m_sessionManager.GetSessions();
 
-        // 1. 匹配当前前台窗口
-        if (!fgStem.empty()) {
+        // 0. 若用户手动锁定了媒体源且该会话仍然存活，优先保持锁定源
+        if (!m_pinnedAppId.empty()) {
             for (uint32_t i = 0; i < sessions.Size(); ++i) {
                 auto s = sessions.GetAt(i);
                 if (!s) continue;
-                if (AppIdMatchesExeStem(s.SourceAppUserModelId().c_str(), fgStem)) {
+                if (std::wstring(s.SourceAppUserModelId().c_str()) == m_pinnedAppId) {
                     best = s;
                     break;
+                }
+            }
+            if (!best) {
+                m_pinnedAppId.clear();
+            }
+        }
+
+        // 1. 匹配当前前台窗口
+        if (!best) {
+            const std::wstring fgStem = GetExeStemFromHwnd(GetForegroundWindow());
+            if (!fgStem.empty()) {
+                for (uint32_t i = 0; i < sessions.Size(); ++i) {
+                    auto s = sessions.GetAt(i);
+                    if (!s) continue;
+                    if (AppIdMatchesExeStem(s.SourceAppUserModelId().c_str(), fgStem)) {
+                        best = s;
+                        break;
+                    }
                 }
             }
         }
@@ -950,11 +1033,17 @@ void MediaService::AttachSession(wmc::GlobalSystemMediaTransportControlsSession 
     try {
         m_mediaPropsRevoker = m_currentSession.MediaPropertiesChanged(
             winrt::auto_revoke,
-            [this, bridge](auto const&, auto const&) {
+            [bridge](auto const&, auto const&) {
                 if (!bridge->alive.load(std::memory_order_acquire)) {
                     return;
                 }
-                QuerySessionMediaAsync();
+                {
+                    std::lock_guard<std::mutex> lock(bridge->mtx);
+                    bridge->mediaQueryNeeded = true;
+                }
+                if (bridge->notifyHwnd) {
+                    PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 0, 0);
+                }
             });
 
         m_playbackInfoRevoker = m_currentSession.PlaybackInfoChanged(
@@ -1155,8 +1244,8 @@ void MediaService::QuerySessionMediaAsync() {
                                 std::vector<uint8_t> bytes(loaded);
                                 reader.ReadBytes(bytes);
 
-                                // 后台线程完成 WIC 解码（限制最大 128x128）与封面主色提取，UI 线程零阻塞
-                                std::thread([bridge, rawBytes = std::move(bytes)]() {
+                                // 使用共享线程池完成 WIC 解码与封面主色提取，消除 detached 线程竞争
+                                WorkerPool::Instance().Post([bridge, rawBytes = std::move(bytes)]() {
                                     if (!bridge->alive.load(std::memory_order_acquire)) {
                                         return;
                                     }
@@ -1181,7 +1270,7 @@ void MediaService::QuerySessionMediaAsync() {
                                     if (bridge->notifyHwnd) {
                                         PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 0, 0);
                                     }
-                                }).detach();
+                                });
                             } catch (...) {
                             }
                         });
@@ -1196,49 +1285,11 @@ void MediaService::QuerySessionMediaAsync() {
 }
 
 std::vector<LyricLine> MediaService::ParseLrc(const std::string& lrcUtf8) {
-    std::vector<LyricLine> out;
-    std::istringstream iss(lrcUtf8);
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        std::vector<double> timestamps;
-        size_t pos = 0;
-        while (pos < line.size() && line[pos] == '[') {
-            size_t close = line.find(']', pos);
-            if (close == std::string::npos) {
-                break;
-            }
-            std::string tag = line.substr(pos + 1, close - pos - 1);
-            int mm = 0;
-            double ss = 0.0;
-            if (sscanf_s(tag.c_str(), "%d:%lf", &mm, &ss) == 2 && mm >= 0 && ss >= 0.0) {
-                timestamps.push_back(mm * 60.0 + ss);
-            }
-            pos = close + 1;
-        }
-        if (timestamps.empty()) {
-            continue;
-        }
-        std::string txt = line.substr(pos);
-        auto first = txt.find_first_not_of(" \t");
-        if (first == std::string::npos) {
-            continue;
-        }
-        auto last = txt.find_last_not_of(" \t");
-        std::wstring wtxt = ConfigManager::Utf8ToWide(txt.substr(first, last - first + 1));
-        if (wtxt.empty()) {
-            continue;
-        }
-        for (double ts : timestamps) {
-            out.push_back(LyricLine{ ts, wtxt });
-        }
-    }
-    std::sort(out.begin(), out.end(), [](const LyricLine& a, const LyricLine& b) {
-        return a.timeSec < b.timeSec;
-    });
-    return out;
+    return lg::ParseLrcContent(lrcUtf8);
+}
+
+void MediaService::MergeTranslationLrc(std::vector<LyricLine>& baseLyrics, const std::string& tlyricUtf8) {
+    lg::MergeLrcTranslation(baseLyrics, tlyricUtf8);
 }
 
 bool MediaService::IsLyricsEligibleSession() const {
@@ -1254,7 +1305,23 @@ bool MediaService::IsLyricsEligibleSession() const {
     if (appId.empty()) {
         return false;
     }
-    // 排除浏览器与短视频/影视客户端，防止刷抖音/B站/看网页视频时误搜歌词并铺满桌面
+    // 开启白名单模式时允许浏览器音乐网页（Spotify Web / 网易云网页 / Apple Music Web）与本地播放器显示歌词，仅屏蔽明确短视频
+    const std::wstring titleLow = ToLowerWide(m_state.title);
+    if (titleLow.find(L"抖音") != std::wstring::npos ||
+        titleLow.find(L"bilibili") != std::wstring::npos ||
+        titleLow.find(L"哔哩哔哩") != std::wstring::npos ||
+        titleLow.find(L"youtube") != std::wstring::npos) {
+        return false;
+    }
+    if (m_lyricsWhitelistBrowsers) {
+        static const wchar_t* kVideoOnlyApps[] = {
+            L"douyin", L"tiktok", L"bilibili", L"iqiyi", L"qiyi", L"youku", L"qqlive", L"tencentvideo"
+        };
+        for (const wchar_t* kw : kVideoOnlyApps) {
+            if (appId.find(kw) != std::wstring::npos) return false;
+        }
+        return true;
+    }
     static const wchar_t* kNonMusicApps[] = {
         L"chrome", L"msedge", L"firefox", L"brave", L"opera", L"vivaldi", L"arc",
         L"360se", L"360chrome", L"qqbrowser", L"quark", L"ucbrowser", L"sogouexplorer",
@@ -1266,18 +1333,10 @@ bool MediaService::IsLyricsEligibleSession() const {
             return false;
         }
     }
-    // 同时兜底过滤标题本身就是短视频/视频平台页的会话
-    const std::wstring titleLow = ToLowerWide(m_state.title);
-    if (titleLow.find(L"抖音") != std::wstring::npos ||
-        titleLow.find(L"bilibili") != std::wstring::npos ||
-        titleLow.find(L"哔哩哔哩") != std::wstring::npos ||
-        titleLow.find(L"youtube") != std::wstring::npos) {
-        return false;
-    }
     return true;
 }
 
-void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstring& artist) {
+void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstring& artist, bool bypassCache) {
     if (!m_bridge || title.empty() || title == L"未在播放媒体") {
         return;
     }
@@ -1288,65 +1347,117 @@ void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstrin
     }
 
     std::wstring trackKey = artist + L" - " + title;
-    if (trackKey == m_lastLyricTrackKey) {
+    if (!bypassCache && trackKey == m_lastLyricTrackKey) {
         return;
     }
     m_lastLyricTrackKey = trackKey;
     m_lyrics.clear();
 
     auto bridge = m_bridge;
+    const uint64_t myGen = ++m_lyricFetchGen;
+    bridge->activeLyricGen.store(myGen, std::memory_order_release);
     const bool allowOnline = m_onlineLyricsEnabled;
-    std::thread([bridge, trackKey, title, artist, allowOnline]() {
-        std::wstring cacheFile = MakeLyricsCacheFilePath(trackKey);
-        std::string syncedLrc;
+    const double hintDurSec = m_state.durationSec;
 
-        // 1. 优先读取本地歌词缓存（0 网络开销，即使关闭在线歌词也能命中已缓存 .lrc）
-        {
+    WorkerPool::Instance().Post([bridge, myGen, trackKey, title, artist, allowOnline, bypassCache, hintDurSec]() {
+        if (!bridge->alive.load(std::memory_order_acquire) ||
+            bridge->activeLyricGen.load(std::memory_order_acquire) != myGen) {
+            return;
+        }
+        std::wstring cacheFile = MakeLyricsCacheFilePath(trackKey);
+        std::wstring transCacheFile = cacheFile + L".tlrc";
+        std::string syncedLrc;
+        std::string transLrc;
+
+        // 1. 优先读取本地歌词与双语翻译缓存
+        if (!bypassCache) {
             std::ifstream ifs(std::filesystem::path(cacheFile), std::ios::binary);
             if (ifs.is_open()) {
                 std::ostringstream oss;
                 oss << ifs.rdbuf();
                 syncedLrc = oss.str();
             }
+            std::ifstream tfs(std::filesystem::path(transCacheFile), std::ios::binary);
+            if (tfs.is_open()) {
+                std::ostringstream toss;
+                toss << tfs.rdbuf();
+                transLrc = toss.str();
+            }
         }
 
-        // 2. 缓存未命中且设置中开启在线歌词时：
-        //    优先使用网易云官方公共歌词接口（与网易云 PC 版 100% 同源时间轴 + 毫秒级真实时长），失败再回退 LRCLIB
+        // 2. 在线拉取：网易云（带 tv=1 双语 + 歌名/歌手/时长加权打分）-> 回退 LRCLIB
         double fetchedDurationSec = 0.0;
         if (syncedLrc.empty() && allowOnline) {
-            std::string qTrack = UrlEncodeUtf8(ConfigManager::WideToUtf8(title));
             std::string qArtist = UrlEncodeUtf8(ConfigManager::WideToUtf8(artist));
+            std::string targetTitleUtf8 = ConfigManager::WideToUtf8(title);
+            std::string targetArtistUtf8 = ConfigManager::WideToUtf8(artist);
 
-            // 2a. 网易云官方同源接口（遍历前 5 首候选，避开单首版权空词；同时兼容去掉括号后缀的歌名）
             auto tryNcmSearch = [&](const std::wstring& searchTitle) {
+                if (bridge->activeLyricGen.load(std::memory_order_acquire) != myGen) return;
                 std::string qt = UrlEncodeUtf8(ConfigManager::WideToUtf8(searchTitle));
                 std::wstring ncmSearchPath = ConfigManager::Utf8ToWide(
-                    "/api/search/get?s=" + qt + "%20" + qArtist + "&type=1&limit=5");
+                    "/api/search/get?s=" + qt + "%20" + qArtist + "&type=1&limit=6");
                 std::string ncmResp = HttpGetHttps(L"music.163.com", ncmSearchPath, L"Referer: https://music.163.com/\r\n");
                 if (ncmResp.empty()) return;
                 try {
                     auto j = nlohmann::json::parse(ncmResp);
-                    if (j.contains("result") && j["result"].contains("songs") && j["result"]["songs"].is_array()) {
-                        for (const auto& song : j["result"]["songs"]) {
-                            int64_t songId = song.value("id", int64_t{ 0 });
-                            double durMs = song.value("duration", 0.0);
-                            if (fetchedDurationSec <= 15.0 && durMs > 15000.0) {
-                                fetchedDurationSec = durMs / 1000.0;
-                            }
-                            if (songId > 0 && syncedLrc.empty()) {
-                                std::wstring lrcPath = L"/api/song/lyric?id=" + std::to_wstring(songId) + L"&lv=1";
-                                std::string lrcResp = HttpGetHttps(L"music.163.com", lrcPath, L"Referer: https://music.163.com/\r\n");
-                                if (!lrcResp.empty()) {
-                                    auto lj = nlohmann::json::parse(lrcResp);
-                                    if (lj.contains("lrc") && lj["lrc"].contains("lyric") && lj["lrc"]["lyric"].is_string()) {
-                                        std::string cand = lj["lrc"]["lyric"].get<std::string>();
-                                        if (cand.size() > 20) {
-                                            syncedLrc = std::move(cand);
-                                            if (durMs > 15000.0) fetchedDurationSec = durMs / 1000.0;
-                                            break;
-                                        }
-                                    }
+                    if (!j.contains("result") || !j["result"].contains("songs") || !j["result"]["songs"].is_array()) {
+                        return;
+                    }
+                    struct ScoredSong { int64_t id = 0; double durSec = 0.0; int score = 0; };
+                    std::vector<ScoredSong> cands;
+                    for (const auto& song : j["result"]["songs"]) {
+                        int64_t songId = song.value("id", int64_t{ 0 });
+                        if (songId <= 0) continue;
+                        double durSec = song.value("duration", 0.0) / 1000.0;
+                        std::string sName = song.value("name", "");
+                        int score = 0;
+                        if (sName == targetTitleUtf8) score += 30;
+                        else if (sName.find(targetTitleUtf8) != std::string::npos) score += 15;
+                        if (sName.find("Live") == std::string::npos &&
+                            sName.find("伴奏") == std::string::npos &&
+                            sName.find("Remix") == std::string::npos) {
+                            score += 10;
+                        }
+                        if (song.contains("artists") && song["artists"].is_array() && !targetArtistUtf8.empty()) {
+                            for (const auto& ar : song["artists"]) {
+                                std::string arName = ar.value("name", "");
+                                if (!arName.empty() && targetArtistUtf8.find(arName) != std::string::npos) {
+                                    score += 20;
+                                    break;
                                 }
+                            }
+                        }
+                        if (hintDurSec > 15.0 && durSec > 15.0) {
+                            const double diff = std::fabs(durSec - hintDurSec);
+                            if (diff <= 3.0) score += 25;
+                            else if (diff <= 8.0) score += 12;
+                            else if (diff > 25.0) score -= 15;
+                        }
+                        cands.push_back(ScoredSong{ songId, durSec, score });
+                    }
+                    std::sort(cands.begin(), cands.end(), [](const ScoredSong& a, const ScoredSong& b) {
+                        return a.score > b.score;
+                    });
+                    for (const auto& cs : cands) {
+                        if (bridge->activeLyricGen.load(std::memory_order_acquire) != myGen) return;
+                        if (fetchedDurationSec <= 15.0 && cs.durSec > 15.0) {
+                            fetchedDurationSec = cs.durSec;
+                        }
+                        std::wstring lrcPath = L"/api/song/lyric?id=" + std::to_wstring(cs.id) + L"&lv=1&tv=1";
+                        std::string lrcResp = HttpGetHttps(L"music.163.com", lrcPath, L"Referer: https://music.163.com/\r\n");
+                        if (lrcResp.empty()) continue;
+                        auto lj = nlohmann::json::parse(lrcResp);
+                        if (lj.contains("lrc") && lj["lrc"].contains("lyric") && lj["lrc"]["lyric"].is_string()) {
+                            std::string cand = lj["lrc"]["lyric"].get<std::string>();
+                            if (cand.size() > 20) {
+                                syncedLrc = std::move(cand);
+                                if (cs.durSec > 15.0) fetchedDurationSec = cs.durSec;
+                                if (lj.contains("tlyric") && lj["tlyric"].contains("lyric") && lj["tlyric"]["lyric"].is_string()) {
+                                    std::string tc = lj["tlyric"]["lyric"].get<std::string>();
+                                    if (tc.size() > 10) transLrc = std::move(tc);
+                                }
+                                break;
                             }
                         }
                     }
@@ -1360,9 +1471,10 @@ void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstrin
                 tryNcmSearch(cleanTitle);
             }
 
-            // 2b. 兜底回退 LRCLIB（优先干净歌名）
-            std::string qCleanTrack = UrlEncodeUtf8(ConfigManager::WideToUtf8(cleanTitle));
-            if (syncedLrc.empty() || fetchedDurationSec <= 15.0) {
+            // 2b. 兜底回退 LRCLIB
+            if ((syncedLrc.empty() || fetchedDurationSec <= 15.0) &&
+                bridge->activeLyricGen.load(std::memory_order_acquire) == myGen) {
+                std::string qCleanTrack = UrlEncodeUtf8(ConfigManager::WideToUtf8(cleanTitle));
                 std::wstring pathGet = ConfigManager::Utf8ToWide("/api/get?track_name=" + qCleanTrack + "&artist_name=" + qArtist);
                 std::string resp = HttpGetHttps(L"lrclib.net", pathGet);
                 if (!resp.empty()) {
@@ -1380,14 +1492,15 @@ void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstrin
                 }
             }
 
-            if (syncedLrc.empty() || fetchedDurationSec <= 15.0) {
+            if ((syncedLrc.empty() || fetchedDurationSec <= 15.0) &&
+                bridge->activeLyricGen.load(std::memory_order_acquire) == myGen) {
+                std::string qCleanTrack = UrlEncodeUtf8(ConfigManager::WideToUtf8(cleanTitle));
                 std::wstring pathSearch = ConfigManager::Utf8ToWide("/api/search?q=" + qCleanTrack + "%20" + qArtist);
                 std::string sResp = HttpGetHttps(L"lrclib.net", pathSearch);
                 if (!sResp.empty()) {
                     try {
                         auto arr = nlohmann::json::parse(sResp);
                         if (arr.is_array()) {
-                            std::string targetTitleUtf8 = ConfigManager::WideToUtf8(title);
                             int bestScore = -1;
                             for (const auto& item : arr) {
                                 std::string itemTrack = item.value("trackName", "");
@@ -1423,14 +1536,25 @@ void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstrin
                 if (ofs.is_open()) {
                     ofs.write(syncedLrc.data(), static_cast<std::streamsize>(syncedLrc.size()));
                 }
+                if (!transLrc.empty()) {
+                    std::ofstream tfs(std::filesystem::path(transCacheFile), std::ios::binary | std::ios::trunc);
+                    if (tfs.is_open()) {
+                        tfs.write(transLrc.data(), static_cast<std::streamsize>(transLrc.size()));
+                    }
+                }
+                TrimLyricsCacheIfNeeded(200);
             }
         }
 
-        if (!bridge->alive.load(std::memory_order_acquire)) {
+        if (!bridge->alive.load(std::memory_order_acquire) ||
+            bridge->activeLyricGen.load(std::memory_order_acquire) != myGen) {
             return;
         }
 
         auto parsed = syncedLrc.empty() ? std::vector<LyricLine>{} : ParseLrc(syncedLrc);
+        if (!parsed.empty() && !transLrc.empty()) {
+            MergeTranslationLrc(parsed, transLrc);
+        }
         if (fetchedDurationSec <= 15.0 && !parsed.empty()) {
             fetchedDurationSec = parsed.back().timeSec + 12.0;
         }
@@ -1444,7 +1568,7 @@ void MediaService::FetchLyricsAsync(const std::wstring& title, const std::wstrin
         if (bridge->notifyHwnd) {
             PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 0, 0);
         }
-    }).detach();
+    });
 }
 
 void MediaService::OnHostMessage() {
@@ -1453,6 +1577,9 @@ void MediaService::OnHostMessage() {
     }
 
     bool reattach = false;
+    bool mediaQueryNeeded = false;
+    wmc::GlobalSystemMediaTransportControlsSessionManager pendingMgr{ nullptr };
+    bool hasPendingMgr = false;
     bool coverDirty = false;
     bool timelineDirty = false;
     bool lyricsDirty = false;
@@ -1473,6 +1600,14 @@ void MediaService::OnHostMessage() {
 
     {
         std::lock_guard<std::mutex> lock(m_bridge->mtx);
+        if (m_bridge->hasPendingSessionManager) {
+            pendingMgr = m_bridge->pendingSessionManager;
+            m_bridge->pendingSessionManager = nullptr;
+            m_bridge->hasPendingSessionManager = false;
+            hasPendingMgr = true;
+        }
+        mediaQueryNeeded = m_bridge->mediaQueryNeeded;
+        m_bridge->mediaQueryNeeded = false;
         reattach = m_bridge->sessionReattachNeeded;
         m_bridge->sessionReattachNeeded = false;
 
@@ -1540,9 +1675,43 @@ void MediaService::OnHostMessage() {
         }
     }
 
+    if (hasPendingMgr && pendingMgr) {
+        auto bridge = m_bridge;
+        m_sessionManager = pendingMgr;
+        try {
+            m_sessionChangedRevoker = m_sessionManager.CurrentSessionChanged(
+                winrt::auto_revoke,
+                [bridge](auto const&, auto const&) {
+                    if (!bridge->alive.load(std::memory_order_acquire)) return;
+                    {
+                        std::lock_guard<std::mutex> lock(bridge->mtx);
+                        bridge->sessionReattachNeeded = true;
+                    }
+                    if (bridge->notifyHwnd) PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 1, 0);
+                });
+            m_sessionsChangedRevoker = m_sessionManager.SessionsChanged(
+                winrt::auto_revoke,
+                [bridge](auto const&, auto const&) {
+                    if (!bridge->alive.load(std::memory_order_acquire)) return;
+                    {
+                        std::lock_guard<std::mutex> lock(bridge->mtx);
+                        bridge->sessionReattachNeeded = true;
+                    }
+                    if (bridge->notifyHwnd) PostMessageW(bridge->notifyHwnd, kMsgMediaServiceUpdate, 1, 0);
+                });
+        } catch (...) {
+        }
+        AttachCurrentSession();
+        return;
+    }
+
     if (reattach) {
         AttachCurrentSession();
         return;
+    }
+
+    if (mediaQueryNeeded) {
+        QuerySessionMediaAsync();
     }
 
     if (timelineDirty) {
@@ -1851,22 +2020,60 @@ void MediaService::CycleNextSession() {
     }
 }
 
+void MediaService::UnlockPinnedSession() {
+    m_pinnedAppId.clear();
+    AttachCurrentSession();
+}
+
+bool MediaService::ActivateCurrentPlayerWindow() {
+    if (!m_currentSession) return false;
+    std::wstring appId;
+    try {
+        appId = m_currentSession.SourceAppUserModelId().c_str();
+    } catch (...) {
+        return false;
+    }
+    if (appId.empty()) return false;
+
+    struct FindCtx {
+        std::wstring appId;
+        HWND found = nullptr;
+    } ctx{ appId, nullptr };
+
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<FindCtx*>(lp);
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        const std::wstring stem = GetExeStemFromHwnd(hwnd);
+        if (!stem.empty() && AppIdMatchesExeStem(c->appId, stem)) {
+            c->found = hwnd;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    if (ctx.found && IsWindow(ctx.found)) {
+        if (IsIconic(ctx.found)) {
+            ShowWindowAsync(ctx.found, SW_RESTORE);
+        }
+        SetForegroundWindow(ctx.found);
+        return true;
+    }
+    return false;
+}
+
 void MediaService::PollSessionState() {
-    // 0. 前台窗口优先 + 播放态兜底：
-    //    - 只要前台是任意媒体软件（如 Edge 看抖音 / 网易云听歌），立刻跟它同步；
-    //    - 前台不是媒体软件时，仅当当前会话已暂停而另一会话正在 Playing 时自动切过去
     if (m_sessionManager) {
         try {
             const std::wstring fgStem = GetExeStemFromHwnd(GetForegroundWindow());
             std::wstring curAppId = m_currentSession ? std::wstring(m_currentSession.SourceAppUserModelId().c_str()) : L"";
             auto sessions = m_sessionManager.GetSessions();
 
-            if (!fgStem.empty() && !AppIdMatchesExeStem(curAppId, fgStem)) {
+            // 尊重用户手动锁定的媒体源：仅在未锁定时自动跟随前台媒体窗口
+            if (m_pinnedAppId.empty() && !fgStem.empty() && !AppIdMatchesExeStem(curAppId, fgStem)) {
                 for (uint32_t i = 0; i < sessions.Size(); ++i) {
                     auto s = sessions.GetAt(i);
                     if (!s) continue;
                     if (AppIdMatchesExeStem(s.SourceAppUserModelId().c_str(), fgStem)) {
-                        m_pinnedAppId.clear();
                         AttachSession(s);
                         return;
                     }
@@ -1877,6 +2084,12 @@ void MediaService::PollSessionState() {
             if (m_currentSession) {
                 if (auto pi = m_currentSession.GetPlaybackInfo()) {
                     curPlaying = (pi.PlaybackStatus() == wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                    if (auto rateRef = pi.PlaybackRate()) {
+                        const double r = rateRef.Value();
+                        if (std::isfinite(r) && r >= 0.25 && r <= 4.0) {
+                            m_playbackRate = r;
+                        }
+                    }
                 }
             }
             if (!curPlaying && m_pinnedAppId.empty()) {
@@ -2011,7 +2224,7 @@ void MediaService::TryTogglePlayPause() {
             if (!bridge || !bridge->alive.load(std::memory_order_acquire)) {
                 return;
             }
-            std::thread([bridge, session]() {
+            WorkerPool::Instance().Post([bridge, session]() {
                 Sleep(450);
                 if (!bridge->alive.load(std::memory_order_acquire)) {
                     return;
@@ -2031,7 +2244,7 @@ void MediaService::TryTogglePlayPause() {
                     }
                 } catch (...) {
                 }
-            }).detach();
+            });
         });
     } catch (...) {
     }
@@ -2045,7 +2258,7 @@ void MediaService::TrySkipNext() {
     auto session = m_currentSession;
     try {
         auto op = session.TrySkipNextAsync();
-        op.Completed([this, bridge](auto const&, winrt::Windows::Foundation::AsyncStatus) {
+        op.Completed([bridge](auto const&, winrt::Windows::Foundation::AsyncStatus) {
             if (!bridge || !bridge->alive.load(std::memory_order_acquire)) {
                 return;
             }

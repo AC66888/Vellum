@@ -31,9 +31,15 @@ WindowPreviewPopup::~WindowPreviewPopup() {
 
 void WindowPreviewPopup::Initialize(AppContext& ctx) {
     m_ctx = &ctx;
+    m_ctx->RegisterTransientPopupCloser(this, [this]() {
+        HideImmediate();
+    });
 }
 
 void WindowPreviewPopup::Shutdown() {
+    if (m_ctx) {
+        m_ctx->UnregisterTransientPopupCloser(this);
+    }
     HideImmediate();
     if (m_peekHwnd) {
         DestroyWindow(m_peekHwnd);
@@ -58,6 +64,13 @@ void WindowPreviewPopup::OnDeviceLost() {
 
 void WindowPreviewPopup::OnDeviceRestored() {
     // 按需在下次弹出时懒重建即可
+}
+
+void WindowPreviewPopup::OnDisplayChanged() {
+    if (!m_ctx) return;
+    if (m_renderHwnd) m_ctx->ApplyCaptureAffinity(m_renderHwnd);
+    if (m_hitHwnd) m_ctx->ApplyCaptureAffinity(m_hitHwnd);
+    if (m_peekHwnd) m_ctx->ApplyCaptureAffinity(m_peekHwnd);
 }
 
 void WindowPreviewPopup::ReleaseRenderResources() {
@@ -352,15 +365,19 @@ void WindowPreviewPopup::CommitShow(const PreviewRequest& req) {
     }
     py = std::max<int>(req.monitorRect.top + 8, py);
 
-    // 刷新图标与卡片缩略图
+    // 刷新图标与卡片缩略图（传空 iconPath 以优先走 IShellItemImageFactory 支持 UWP/高分图标，且按 32px 独立键不污染 64px 缓存）
     UnregisterThumbnails();
     m_appIcon.Reset();
     if (!req.appPath.empty() && m_d2d) {
         m_d2d->SetTarget(nullptr);
         m_appIcon = m_ctx->Icons().GetIconBitmap(
             m_d2d.Get(), m_ctx->Graphics().WICFactory(),
-            req.appPath, req.appPath, 0, 32);
+            req.appPath, L"", 0, 32);
         m_d2d->SetTarget(m_targetBmp.Get());
+    }
+    if (m_ctx) {
+        if (m_renderHwnd) m_ctx->ApplyCaptureAffinity(m_renderHwnd);
+        if (m_hitHwnd) m_ctx->ApplyCaptureAffinity(m_hitHwnd);
     }
 
     m_cards.reserve(validWins.size());
@@ -502,8 +519,12 @@ void WindowPreviewPopup::Render() {
     }
 
     if (SUCCEEDED(m_d2d->EndDraw())) {
-        m_swapChain->Present(0, 0);
-        if (m_ctx && m_ctx->Graphics().DCompDevice()) {
+        HRESULT hr = m_swapChain->Present(0, 0);
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            if (m_ctx) m_ctx->HandleDeviceLost();
+            return;
+        }
+        if (SUCCEEDED(hr) && m_ctx && m_ctx->Graphics().DCompDevice()) {
             m_ctx->Graphics().DCompDevice()->Commit();
         }
     }
@@ -786,18 +807,32 @@ void WindowPreviewPopup::ShowLivePeek(HWND targetHwnd) {
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = &WindowPreviewPopup::PeekWndProc;
         wc.hInstance = hInst;
-        wc.lpszClassName = L"LiquidGlassGlobalPeekHwnd";
+        wc.lpszClassName = L"VellumGlobalPeekHwnd";
         RegisterClassExW(&wc);
 
-        // 永久带 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW，实现 100% 跨进程穿透
         m_peekHwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-            L"LiquidGlassGlobalPeekHwnd", L"", WS_POPUP,
+            L"VellumGlobalPeekHwnd", L"", WS_POPUP,
             monRc.left, monRc.top, monW, monH,
             nullptr, nullptr, hInst, this);
         if (!m_peekHwnd) {
             m_peekTargetHwnd = nullptr;
             return;
+        }
+        m_ctx->ApplyCaptureAffinity(m_peekHwnd);
+    }
+
+    if (m_peekDcompVisual && (m_peekMonW != monW || m_peekMonH != monH)) {
+        if (IDCompositionDesktopDevice* dcomp = m_ctx->Graphics().DCompDevice()) {
+            Microsoft::WRL::ComPtr<IDCompositionScaleTransform> scaleXf;
+            if (SUCCEEDED(dcomp->CreateScaleTransform(&scaleXf))) {
+                scaleXf->SetScaleX(static_cast<float>(monW) / 4.0f);
+                scaleXf->SetScaleY(static_cast<float>(monH) / 4.0f);
+                m_peekDcompVisual->SetTransform(scaleXf.Get());
+                dcomp->Commit();
+                m_peekMonW = monW;
+                m_peekMonH = monH;
+            }
         }
     }
 
@@ -826,6 +861,8 @@ void WindowPreviewPopup::ShowLivePeek(HWND targetHwnd) {
                     SUCCEEDED(dcomp->CreateScaleTransform(&scaleXf))) {
                     scaleXf->SetScaleX(static_cast<float>(monW) / 4.0f);
                     scaleXf->SetScaleY(static_cast<float>(monH) / 4.0f);
+                    m_peekMonW = monW;
+                    m_peekMonH = monH;
                     m_peekDcompVisual->SetTransform(scaleXf.Get());
                     m_peekDcompVisual->SetContent(m_peekSwapChain.Get());
                     m_peekDcompTarget->SetRoot(m_peekDcompVisual.Get());
@@ -852,12 +889,17 @@ void WindowPreviewPopup::ShowLivePeek(HWND targetHwnd) {
         WINDOWPLACEMENT wp{};
         wp.length = sizeof(wp);
         if (GetWindowPlacement(targetHwnd, &wp)) {
-            targetRc = wp.rcNormalPosition;
-            HMONITOR hm = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTOPRIMARY);
+            HMONITOR hm = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi{};
             mi.cbSize = sizeof(mi);
-            if (GetMonitorInfoW(hm, &mi)) {
-                OffsetRect(&targetRc, mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+            const bool hasMi = GetMonitorInfoW(hm, &mi) != FALSE;
+            if ((wp.flags & WPF_RESTORETOMAXIMIZED) != 0 && hasMi) {
+                targetRc = mi.rcWork;
+            } else {
+                targetRc = wp.rcNormalPosition;
+                if (hasMi) {
+                    OffsetRect(&targetRc, mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+                }
             }
         }
     } else {
@@ -1106,18 +1148,8 @@ LRESULT WindowPreviewPopup::HandleHitMessage(UINT msg, WPARAM wParam, LPARAM lPa
                     CommitShow(nextReq);
                 }
                 if (target && IsWindow(target)) {
-                    if (!PostMessageW(target, WM_CLOSE, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED) {
-                        // 管理员权限窗口被 UIPI 拦截 WM_CLOSE：在后台线程触发 UAC 优雅关闭该进程
-                        DWORD elevPid = 0;
-                        GetWindowThreadProcessId(target, &elevPid);
-                        if (elevPid != 0 && elevPid != GetCurrentProcessId()) {
-                            WorkerPool::Instance().Post([elevPid]() {
-                                wchar_t args[64]{};
-                                swprintf_s(args, L"/PID %lu", static_cast<unsigned long>(elevPid));
-                                ShellExecuteW(nullptr, L"runas", L"taskkill.exe", args, nullptr, SW_HIDE);
-                            });
-                        }
-                    }
+                    // 仅向目标单窗口发送优雅关闭指令，严禁使用 runas taskkill 误杀整个多标签管理员进程或触发杀软告警
+                    PostMessageW(target, WM_CLOSE, 0, 0);
                 }
                 if (onClosed) onClosed(target);
                 return 0;

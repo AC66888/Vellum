@@ -252,6 +252,7 @@ bool PinnedMatchesRunningKey(const std::wstring& pinnedKey, const std::wstring& 
 bool IsIgnoredSystemHostExe(const std::wstring& exeLower) {
     return exeLower == L"explorer.exe" ||
            exeLower == L"liquidglass.exe" ||
+           exeLower == L"vellum.exe" ||
            exeLower == L"applicationframehost.exe" ||
            exeLower == L"textinputhost.exe" ||
            exeLower == L"searchhost.exe" ||
@@ -324,6 +325,11 @@ bool DockModule::Init(AppContext& ctx) {
     m_ctx = &ctx;
     ctx.SetDockSummonHandler([this]() {
         if (!m_ctx) {
+            return;
+        }
+        // 自动隐藏模式且 Dock 已创建时，按热键切换呼出/收起而不销毁 Dock
+        if (m_window.IsCreated() && m_ctx->ConfigMgr().Config().dockAutoHide != 0) {
+            m_window.ToggleSummon();
             return;
         }
         SetEnabled(!IsEnabled());
@@ -416,11 +422,13 @@ void DockModule::SetEnabled(bool enabled) {
     m_ctx->ConfigMgr().Save();
 }
 
-void DockModule::ApplyAppearanceConfig() {
+void DockModule::ApplyAppearanceConfig(bool saveConfig) {
     m_window.ApplyAppearanceConfig();
     if (m_ctx) {
         m_ctx->ConfigMgr().Config().dockInitialized = true;
-        m_ctx->ConfigMgr().Save();
+        if (saveConfig) {
+            m_ctx->ConfigMgr().Save();
+        }
     }
 }
 
@@ -454,7 +462,16 @@ void DockModule::OnThemeChanged(bool isLightTheme) {
     m_window.RefreshTheme(isLightTheme);
 }
 
+void DockModule::OnThemePresetChanged(const std::string&) {
+    if (m_ctx) {
+        m_window.RefreshTheme(m_ctx->CurrentThemePalette().isLight);
+    }
+}
+
 void DockModule::OnDisplayChanged() {
+    if (m_window.IsCreated()) {
+        RebuildItems();
+    }
     m_window.RefreshDisplayGeometry();
 }
 
@@ -883,8 +900,8 @@ void DockModule::ActivateApp(size_t index, bool forceNewInstance) {
         }
     }
 
-    // 异步共享线程池启动 UWP / Win32 应用，杜绝阻塞 UI 主线程与隐式注入 9222
-    const bool allowNcmCdp = m_ctx && m_ctx->ConfigMgr().Config().enableNcmCdpSync;
+    // 异步共享线程池启动 UWP / Win32 应用，统一读取 NCM CDP 开关
+    const bool allowNcmCdp = WindowPreviewPopup::IsNcmCdpSyncEnabled();
     WorkerPool::Instance().Post([path = std::move(launchPath), args = std::move(launchArgs), allowNcmCdp]() {
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         if (path.rfind(L"shell:AppsFolder\\", 0) == 0) {

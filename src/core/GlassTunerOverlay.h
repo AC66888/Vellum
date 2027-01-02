@@ -27,6 +27,8 @@ public:
     void Bind(AppContext* ctx, LiquidGlassLensEffect* effect, std::function<void()> onChanged);
     void Toggle();
     void Close();
+    void OnDisplayChanged();
+    void OnDeviceLost();
     bool IsOpen() const { return m_open; }
 
 private:

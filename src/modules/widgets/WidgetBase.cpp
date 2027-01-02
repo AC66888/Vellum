@@ -11,32 +11,8 @@ namespace lg {
 
 namespace {
 constexpr wchar_t kWidgetOverlayClass[] = L"LiquidGlassWidgetOverlay";
-constexpr wchar_t kWidgetBackdropClass[] = L"LiquidGlassWidgetBackdrop";
 constexpr UINT kMenuIdLockPos = 42001;
 constexpr UINT kMenuIdHideWidget = 42002;
-
-enum WINDOWCOMPOSITIONATTRIB {
-    WCA_ACCENT_POLICY = 19
-};
-
-enum ACCENT_STATE {
-    ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
-};
-
-struct ACCENT_POLICY {
-    int AccentState;
-    int AccentFlags;
-    DWORD GradientColor;
-    int AnimationId;
-};
-
-struct WINDOWCOMPOSITIONATTRIBDATA {
-    WINDOWCOMPOSITIONATTRIB Attrib;
-    PVOID pvData;
-    SIZE_T cbData;
-};
-
-using SetWindowCompositionAttributeFn = BOOL(WINAPI*)(HWND, WINDOWCOMPOSITIONATTRIBDATA*);
 } // namespace
 
 WidgetBase::WidgetBase(float widthDip, float heightDip, float cornerRadiusDip)
@@ -52,7 +28,9 @@ bool WidgetBase::Create(AppContext& ctx, const WidgetConfig& cfg, POINT defaultP
     m_ctx = &ctx;
     m_callbacks = std::move(callbacks);
     m_locked = cfg.locked;
-    m_isLightTheme = ctx.IsLightTheme();
+    m_userScale = std::clamp(cfg.scale, 0.75f, 1.50f);
+    m_userOpacity = std::clamp(cfg.opacity, 0.40f, 1.0f);
+    m_isLightTheme = ctx.CurrentThemePalette().isLight;
 
     HINSTANCE hInst = ctx.Instance();
 
@@ -63,13 +41,6 @@ bool WidgetBase::Create(AppContext& ctx, const WidgetConfig& cfg, POINT defaultP
     wcOverlay.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wcOverlay.lpszClassName = kWidgetOverlayClass;
     RegisterClassExW(&wcOverlay);
-
-    WNDCLASSEXW wcBackdrop{};
-    wcBackdrop.cbSize = sizeof(wcBackdrop);
-    wcBackdrop.lpfnWndProc = &WidgetBase::BackdropWndProc;
-    wcBackdrop.hInstance = hInst;
-    wcBackdrop.lpszClassName = kWidgetBackdropClass;
-    RegisterClassExW(&wcBackdrop);
 
     // 单层 DirectComposition 渲染窗（零 GDI Acrylic 背板，彻底消除 Win11 直角灰块/黑白块）
     m_overlayHwnd = CreateWindowExW(
@@ -86,12 +57,14 @@ bool WidgetBase::Create(AppContext& ctx, const WidgetConfig& cfg, POINT defaultP
         Destroy();
         return false;
     }
+    ctx.ApplyCaptureAffinity(m_overlayHwnd);
 
     m_dpiScale = static_cast<float>(GetDpiForWindow(m_overlayHwnd)) / 96.0f;
-    m_widthPx = std::max(static_cast<int>(std::lround(m_widthDip * m_dpiScale)), 1);
-    m_heightPx = std::max(static_cast<int>(std::lround(m_heightDip * m_dpiScale)), 1);
+    m_widthPx = std::max(static_cast<int>(std::lround(m_widthDip * m_userScale * m_dpiScale)), 1);
+    m_heightPx = std::max(static_cast<int>(std::lround(m_heightDip * m_userScale * m_dpiScale)), 1);
 
-    if (cfg.x >= 0 && cfg.y >= 0) {
+    // 支持负坐标多显示器定位（使用 hasSavedPos 替代旧的 x >= 0 && y >= 0 判据）
+    if (cfg.hasSavedPos) {
         m_posX = cfg.x;
         m_posY = cfg.y;
     } else {
@@ -99,13 +72,13 @@ bool WidgetBase::Create(AppContext& ctx, const WidgetConfig& cfg, POINT defaultP
         m_posY = defaultPosPx.y;
     }
 
-    // 确保位置落在当前桌面工作区内
-    HMONITOR hMon = MonitorFromPoint(POINT{ m_posX, m_posY }, MONITOR_DEFAULTTONEAREST);
+    // 确保位置落在当前有效显示器工作区内
+    HMONITOR hMon = MonitorFromPoint(POINT{ m_posX + m_widthPx / 2, m_posY + m_heightPx / 2 }, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(hMon, &mi)) {
-        m_posX = std::clamp(m_posX, static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right - m_widthPx));
-        m_posY = std::clamp(m_posY, static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom - m_heightPx));
+        m_posX = std::clamp(m_posX, static_cast<int>(mi.rcWork.left), static_cast<int>(std::max(mi.rcWork.left, mi.rcWork.right - m_widthPx)));
+        m_posY = std::clamp(m_posY, static_cast<int>(mi.rcWork.top), static_cast<int>(std::max(mi.rcWork.top, mi.rcWork.bottom - m_heightPx)));
     }
 
     SyncBounds(false);
@@ -140,12 +113,6 @@ void WidgetBase::Destroy() {
         DestroyWindow(m_overlayHwnd);
         m_overlayHwnd = nullptr;
     }
-    if (m_backdropHwnd) {
-        DestroyWindow(m_backdropHwnd);
-        m_backdropHwnd = nullptr;
-    }
-    m_lastRegionW = 0;
-    m_lastRegionH = 0;
     m_ctx = nullptr;
 }
 
@@ -214,7 +181,7 @@ bool WidgetBase::BindBackBuffer() {
         return false;
     }
 
-    float dpi = 96.0f * m_dpiScale;
+    float dpi = 96.0f * m_dpiScale * m_userScale;
     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
@@ -229,21 +196,10 @@ bool WidgetBase::BindBackBuffer() {
     return true;
 }
 
-void WidgetBase::ApplyBackdropAcrylic(bool /*isLightTheme*/) {
-    GlassBackdrop::ApplyAcrylic(m_backdropHwnd, 0x06000000u);
-}
-
-void WidgetBase::UpdateBackdropRoundRegion() {
-    if (!m_backdropHwnd || m_widthPx <= 0 || m_heightPx <= 0) {
-        return;
+void WidgetBase::ApplyCaptureAffinity() {
+    if (m_ctx && m_overlayHwnd) {
+        m_ctx->ApplyCaptureAffinity(m_overlayHwnd);
     }
-    if (m_widthPx == m_lastRegionW && m_heightPx == m_lastRegionH) {
-        return;
-    }
-    m_lastRegionW = m_widthPx;
-    m_lastRegionH = m_heightPx;
-
-    GlassBackdrop::ApplyRoundedClip(m_backdropHwnd, m_widthPx, m_heightPx, m_cornerRadiusDip, m_dpiScale);
 }
 
 void WidgetBase::SyncBounds(bool elevateAboveDesktop) {
@@ -313,44 +269,31 @@ void WidgetBase::SampleBackdropLuminance() {
     const float monW = static_cast<float>(std::max(1L, monRect.right - monRect.left));
     const float monH = static_cast<float>(std::max(1L, monRect.bottom - monRect.top));
 
-    double lumaSum = 0.0;
-    int count = 0;
-    constexpr float kOffsets[3] = { 0.22f, 0.50f, 0.78f };
-    for (float fy : kOffsets) {
-        for (float fx : kOffsets) {
-            float sx = static_cast<float>(m_posX) + static_cast<float>(m_widthPx) * fx;
-            float sy = static_cast<float>(m_posY) + static_cast<float>(m_heightPx) * fy;
-            float u = std::clamp((sx - static_cast<float>(monRect.left)) / monW, 0.0f, 0.999f);
-            float v = std::clamp((sy - static_cast<float>(monRect.top)) / monH, 0.0f, 0.999f);
+    // 单点快速中心采样（将原先 9 次同步 GPU Map 管线停顿降为 1 次，拖拽松手 0 掉帧）
+    const float sx = static_cast<float>(m_posX) + static_cast<float>(m_widthPx) * 0.5f;
+    const float sy = static_cast<float>(m_posY) + static_cast<float>(m_heightPx) * 0.5f;
+    const float u = std::clamp((sx - static_cast<float>(monRect.left)) / monW, 0.0f, 0.999f);
+    const float v = std::clamp((sy - static_cast<float>(monRect.top)) / monH, 0.0f, 0.999f);
+    const UINT px = std::min(srcDesc.Width - 1u, static_cast<UINT>(u * static_cast<float>(srcDesc.Width)));
+    const UINT py = std::min(srcDesc.Height - 1u, static_cast<UINT>(v * static_cast<float>(srcDesc.Height)));
+    D3D11_BOX box{ px, py, 0, px + 1, py + 1, 1 };
+    d3dCtx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, rawTex, 0, &box);
 
-            UINT px = std::min(srcDesc.Width - 1u, static_cast<UINT>(u * static_cast<float>(srcDesc.Width)));
-            UINT py = std::min(srcDesc.Height - 1u, static_cast<UINT>(v * static_cast<float>(srcDesc.Height)));
-            D3D11_BOX box{ px, py, 0, px + 1, py + 1, 1 };
-            d3dCtx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, rawTex, 0, &box);
-
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (SUCCEEDED(d3dCtx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                const auto* p = static_cast<const uint8_t*>(mapped.pData);
-                float r = 0.0f, g = 0.0f, b = 0.0f;
-                if (srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
-                    r = p[0] / 255.0f;
-                    g = p[1] / 255.0f;
-                    b = p[2] / 255.0f;
-                } else {
-                    // 默认 BGRA
-                    b = p[0] / 255.0f;
-                    g = p[1] / 255.0f;
-                    r = p[2] / 255.0f;
-                }
-                d3dCtx->Unmap(staging.Get(), 0);
-                lumaSum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                ++count;
-            }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(d3dCtx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        const auto* p = static_cast<const uint8_t*>(mapped.pData);
+        float r = 0.0f, g = 0.0f, b = 0.0f;
+        if (srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+            r = p[0] / 255.0f;
+            g = p[1] / 255.0f;
+            b = p[2] / 255.0f;
+        } else {
+            b = p[0] / 255.0f;
+            g = p[1] / 255.0f;
+            r = p[2] / 255.0f;
         }
-    }
-
-    if (count > 0) {
-        m_backdropLuma = static_cast<float>(lumaSum / static_cast<double>(count));
+        d3dCtx->Unmap(staging.Get(), 0);
+        m_backdropLuma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
         m_useDarkInk = (m_backdropLuma > 0.56f);
     } else {
         m_useDarkInk = m_isLightTheme;
@@ -566,7 +509,6 @@ void WidgetBase::OnDesktopShown() {
 
 void WidgetBase::RefreshTheme(bool isLightTheme) {
     m_isLightTheme = isLightTheme;
-    ApplyBackdropAcrylic(m_isLightTheme);
     SampleBackdropLuminance();
     RenderNow();
 }
@@ -576,10 +518,18 @@ void WidgetBase::RefreshDisplayGeometry() {
         return;
     }
     m_dpiScale = static_cast<float>(GetDpiForWindow(m_overlayHwnd)) / 96.0f;
-    m_widthPx = std::max(static_cast<int>(std::lround(m_widthDip * m_dpiScale)), 1);
-    m_heightPx = std::max(static_cast<int>(std::lround(m_heightDip * m_dpiScale)), 1);
-    m_lastRegionW = 0;
-    m_lastRegionH = 0;
+    m_widthPx = std::max(static_cast<int>(std::lround(m_widthDip * m_userScale * m_dpiScale)), 1);
+    m_heightPx = std::max(static_cast<int>(std::lround(m_heightDip * m_userScale * m_dpiScale)), 1);
+
+    // 副屏拔出或分辨率变化时将位置钳制回最近有效显示器工作区，杜绝小组件失踪到屏外
+    HMONITOR hMon = MonitorFromPoint(POINT{ m_posX + m_widthPx / 2, m_posY + m_heightPx / 2 }, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hMon, &mi)) {
+        m_posX = std::clamp(m_posX, static_cast<int>(mi.rcWork.left), static_cast<int>(std::max(mi.rcWork.left, mi.rcWork.right - m_widthPx)));
+        m_posY = std::clamp(m_posY, static_cast<int>(mi.rcWork.top), static_cast<int>(std::max(mi.rcWork.top, mi.rcWork.bottom - m_heightPx)));
+    }
+    ApplyCaptureAffinity();
 
     if (m_swapChain && m_d2dContext) {
         m_d2dContext->SetTarget(nullptr);
@@ -588,6 +538,7 @@ void WidgetBase::RefreshDisplayGeometry() {
         BindBackBuffer();
     }
     SyncBounds(false);
+    SampleBackdropLuminance();
     RenderNow();
 }
 
@@ -673,10 +624,6 @@ void WidgetBase::ShowContextMenu(POINT screenPt) {
     } else if (cmd != 0) {
         OnContextMenuCommand(cmd);
     }
-}
-
-LRESULT CALLBACK WidgetBase::BackdropWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    return GlassBackdrop::HandleBackdropMessage(hwnd, msg, wParam, lParam);
 }
 
 LRESULT CALLBACK WidgetBase::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {

@@ -9,6 +9,8 @@
 #include <cstdarg>
 #include <string>
 
+#include "core/ClickAuditLog.h"
+
 namespace lg {
 
 // 统一的双层液态玻璃背板工具：
@@ -17,32 +19,21 @@ namespace lg {
 // 3. 按当前显示器物理像素 (radiusDip * dpiScale) 裁剪并向内微缩 1px，使顶层 D2D 1.15px 高光描边严丝合缝包裹毛玻璃
 namespace GlassBackdrop {
 
-// 玻璃绘制诊断：确认壁纸采样是否真的落在正确位置（只写前若干条，不影响性能）
+// 玻璃绘制诊断：仅在 --debug-audit 开启时记录，Release 默认零磁盘 I/O
 inline void LogGlassDiag(const wchar_t* fmt, ...) {
-    wchar_t tempPath[MAX_PATH]{};
-    if (GetTempPathW(MAX_PATH, tempPath) == 0) {
+    if (!ClickAuditLog::Instance().IsEnabled()) {
         return;
     }
-    const std::wstring logPath = std::wstring(tempPath) + L"lg_glass.log";
     wchar_t body[768]{};
     va_list args;
     va_start(args, fmt);
     _vsnwprintf_s(body, _TRUNCATE, fmt, args);
     va_end(args);
-    wchar_t line[896]{};
-    swprintf_s(line, L"%s\n", body);
-    HANDLE hf = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hf == INVALID_HANDLE_VALUE) {
-        return;
-    }
-    char utf8[1792]{};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
+    char utf8[1536]{};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, body, -1, utf8, sizeof(utf8), nullptr, nullptr);
     if (n > 1) {
-        DWORD written = 0;
-        WriteFile(hf, utf8, static_cast<DWORD>(n - 1), &written, nullptr);
+        ClickAuditLog::Instance().Log("GLASS", "%s", utf8);
     }
-    CloseHandle(hf);
 }
 
 enum WINDOWCOMPOSITIONATTRIB {

@@ -20,6 +20,16 @@ bool StatusBarModule::Init(AppContext& ctx) {
         m_barDirty = true;
         if (m_ctx) m_ctx->RequestFrame();
     });
+    ctx.Audio().AddListener(this, [this]() {
+        if (!m_enabled || !m_barMode) return;
+        m_barDirty = true;
+        if (m_duoPopupHwnd && m_duoPopupMode == 1) RenderDuoQuickPopup();
+        if (m_ctx) m_ctx->RequestFrame();
+    });
+    ctx.Brightness().AddListener(this, [this]() {
+        if (!m_enabled || !m_barMode) return;
+        if (m_duoPopupHwnd && m_duoPopupMode == 1) RenderDuoQuickPopup();
+    });
     ctx.RegisterShellWindowListener(this, [this](UINT ev, HWND hwnd) {
         if (!m_enabled || !m_barMode || !m_glassBgHwnd) return;
         if (ev == HSHELL_WINDOWDESTROYED) {
@@ -69,6 +79,8 @@ bool StatusBarModule::Init(AppContext& ctx) {
 void StatusBarModule::Shutdown() {
     if (m_ctx) {
         m_ctx->Media().RemoveListener(this);
+        m_ctx->Audio().RemoveListener(this);
+        m_ctx->Brightness().RemoveListener(this);
         m_ctx->SetStatusBarTopProvider(nullptr);
         m_ctx->UnregisterShellWindowListener(this);
         m_ctx->UnregisterTransientPopupCloser(this);
@@ -271,6 +283,7 @@ bool StatusBarModule::CreateGlassBackdrop() {
         return false;
     }
     ApplyFramelessDwmAttributes(m_glassBgHwnd);
+    m_ctx->ApplyCaptureAffinity(m_glassBgHwnd);
 
     // 三岛精准碰撞窗：WS_EX_LAYERED + alpha=1（肉眼全透且 100% 接收点击）+ 三岛圆角并集 SetWindowRgn
     if (!m_barHitHwnd) {
@@ -316,6 +329,7 @@ bool StatusBarModule::CreateGlassBackdrop() {
         }
     }
     SetTimer(m_glassBgHwnd, kTimerBarTick, 1000, nullptr);
+    SetTimer(m_glassBgHwnd, kTimerAutoHidePoll, 120, nullptr);
     // 严禁在 UI 首帧前同步初始化 Core Audio / DDC/CI 亮度，延后到 kTimerInitSync 异步完成
     m_deferredHwInitDone = false;
     m_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
@@ -345,8 +359,6 @@ void StatusBarModule::DestroyGlassBackdrop() {
     HideAeroPeek();
     HidePreviewWindow();
     UnregisterAppBar();
-    m_brightness.Shutdown();
-    m_audio.Shutdown();
     DesktopHelper::EndTempTrayAccess();
     if (m_glassBgHwnd) {
         KillTimer(m_glassBgHwnd, kTimerInitSync);
@@ -362,6 +374,7 @@ void StatusBarModule::DestroyGlassBackdrop() {
         KillTimer(m_glassBgHwnd, kTimerPeekShow);
         KillTimer(m_glassBgHwnd, kTimerAsyncBarRefresh);
         KillTimer(m_glassBgHwnd, kTimerPwaIconRecheck);
+        KillTimer(m_glassBgHwnd, kTimerAutoHidePoll);
     }
     if (m_duoHitHwnd) {
         DestroyWindow(m_duoHitHwnd);
@@ -492,6 +505,10 @@ void StatusBarModule::ReleaseRenderResources() {
     m_backdropCapture.Shutdown();
     m_lensEffect.Shutdown();
     ReleaseLensTargets();
+    // 设备丢失时必须清空所有跨设备 D2D 图标位图，避免恢复后提交旧设备资源触发 D2DERR_WRONG_RESOURCE_DOMAIN
+    for (auto& it : m_barItems) {
+        it.icon.Reset();
+    }
     if (m_d2dContext) {
         m_d2dContext->SetTarget(nullptr);
     }
@@ -590,27 +607,20 @@ void StatusBarModule::UpdateBarMode() {
 }
 
 void StatusBarModule::RefreshDpiScale() {
-    // 独立计算真实 DPI，不依赖 ApplySingleTaskbar 的执行路径。
-    // 之前把计算放在那个函数里，结果被 hideSystemTaskbar 的提前 return 挡掉，
-    // m_dpiScale 永远是默认 1.0，整套 DIP 换算全部失效。
+    // 严格读取主显示器 Effective DPI，消除多屏异 DPI 时被副屏前台窗误缩放的缺陷
     UINT dpiRaw = 0;
-
-    if (m_glassBgHwnd) {
+    HMONITOR primaryMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    UINT dpiX = 0;
+    UINT dpiY = 0;
+    if (primaryMon && SUCCEEDED(GetDpiForMonitor(primaryMon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX >= 72) {
+        dpiRaw = dpiX;
+    } else if (m_glassBgHwnd) {
         dpiRaw = GetDpiForWindow(m_glassBgHwnd);
     }
-    if (dpiRaw <= 96) {
-        HWND anchor = m_glassBgHwnd ? m_glassBgHwnd : GetForegroundWindow();
-        HMONITOR mon = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
-        UINT dpiX = 0;
-        UINT dpiY = 0;
-        if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX > 0) {
-            dpiRaw = dpiX;
-        }
-    }
-    if (dpiRaw <= 96) {
+    if (dpiRaw < 72) {
         dpiRaw = GetDpiForSystem();
     }
-    if (dpiRaw == 0) {
+    if (dpiRaw < 72) {
         dpiRaw = 96;
     }
     m_dpiScale = static_cast<float>(dpiRaw) / 96.0f;
@@ -847,7 +857,7 @@ LRESULT StatusBarModule::HandleGlassBgMessage(UINT msg, WPARAM wParam, LPARAM lP
         return 0;
     }
     if (msg == kMsgAudioChanged) {
-        m_audio.SyncFromEndpoint();
+        if (m_ctx) m_ctx->Audio().SyncFromEndpoint();
         m_barDirty = true;
         if (m_duoPopupHwnd && m_duoPopupMode == 1) {
             RenderDuoQuickPopup();
@@ -1059,13 +1069,34 @@ LRESULT StatusBarModule::HandleGlassBgMessage(UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         }
         case WM_MOUSEWHEEL: {
+            // 仅当指针位于媒体胶囊 / Duo / 右侧控制区时滚轮调主音量，避免在应用图标上误触炸音
             if (m_ctx && m_ctx->ConfigMgr().Config().unifiedBarMode) {
-                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                const float cur = m_audio.Volume();
-                const float step = (delta > 0) ? 0.04f : -0.04f;
-                m_audio.SetVolume(std::clamp(cur + step, 0.0f, 1.0f));
-                m_barDirty = true;
-                m_ctx->RequestFrame();
+                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                if (m_glassBgHwnd) ScreenToClient(m_glassBgHwnd, &pt);
+                const float dipX = static_cast<float>(pt.x) / (m_dpiScale > 0.0f ? m_dpiScale : 1.0f);
+                if (dipX >= m_duoPillLocal.left - 8.0f ||
+                    (m_mediaPillLocal.right > m_mediaPillLocal.left && dipX >= m_mediaPillLocal.left && dipX <= m_mediaPillLocal.right)) {
+                    const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                    const float cur = m_ctx->Audio().Volume();
+                    const float step = (delta > 0) ? 0.04f : -0.04f;
+                    m_ctx->Audio().SetVolume(std::clamp(cur + step, 0.0f, 1.0f));
+                    m_barDirty = true;
+                    m_ctx->RequestFrame();
+                    return 0;
+                }
+            }
+            break;
+        }
+        case WM_MBUTTONUP: {
+            // 中键点击应用图标：直接新开一个窗口实例（对齐原生 Windows 任务栏高频快捷操作）
+            const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / (m_dpiScale > 0.0f ? m_dpiScale : 1.0f);
+            const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / (m_dpiScale > 0.0f ? m_dpiScale : 1.0f);
+            const int hit = HitTestBarItem(dipX, dipY);
+            if (hit > 0 && hit < static_cast<int>(m_barItems.size()) && !m_barItems[hit].fullPath.empty()) {
+                std::wstring launchPath = m_barItems[hit].fullPath;
+                WorkerPool::Instance().Post([p = std::move(launchPath)]() {
+                    ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWDEFAULT);
+                });
                 return 0;
             }
             break;
@@ -1117,18 +1148,19 @@ LRESULT StatusBarModule::HandleGlassBgMessage(UINT msg, WPARAM wParam, LPARAM lP
                 m_ctx->Media().TryTogglePlayPause();
             } else if (isUnified && ptInR(m_mediaNextLocal, dipX, dipY)) {
                 m_ctx->Media().TrySkipNext();
+            } else if (isUnified && ptInR(m_mediaPillLocal, dipX, dipY)) {
+                // 点击媒体胶囊封面/歌名区：激活对应音乐播放器窗口
+                m_ctx->Media().ActivateCurrentPlayerWindow();
             } else if (dipX >= m_clockPillLocal.left && dipX <= m_clockPillLocal.right &&
                        dipY >= m_clockPillLocal.top && dipY <= m_clockPillLocal.bottom) {
-                // 点击右岛时间胶囊：发送 Win + N 呼出/收起 Windows 11 通知中心与日历
+                // 点击右岛时间胶囊：弹出自绘液态玻璃月历浮窗（内含一键打开 Win+N 系统通知中心）
                 m_pendingFullscreenHide = false;
                 HidePreviewWindow();
-                HideDuoQuickPopup();
-                INPUT inputs[4]{};
-                inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = VK_LWIN;
-                inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = 'N';
-                inputs[2].type = INPUT_KEYBOARD; inputs[2].ki.wVk = 'N'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
-                inputs[3].type = INPUT_KEYBOARD; inputs[3].ki.wVk = VK_LWIN; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
-                SendInput(4, inputs, sizeof(INPUT));
+                if (m_duoPopupHwnd && m_duoPopupMode == 4) {
+                    HideDuoQuickPopup();
+                } else {
+                    ShowDuoQuickPopup(4);
+                }
             } else if (m_pendingFullscreenHide) {
                 m_pendingFullscreenHide = false;
                 OnFullscreenChanged(true);
@@ -1139,9 +1171,96 @@ LRESULT StatusBarModule::HandleGlassBgMessage(UINT msg, WPARAM wParam, LPARAM lP
             const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
             const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
             const int hit = HitTestBarItem(dipX, dipY);
-            if (hit <= 0 || hit >= static_cast<int>(m_barItems.size()) || m_barItems[hit].onRightSide) {
+            auto ptInR = [](const D2D1_RECT_F& r, float x, float y) {
+                return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+            };
+            POINT screenPt{};
+            GetCursorPos(&screenPt);
+            HWND menuOwner = m_barHitHwnd ? m_barHitHwnd : m_glassBgHwnd;
+
+            // 1. 右键媒体胶囊：切源 / 锁定媒体源 / 重搜歌词
+            if (m_ctx && m_ctx->ConfigMgr().Config().unifiedBarMode && ptInR(m_mediaPillLocal, dipX, dipY)) {
+                HMENU menu = CreatePopupMenu();
+                if (!menu) return 0;
+                const std::wstring src = m_ctx->Media().CurrentSourceLabel();
+                std::wstring swTxt = L"切换并锁定媒体源" + (src.empty() ? L"" : (L"（当前：" + src + L"）"));
+                AppendMenuW(menu, MF_STRING, 2001, swTxt.c_str());
+                if (m_ctx->Media().IsSessionPinned()) {
+                    AppendMenuW(menu, MF_STRING, 2002, L"解除媒体源锁定（自动跟随前台）");
+                }
+                AppendMenuW(menu, MF_STRING, 2003, L"激活当前播放器窗口");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 2004, L"重新拉取当前歌曲歌词");
+                SetForegroundWindow(menuOwner);
+                const UINT cmd = TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                                  screenPt.x, screenPt.y, menuOwner, nullptr);
+                PostMessageW(menuOwner, WM_NULL, 0, 0);
+                DestroyMenu(menu);
+                if (cmd == 2001) m_ctx->Media().CycleNextSession();
+                else if (cmd == 2002) m_ctx->Media().UnlockPinnedSession();
+                else if (cmd == 2003) m_ctx->Media().ActivateCurrentPlayerWindow();
+                else if (cmd == 2004) m_ctx->Media().ForceRefetchLyrics();
                 return 0;
             }
+
+            // 2. 右键开始键：弹出原生风格 Win+X 系统快捷菜单
+            if (hit == 0 && !m_barItems.empty() && m_barItems[0].isStart) {
+                HidePreviewWindow();
+                HMENU menu = CreatePopupMenu();
+                if (!menu) return 0;
+                AppendMenuW(menu, MF_STRING, 3001, L"Windows 终端 / PowerShell");
+                AppendMenuW(menu, MF_STRING, 3002, L"任务管理器");
+                AppendMenuW(menu, MF_STRING, 3003, L"文件资源管理器");
+                AppendMenuW(menu, MF_STRING, 3004, L"Windows 系统设置");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 3005, L"锁定电脑");
+                AppendMenuW(menu, MF_STRING, 3006, L"打开 Vellum 控制中心");
+                AppendMenuW(menu, MF_STRING, 3007, L"打开 Vellum 设置中心...");
+                SetForegroundWindow(menuOwner);
+                const UINT cmd = TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                                  screenPt.x, screenPt.y, menuOwner, nullptr);
+                PostMessageW(menuOwner, WM_NULL, 0, 0);
+                DestroyMenu(menu);
+                if (cmd == 3001) WorkerPool::Instance().Post([]() { ShellExecuteW(nullptr, L"open", L"wt.exe", nullptr, nullptr, SW_SHOWNORMAL); });
+                else if (cmd == 3002) WorkerPool::Instance().Post([]() { ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL); });
+                else if (cmd == 3003) WorkerPool::Instance().Post([]() { ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL); });
+                else if (cmd == 3004) WorkerPool::Instance().Post([]() { ShellExecuteW(nullptr, L"open", L"ms-settings:", nullptr, nullptr, SW_SHOWNORMAL); });
+                else if (cmd == 3005) LockWorkStation();
+                else if (cmd == 3006 && m_ctx) m_ctx->ToggleControlCenter();
+                else if (cmd == 3007 && m_ctx) m_ctx->ToggleSettings();
+                return 0;
+            }
+
+            // 3. 右键底栏空白区域：任务栏快捷菜单
+            if (hit < 0 || hit >= static_cast<int>(m_barItems.size()) || m_barItems[hit].onRightSide) {
+                if (!m_ctx) return 0;
+                HMENU menu = CreatePopupMenu();
+                if (!menu) return 0;
+                auto& cfg = m_ctx->ConfigMgr().Config();
+                AppendMenuW(menu, MF_STRING | (cfg.unifiedBarMode ? MF_CHECKED : MF_UNCHECKED), 4001, L"单条融合胶囊模式");
+                AppendMenuW(menu, MF_STRING | (cfg.statusBarShowMetrics ? MF_CHECKED : MF_UNCHECKED), 4002, L"显示 CPU / 内存性能胶囊");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 4003, L"任务管理器");
+                AppendMenuW(menu, MF_STRING, 4004, L"Vellum 快捷控制中心");
+                AppendMenuW(menu, MF_STRING, 4005, L"Vellum 设置中心...");
+                SetForegroundWindow(menuOwner);
+                const UINT cmd = TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                                  screenPt.x, screenPt.y, menuOwner, nullptr);
+                PostMessageW(menuOwner, WM_NULL, 0, 0);
+                DestroyMenu(menu);
+                if (cmd == 4001) m_ctx->SetUnifiedBarMode(!cfg.unifiedBarMode);
+                else if (cmd == 4002) {
+                    cfg.statusBarShowMetrics = !cfg.statusBarShowMetrics;
+                    m_ctx->ConfigMgr().Save();
+                    m_barDirty = true;
+                    m_ctx->RequestFrame();
+                } else if (cmd == 4003) WorkerPool::Instance().Post([]() { ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL); });
+                else if (cmd == 4004) m_ctx->ToggleControlCenter();
+                else if (cmd == 4005) m_ctx->ToggleSettings();
+                return 0;
+            }
+
+            // 4. 右键应用图标：完整上下文菜单（激活/新开/管理员运行/固定切换/打开位置/关闭）
             HidePreviewWindow();
             auto itemCopy = m_barItems[hit];
             itemCopy.windows.erase(std::remove_if(itemCopy.windows.begin(), itemCopy.windows.end(), [](HWND h) {
@@ -1152,12 +1271,21 @@ LRESULT StatusBarModule::HandleGlassBgMessage(UINT msg, WPARAM wParam, LPARAM lP
             if (!menu) return 0;
             constexpr UINT kCmdActivate = 1001;
             constexpr UINT kCmdNewWin = 1002;
+            constexpr UINT kCmdRunAdmin = 1005;
+            constexpr UINT kCmdTogglePin = 1006;
+            constexpr UINT kCmdOpenFolder = 1007;
             constexpr UINT kCmdCloseOne = 1003;
             constexpr UINT kCmdCloseAll = 1004;
 
             AppendMenuW(menu, MF_STRING, kCmdActivate, itemCopy.windows.empty() ? L"打开应用" : L"切换 / 还原窗口");
             if (!itemCopy.fullPath.empty()) {
-                AppendMenuW(menu, MF_STRING, kCmdNewWin, L"新开窗口");
+                AppendMenuW(menu, MF_STRING, kCmdNewWin, L"新开窗口（中键）");
+                AppendMenuW(menu, MF_STRING, kCmdRunAdmin, L"以管理员身份运行");
+                AppendMenuW(menu, MF_STRING, kCmdOpenFolder, L"打开文件所在位置");
+            }
+            if (!itemCopy.normKey.empty()) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, kCmdTogglePin, itemCopy.isPinned ? L"从底栏取消固定" : L"固定到底栏");
             }
             if (!itemCopy.windows.empty()) {
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1167,10 +1295,6 @@ LRESULT StatusBarModule::HandleGlassBgMessage(UINT msg, WPARAM wParam, LPARAM lP
                 }
             }
 
-            POINT screenPt{};
-            GetCursorPos(&screenPt);
-            HWND menuOwner = m_barHitHwnd ? m_barHitHwnd : m_glassBgHwnd;
-            // Win32 无焦点窗弹菜单铁律：先 SetForegroundWindow，结束后 PostMessage(WM_NULL)
             SetForegroundWindow(menuOwner);
             const UINT cmd = TrackPopupMenuEx(
                 menu,
@@ -1184,8 +1308,34 @@ LRESULT StatusBarModule::HandleGlassBgMessage(UINT msg, WPARAM wParam, LPARAM lP
             } else if (cmd == kCmdNewWin && !itemCopy.fullPath.empty()) {
                 std::wstring launchPath = itemCopy.fullPath;
                 WorkerPool::Instance().Post([p = std::move(launchPath)]() {
-                    ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWDEFAULT);
+                    const wchar_t* args = (WindowPreviewPopup::IsNcmCdpSyncEnabled() &&
+                        p.find(L"cloudmusic.exe") != std::wstring::npos) ? L"--remote-debugging-port=9222" : nullptr;
+                    ShellExecuteW(nullptr, L"open", p.c_str(), args, nullptr, SW_SHOWDEFAULT);
                 });
+            } else if (cmd == kCmdRunAdmin && !itemCopy.fullPath.empty()) {
+                std::wstring launchPath = itemCopy.fullPath;
+                WorkerPool::Instance().Post([p = std::move(launchPath)]() {
+                    ShellExecuteW(nullptr, L"runas", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                });
+            } else if (cmd == kCmdOpenFolder && !itemCopy.fullPath.empty()) {
+                std::wstring arg = L"/select,\"" + itemCopy.fullPath + L"\"";
+                WorkerPool::Instance().Post([a = std::move(arg)]() {
+                    ShellExecuteW(nullptr, L"open", L"explorer.exe", a.c_str(), nullptr, SW_SHOWNORMAL);
+                });
+            } else if (cmd == kCmdTogglePin && m_ctx && !itemCopy.normKey.empty()) {
+                auto& order = m_ctx->ConfigMgr().Config().taskbarOrder;
+                const std::string keyUtf8 = ConfigManager::WideToUtf8(itemCopy.normKey);
+                auto it = std::find(order.begin(), order.end(), keyUtf8);
+                if (itemCopy.isPinned) {
+                    if (it != order.end()) order.erase(it);
+                    if (hit < static_cast<int>(m_barItems.size())) m_barItems[hit].isPinned = false;
+                } else {
+                    if (it == order.end()) order.push_back(keyUtf8);
+                    if (hit < static_cast<int>(m_barItems.size())) m_barItems[hit].isPinned = true;
+                }
+                m_ctx->ConfigMgr().Config().winbarPinnedApps = order;
+                m_ctx->ConfigMgr().Save();
+                TriggerAsyncBarRefresh();
             } else if (cmd == kCmdCloseOne && !itemCopy.windows.empty()) {
                 HWND h = itemCopy.windows.front();
                 if (m_ctx) m_ctx->Preview().OnTargetWindowMinimizedOrDestroyed(h);
@@ -1231,17 +1381,17 @@ LRESULT StatusBarModule::HandleGlassBgMessage(UINT msg, WPARAM wParam, LPARAM lP
         TriggerAsyncBarRefresh();
         return 0;
     }
+    if (msg == WM_TIMER && wParam == kTimerAutoHidePoll) {
+        UpdateAutoHideState();
+        return 0;
+    }
     if (msg == WM_TIMER && wParam == kTimerInitSync) {
         KillTimer(m_glassBgHwnd, kTimerInitSync);
         if (m_enabled && !m_fullscreenHidden) {
-            // 优先异步拉起任务栏图标刷新，确保图标瞬间点亮，不被音频/亮度 COM 初始化阻塞
             TriggerAsyncBarRefresh();
-            if (!m_deferredHwInitDone) {
-                m_deferredHwInitDone = true;
-                m_audio.Initialize(m_glassBgHwnd, kMsgAudioChanged);
-                m_brightness.Initialize(m_glassBgHwnd, kMsgBrightnessChanged);
-            }
-            // 启动 800ms 后后台向全部 HWND_MESSAGE 与隐藏顶层窗补发一次 TaskbarCreated，提前把存量后台托盘收集齐全
+            SyncRealImeState();
+            m_deferredHwInitDone = true;
+            // 启动 800ms 后后台向全部窗口补发一次 TaskbarCreated 收集存量托盘
             WorkerPool::Instance().Post([]() {
                 Sleep(800);
                 BroadcastTaskbarCreatedToAllWindows();
@@ -1253,6 +1403,11 @@ LRESULT StatusBarModule::HandleGlassBgMessage(UINT msg, WPARAM wParam, LPARAM lP
         return 0;
     }
     if (msg == WM_TIMER && wParam == kTimerBarTick && m_barMode && m_ctx) {
+        // 同步系统真实输入法（TSF/IMM32 + 键盘布局），彻底杜绝 Shift / Win+Space 切输入法后底栏失步
+        const bool prevIme = m_imeChinese;
+        SyncRealImeState();
+        const bool imeChanged = (prevIme != m_imeChinese);
+
         // 每 5 秒异步刷新一次运行中应用列表（0ms 主线程阻塞）
         const ULONGLONG now = GetTickCount64();
         if (now - m_barRefreshTick >= 5000) {
@@ -1290,7 +1445,8 @@ LRESULT StatusBarModule::HandleGlassBgMessage(UINT msg, WPARAM wParam, LPARAM lP
         // 有新消息呼吸动画或跨分钟时触发重绘；空闲无闪烁时 0.0% CPU
         SYSTEMTIME lt{};
         GetLocalTime(&lt);
-        if ((m_ctx->HasAnyFlashingApp() || static_cast<int>(lt.wMinute) != m_lastClockMinute) && !m_duoAnimating) {
+        if ((imeChanged || m_ctx->HasAnyFlashingApp() || static_cast<int>(lt.wMinute) != m_lastClockMinute ||
+             m_ctx->ConfigMgr().Config().statusBarShowMetrics) && !m_duoAnimating) {
             m_lastClockMinute = static_cast<int>(lt.wMinute);
             RenderBarFrame();
         }
@@ -1548,6 +1704,24 @@ void StatusBarModule::OnThemeChanged(bool isLightTheme) {
     }
 }
 
+void StatusBarModule::OnThemePresetChanged(const std::string&) {
+    if (!m_ctx) return;
+    m_isLightTheme = m_ctx->CurrentThemePalette().isLight;
+    m_barDirty = true;
+    if (m_enabled) {
+        if (m_duoPopupHwnd) RenderDuoQuickPopup();
+        m_ctx->RequestFrame();
+    }
+}
+
+void StatusBarModule::OnExplorerRestarted() {
+    if (!m_enabled) return;
+    m_tapAttached = false;
+    m_tapExplorerPid = 0;
+    ApplyToSystemTaskbars();
+    TriggerAsyncBarRefresh();
+}
+
 void StatusBarModule::OnDisplayChanged() {
     if (m_enabled) {
         RefreshDpiScale();
@@ -1576,6 +1750,7 @@ void StatusBarModule::OnDeviceRestored() {
         if (HWND mainTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
             SyncAndRenderGlass(mainTray);
         }
+        TriggerAsyncBarRefresh();
     }
 }
 

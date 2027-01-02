@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cwchar>
@@ -162,6 +163,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
             settingsPtr->BindModules({ dockPtr, widgetPtr, wallpaperPtr, statusBarPtr });
             ctx.RegisterModule(std::move(settingsMod));
 
+            ctx.SetDockTrayHandlers(
+                [dockPtr]() { return dockPtr->IsEnabled(); },
+                [dockPtr]() { dockPtr->SetEnabled(!dockPtr->IsEnabled()); });
             ctx.SetQuickPanelHandlers(
                 [ccPtr]() { ccPtr->Toggle(); },
                 [launcherPtr]() { launcherPtr->Toggle(); },
@@ -170,12 +174,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
             ctx.SetLauncherStateHandlers(
                 [launcherPtr]() { return launcherPtr->IsOpen(); },
                 [launcherPtr]() { launcherPtr->CloseAnimated(); });
+            ctx.SetLyricsHotkeyHandlers(
+                [widgetPtr]() {
+                    const bool cur = widgetPtr->IsWidgetEnabled(lg::WidgetManager::WidgetId::Lyric);
+                    widgetPtr->SetWidgetEnabled(lg::WidgetManager::WidgetId::Lyric, !cur);
+                },
+                [&ctx](int deltaMs) {
+                    auto& cfg = ctx.ConfigMgr().Config();
+                    cfg.lyricsOffsetMs = std::clamp(cfg.lyricsOffsetMs + deltaMs, -5000, 5000);
+                    ctx.Media().SetLyricsOffsetMs(cfg.lyricsOffsetMs);
+                    ctx.ConfigMgr().Save();
+                });
 
             lg::GlassTunerOverlay glassTuner;
             glassTuner.Bind(&ctx, &statusBarPtr->LensEffect(), [statusBarPtr]() {
                 statusBarPtr->RequestLensRedraw();
             });
-            ctx.SetGlassTunerHandler([&glassTuner]() { glassTuner.Toggle(); });
+            ctx.SetGlassTunerHandlers(
+                [&glassTuner]() { glassTuner.Toggle(); },
+                [&glassTuner]() { glassTuner.OnDisplayChanged(); },
+                [&glassTuner]() { glassTuner.OnDeviceLost(); });
 
             ctx.LogStartupMilestone("UI_Init_Total");
 
@@ -242,12 +260,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                 watchdog.join();
             }
             exitCode = static_cast<int>(msg.wParam);
+            // 先停共享线程池（阻断在途异步隐藏任务），再由 ctx.Shutdown() 干净恢复原生任务栏
+            lg::WorkerPool::Instance().Shutdown();
             ctx.Shutdown();
         }
     }
 
     lg::DesktopHelper::SignalCleanExitWatchdog();
-    lg::WorkerPool::Instance().Shutdown();
     lg::ClickAuditLog::Instance().Shutdown();
     CoUninitialize();
     CloseHandle(hMutex);

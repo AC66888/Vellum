@@ -39,6 +39,8 @@ public:
     void CloseNow();
 
     void OnThemeChanged(bool isLightTheme) override;
+    void OnThemePresetChanged(const std::string& preset) override;
+    void OnDisplayChanged() override;
     void OnDeviceLost() override;
     void OnDeviceRestored() override;
 
@@ -65,6 +67,7 @@ private:
 
     void HandleClick(float dipX, float dipY);
     void HandleSliderDrag(float dipX);
+    void HandleHotkeyKeyDown(UINT vk);
     void BrowseWallpaperFile();
     void ExportConfigPreset();
     void ImportConfigPreset();
@@ -100,8 +103,12 @@ private:
     float m_maxScrollY = 0.0f;
 
     bool m_draggingWindow = false;
+    bool m_draggingScrollbar = false;
+    float m_scrollDragStartY = 0.0f;
+    float m_scrollDragStartVal = 0.0f;
     POINT m_dragOffset{};
-    int m_draggingSlider = 0; // 1..8
+    int m_draggingSlider = 0; // 1..11
+    int m_recordingHotkeySlot = -1; // -1=未录制, 0..7=对应热键槽位
     D2D1_RECT_F m_draggingSliderRect{};
     float m_mouseDipX = -1.0f;
     float m_mouseDipY = -1.0f;
